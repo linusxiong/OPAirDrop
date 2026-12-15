@@ -522,20 +522,24 @@ app_uid() { stat -c %u "/data/data/$APP" 2>/dev/null; }
 ctl_req() { echo "$(app_dir)/radio-share"; }
 ctl_ack() { echo "$(app_dir)/radio-state"; }
 
-# A numeric awdld knob: the environment value ($1) if set, else the digits of a
-# one-line file in the app's files dir ($2), kept only if it lies in [$3, $4].
+# A numeric awdld knob: the environment value ($1) if set, else the first line
+# of a file in the app's files dir ($2); kept only if, once spaces, tabs and a
+# trailing CR are dropped, it is 1-4 digits and lies in [$3, $4].
 # The file is the switch a released build can reach without a rebuild:
-#   su -c 'echo 0 > /data/data/com.oshare.airdrop/files/rx-gro'
-# and it takes effect at the next daemon start. Anything else -- missing,
-# non-numeric, out of range -- prints nothing, so the daemon keeps its own
-# default: a stray file must never be what stops awdld from starting.
+#   su -c 'echo 16 > /data/data/com.oshare.airdrop/files/rx-gro'
+# and it takes effect at the next daemon start. Anything else -- missing, a
+# second line, a sign, a decimal point, out of range -- prints nothing, so the
+# daemon keeps its own default: a stray file must never be what stops awdld
+# from starting, and `47<newline>0` must not read as 470.
 daemon_knob() {
     _v=$1
     if [ -z "$_v" ] && [ -r "$(app_dir)/$2" ]; then
-        _v=$(head -c 16 "$(app_dir)/$2" 2>/dev/null | tr -cd '0-9')
+        IFS= read -r _v < "$(app_dir)/$2" 2>/dev/null
     fi
+    _v=$(printf '%s' "$_v" | tr -d ' \t\r')
     case "$_v" in ''|*[!0-9]*) return 0 ;; esac
-    if [ "$_v" -ge "$3" ] 2>/dev/null && [ "$_v" -le "$4" ] 2>/dev/null; then
+    [ "${#_v}" -le 4 ] || return 0
+    if [ "$_v" -ge "$3" ] && [ "$_v" -le "$4" ]; then
         echo "$_v"
     fi
     return 0
@@ -2076,8 +2080,8 @@ start_daemon() {
         if [ "${TX_ADDBA:-0}" = 1 ]; then set -- "$@" --tx-addba; fi
         knob=$(daemon_knob "${RCVBUF_MB:-}" rcvbuf-mb 1 64)
         if [ -n "$knob" ]; then set -- "$@" --rcvbuf-mb "$knob"; fi
-        # Receive coalescing cap (awdld default 16); 0 is the off switch, e.g.
-        # `su -c 'echo 0 > /data/data/com.oshare.airdrop/files/rx-gro'`.
+        # Receive coalescing cap (awdld default 0, off until the device A/B);
+        # 16 turns it on: `su -c 'echo 16 > /data/data/com.oshare.airdrop/files/rx-gro'`.
         knob=$(daemon_knob "${RX_GRO:-}" rx-gro 0 64)
         if [ -n "$knob" ]; then set -- "$@" --rx-gro "$knob"; fi
         if [ -x "$BASE/wonder-ven" ]; then
