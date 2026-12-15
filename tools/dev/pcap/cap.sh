@@ -4,6 +4,12 @@
 #   tun  (awdltun0)  when the kernel handed the frame to the IP stack
 #   air  (wondertap0) what the radio actually heard, radiotap included
 #
+# Receive coalescing (awdld --rx-gro, on by default since 2026-12-15) writes runs of
+# up to 16 TCP segments as one packet, so the inbound side of tun.pcap shows packets
+# of up to ~22 KB, one per run, not one per segment. The analysis scripts here count
+# packets as segments; for a per-segment tun capture start awdld with coalescing off
+# (`echo 0 > /data/data/com.oshare.airdrop/files/rx-gro`, then restart awdld).
+#
 # The reason is a single measurement that has been read two ways for weeks: "2 frames
 # every 24.8 ms, 1.69 ms apart".  That 1.69 ms is either air time (the peer is sending at
 # ~6 Mb/s, the mandatory OFDM rate, and 1386 B costs 1.85 ms of air) or the peer's own
