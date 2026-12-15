@@ -35,7 +35,8 @@ pub const CHUNK: usize = 64 * 1024;
 /// thousand, after which the deflate itself fails on the garbage.
 pub const MAX_BLOCK: usize = 1024 * 1024;
 
-/// How many consecutive blocks must fail to shrink before deflate is skipped.
+/// How many consecutive blocks must fail the probe -- shrink by less than
+/// [`MIN_SAVING_DIV`] -- before deflate is skipped.
 ///
 /// Four is enough to tell "this stream is compressed" from "this one block happened to
 /// be", and short enough that the wasted effort is bounded to 256 KiB of input.
@@ -46,6 +47,18 @@ const STORE_STREAK: u32 = 4;
 /// 32 blocks is 2 MiB: long enough that the probe cost disappears into the file, short
 /// enough that a video followed by a text file still compresses the text.
 const STORE_RUN: u32 = 32;
+
+/// A block counts as compressible only when deflate saves at least 1/25 of it (4 %).
+///
+/// Any saving used to count, so a video whose blocks shrink by a fraction of a percent
+/// never built up [`STORE_STREAK`]: every block of it went through a level-6 deflate on
+/// the sender's one thread. Measured 2026-12-15, 15T -> Mac, 1 GB each: a video averaged
+/// 74.3 MB/s, with the sending thread at up to 91 % of a core and the socket running
+/// dry, against 80.6 MB/s and a 44 % peak for random data of the same size. A block that
+/// saves less is still sent deflated -- the work is done and the bytes are smaller -- but
+/// it counts as a failed probe, so such media drops back to one probe run per
+/// [`STORE_RUN`] blocks, while text (typically 50 % and more) is deflated throughout.
+const MIN_SAVING_DIV: usize = 25;
 
 /// Low 31 bits of a block header: the payload length.
 const LENGTH_MASK: u32 = 0x7fff_ffff;
@@ -81,7 +94,7 @@ pub fn looks_like_block(header: &[u8]) -> bool {
 pub struct Encoder<W: Write> {
     out: W,
     block: Vec<u8>,
-    /// Consecutive blocks that did not shrink under deflate.
+    /// Consecutive blocks that did not shrink under deflate by [`MIN_SAVING_DIV`].
     ///
     /// Media files — photos, HEIC, MP4, ZIP — are already compressed, so deflating them
     /// costs a full pass over every byte and returns something 0.1% larger. The block
@@ -128,15 +141,21 @@ impl<W: Write> Encoder<W> {
             return Ok(());
         }
         let compressed = deflate(&self.block)?;
-        if !compressed.is_empty() && compressed.len() < self.block.len() {
+        let smaller = !compressed.is_empty() && compressed.len() < self.block.len();
+        if smaller {
             let header = (compressed.len() as u32) & LENGTH_MASK;
             self.out.write_all(&header.to_be_bytes())?;
             self.out.write_all(&compressed)?;
-            self.streak = 0;
         } else {
             // Storing is not a fallback, it is the better answer: the flag costs one
             // bit and saves a deflate that added bytes to incompressible data.
             self.store()?;
+        }
+        let worth_it =
+            smaller && self.block.len() - compressed.len() >= self.block.len() / MIN_SAVING_DIV;
+        if worth_it {
+            self.streak = 0;
+        } else {
             self.streak += 1;
             if self.streak >= STORE_STREAK {
                 self.streak = 0;
@@ -616,6 +635,77 @@ mod tests {
         assert!(
             tail.iter().all(|(stored, len)| !*stored && *len < CHUNK),
             "the compressible tail should come out deflated and smaller"
+        );
+        assert_eq!(round_trip(&data), data);
+    }
+
+    /// Media that deflate shrinks a little must not be deflated block after block.
+    ///
+    /// Noise with a short run of zeros at the head of each block saves about 1.5 %: the
+    /// shape of a video container, where a sliver of every block is structure. Each probed
+    /// block is still sent deflated, but counts as a failure, so after [`STORE_STREAK`]
+    /// of them [`STORE_RUN`] blocks are stored without trying, and then the probe returns.
+    #[test]
+    fn a_slightly_compressible_stream_is_probed_not_deflated_throughout() {
+        let mut block = vec![0u8; 1024];
+        block.extend_from_slice(&noise(31, CHUNK - 1024));
+        let probe = deflate(&block).unwrap();
+        let saved = CHUNK - probe.len();
+        assert!(
+            saved > 0 && saved < CHUNK / MIN_SAVING_DIV,
+            "fixture must shrink, but by under 4 %: saved {saved} of {CHUNK}"
+        );
+
+        let data = block.repeat(40);
+        let mut encoder = Encoder::new(Vec::new());
+        encoder.write_all(&data).unwrap();
+        encoder.finish().unwrap();
+        let frames = frames(&encoder.into_inner());
+        let probe_run = STORE_STREAK as usize;
+        let skip_end = probe_run + STORE_RUN as usize;
+        assert_eq!(frames.len(), 40);
+        assert!(
+            frames[..probe_run]
+                .iter()
+                .all(|(stored, len)| !*stored && *len < CHUNK),
+            "the probes are still sent deflated: {:?}",
+            &frames[..probe_run]
+        );
+        assert!(
+            frames[probe_run..skip_end]
+                .iter()
+                .all(|(stored, len)| *stored && *len == CHUNK),
+            "after the probes the run is stored without trying"
+        );
+        assert!(
+            frames[skip_end..].iter().all(|(stored, _)| !*stored),
+            "after the run the probe comes back"
+        );
+        assert_eq!(round_trip(&data), data);
+    }
+
+    /// Text clears the 4 % bar by a wide margin and is deflated in every block.
+    #[test]
+    fn compressible_text_is_deflated_in_every_block() {
+        let sentence = b"Ask, Upload, Discover: a sentence that repeats, with a counter ";
+        let mut data = Vec::with_capacity(CHUNK * 40);
+        let mut n = 0u32;
+        while data.len() < CHUNK * 40 {
+            data.extend_from_slice(sentence);
+            data.extend_from_slice(n.to_string().as_bytes());
+            n += 1;
+        }
+        data.truncate(CHUNK * 40);
+        let mut encoder = Encoder::new(Vec::new());
+        encoder.write_all(&data).unwrap();
+        encoder.finish().unwrap();
+        let frames = frames(&encoder.into_inner());
+        assert_eq!(frames.len(), 40);
+        assert!(
+            frames
+                .iter()
+                .all(|(stored, len)| !*stored && *len < CHUNK / 2),
+            "every block of text should be deflated"
         );
         assert_eq!(round_trip(&data), data);
     }

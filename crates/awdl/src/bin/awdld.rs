@@ -415,6 +415,84 @@ mod cli {
     }
 }
 
+/// Send-path load over one status interval, printed as its own `TXLOOP` line.
+///
+/// `STAT` says what crossed the link; it cannot say whether this loop is what limits a
+/// send. Three figures can: how much of the interval the loop spent working rather than
+/// blocked in `poll`, how many packets each flush found waiting, and how often the radio
+/// pushed back. A loop near 100 % busy with a long queue and no backpressure is the
+/// limit; a mostly idle loop, or one held up by backpressure, is not.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+mod txloop {
+    /// Accumulates one interval; [`TxLoop::take_line`] prints it and starts the next.
+    #[derive(Debug, Default)]
+    pub struct TxLoop {
+        idle_us: u64,
+        queue_sum: u64,
+        queue_n: u64,
+        queue_max: usize,
+        backpressured: u64,
+    }
+
+    impl TxLoop {
+        /// Time spent blocked in a `poll` that was allowed to sleep. A zero-timeout
+        /// poll is only issued when work is pending, so it counts as busy.
+        pub fn note_idle(&mut self, us: u64) {
+            self.idle_us += us;
+        }
+
+        /// The TX queue as one flush found it, and whether that flush ended on radio
+        /// backpressure.
+        pub fn note_flush(&mut self, queued: usize, backpressured: bool) {
+            self.queue_sum += queued as u64;
+            self.queue_n += 1;
+            self.queue_max = self.queue_max.max(queued);
+            if backpressured {
+                self.backpressured += 1;
+            }
+        }
+
+        /// `TXLOOP busy=<%> txq=<avg>/<max> txbp=<flushes ended by backpressure>`
+        /// over `interval_us`, then reset.
+        pub fn take_line(&mut self, interval_us: u64) -> String {
+            let busy = (self.idle_us.min(interval_us) * 100)
+                .checked_div(interval_us)
+                .map_or(0, |idle| 100 - idle);
+            let avg = self.queue_sum.checked_div(self.queue_n).unwrap_or(0);
+            let line = format!(
+                "TXLOOP busy={busy}% txq={avg}/{} txbp={}",
+                self.queue_max, self.backpressured
+            );
+            *self = Self::default();
+            line
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn an_interval_reports_busy_share_queue_and_backpressure_then_resets() {
+            let mut t = TxLoop::default();
+            t.note_idle(1_250_000);
+            t.note_flush(10, false);
+            t.note_flush(30, true);
+            t.note_flush(2, false);
+            assert_eq!(t.take_line(5_000_000), "TXLOOP busy=75% txq=14/30 txbp=1");
+            assert_eq!(t.take_line(5_000_000), "TXLOOP busy=100% txq=0/0 txbp=0");
+        }
+
+        #[test]
+        fn idle_beyond_the_interval_reads_as_zero_busy_not_an_underflow() {
+            let mut t = TxLoop::default();
+            t.note_idle(7_000_000);
+            assert_eq!(t.take_line(5_000_000), "TXLOOP busy=0% txq=0/0 txbp=0");
+            assert_eq!(t.take_line(0), "TXLOOP busy=0% txq=0/0 txbp=0");
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod device {
     use std::io::{self, Write};
@@ -618,6 +696,7 @@ mod device {
         let mut frame_buf = vec![0u8; FRAME_BUF];
         let mut packet_buf = vec![0u8; PACKET_BUF];
         let mut last_status = start;
+        let mut txloop = crate::txloop::TxLoop::default();
         let mut last_stats = link.as_ref().unwrap().stats();
         // 只打一次：这台 iPhone 的 presence 帧长什么样，看一行就够。
         let mut tlvs_logged = false;
@@ -701,7 +780,12 @@ mod device {
             } else {
                 due.min(max_sleep_us).div_ceil(1000) as i32
             };
-            let ready = match poll_fixed([radio_fd, tun_fd, ctl_fd], wait.clamp(0, 1000)) {
+            let poll_from = now_us();
+            let polled = poll_fixed([radio_fd, tun_fd, ctl_fd], wait.clamp(0, 1000));
+            if wait > 0 {
+                txloop.note_idle(now_us().saturating_sub(poll_from));
+            }
+            let ready = match polled {
                 Ok(ready) => ready,
                 Err(err) => {
                     if survivable(&err) {
@@ -804,7 +888,9 @@ mod device {
 
             // After the presence frames, so data rides the window a PSF has just named
             // rather than competing with it for the boundary.
+            let queued = active_link.queue_len();
             active_link.flush(now_us());
+            txloop.note_flush(queued, active_link.tx_backpressured());
 
             let mut ctl_event = false;
             if ready[2] {
@@ -880,6 +966,7 @@ mod device {
                 }
             }
             if now.saturating_sub(last_status) >= STATUS_EVERY_US {
+                let txloop_line = txloop.take_line(now.saturating_sub(last_status));
                 last_status = now;
                 let stats = active_link.stats();
                 // A channel that changes under us — the STA roamed, or a coex policy
@@ -946,6 +1033,7 @@ mod device {
                         now,
                         active_link.last_presence_us()
                     );
+                    println!("{txloop_line}");
                     let _ = io::stdout().flush();
                 }
                 last_stats = stats;
@@ -1028,6 +1116,9 @@ mod device {
                                                 tun_fd = new_link.tunnel().fd();
                                                 last_stats = new_link.stats();
                                                 last_status = now_us();
+                                                // The new link's first TXLOOP line must not
+                                                // average in the sleep before it.
+                                                txloop = crate::txloop::TxLoop::default();
                                                 mismatch_reported = false;
                                                 rx_wd_last_total = 0;
                                                 rx_wd_last_rx_us = 0;

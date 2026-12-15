@@ -889,6 +889,11 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
         self.tx_backpressured
     }
 
+    /// How many frames are waiting for their window, copies included.
+    pub fn queue_len(&self) -> usize {
+        self.queue.len()
+    }
+
     /// Whether the underlying radio still holds buffered RX frames from a batched receive.
     pub fn has_buffered_rx(&self) -> bool {
         self.radio.has_buffered_rx()
