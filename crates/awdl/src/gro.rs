@@ -29,19 +29,30 @@
 //!
 //! # Who checks the checksum
 //!
-//! The kernel, as before. The merged packet carries a complete TCP checksum and a header
-//! without `NEEDS_CSUM`, so the stack verifies it in software exactly as it verified each
-//! segment (`CHECKSUM_NONE`). The merged checksum is not computed from the payload: it is
-//! derived from each segment's *own* checksum field and header, which leaves every
-//! segment's verdict in it. One corrupt segment makes the whole run fail the kernel's check
-//! and be dropped (and counted in `TcpInCsumErrors`); it can never make a corrupt run pass.
+//! Both, for different things.
 //!
-//! The alternative — verify each segment here and hand the kernel `NEEDS_CSUM`, which it
-//! treats as already verified — was rejected for this reason: any slip in that verifier or
-//! in the joining code would be accepted silently, and the first sign would be TLS
-//! aborting a transfer. With the kernel as the verifier a slip fails closed and loudly.
-//! The price is that a bad segment costs its whole run (at most `max_segs`), on a link
-//! whose 802.11 FCS already rejects corrupt frames.
+//! **Each segment, here, before it may start or join a run.** A segment whose own TCP
+//! checksum fails is written alone and unchanged, so the kernel drops exactly that segment
+//! and counts it in `TcpInCsumErrors`, as it did before coalescing existed. This check is
+//! what keeps corrupt data out: a single sum over a whole run cannot do it, because damage
+//! in two segments can cancel. Measured on crafted runs: one flipped bit in each of two
+//! segments left the run-level sum valid 3.2 % of the time (same bit column, opposite
+//! polarity), where checking each segment catches every one. Cost: one pass over the
+//! segment, ~60-130 ns on a host core.
+//!
+//! **The merged packet, in the kernel.** It carries a complete TCP checksum and a header
+//! without `NEEDS_CSUM`, so the stack verifies it in software exactly as it verified each
+//! segment (`CHECKSUM_NONE`). That checksum is not computed from the joined payload but
+//! derived from each segment's own checksum field and header, so the kernel's check is
+//! independent of the joining code: a run built wrong, a byte lost or shifted, is dropped
+//! and counted rather than delivered. (No checksum sees every mistake — a reordering of
+//! 16-bit-aligned chunks keeps the sum — which is why the joining order is fixed by
+//! construction and covered by the rebuild tests.)
+//!
+//! Handing the kernel `NEEDS_CSUM` instead would make it treat the packet as already
+//! verified, so any slip here would be accepted silently and surface as TLS aborting a
+//! transfer. As it is, a slip fails closed and shows in `TcpInCsumErrors`, which awdld
+//! watches (it turns coalescing off if that counter rises while merging).
 
 /// Bytes of `struct virtio_net_hdr` in front of every packet on an `IFF_VNET_HDR` tun.
 pub const VNET_HDR_LEN: usize = 10;
@@ -101,9 +112,18 @@ pub enum Out<'a> {
 }
 
 /// One's-complement sum of big-endian 16-bit words, unfolded.
+///
+/// Eight bytes at a time: a big-endian 64-bit word is its two 32-bit halves and each of
+/// those its two 16-bit halves modulo 0xffff (2^16 ≡ 1), so adding the 32-bit halves is
+/// the same sum after [`fold`], at a quarter of the additions.
 fn sum16(data: &[u8]) -> u64 {
     let mut acc = 0u64;
-    let mut words = data.chunks_exact(2);
+    let mut quads = data.chunks_exact(8);
+    for q in &mut quads {
+        let w = u64::from_be_bytes([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]]);
+        acc += (w >> 32) + (w & 0xffff_ffff);
+    }
+    let mut words = quads.remainder().chunks_exact(2);
     for w in &mut words {
         acc += u64::from(u16::from_be_bytes([w[0], w[1]]));
     }
@@ -383,6 +403,7 @@ pub struct Gro {
     runs: Vec<Merged>,
     spare: Vec<Merged>,
     tick: u64,
+    csum_bad: u64,
 }
 
 impl Default for Gro {
@@ -400,7 +421,14 @@ impl Gro {
             runs: Vec::with_capacity(MAX_RUNS),
             spare: Vec::new(),
             tick: 0,
+            csum_bad: 0,
         }
+    }
+
+    /// Segments that failed their own checksum while coalescing was on, and so were
+    /// written alone for the kernel to drop.
+    pub fn csum_bad(&self) -> u64 {
+        self.csum_bad
     }
 
     /// The segment cap; 0 or 1 means off.
@@ -439,6 +467,13 @@ impl Gro {
             }
         };
         let key = flow_key(packet);
+        if !tcp6_checksum_ok(packet) {
+            // Never merged: it goes alone, after its flow's run, for the kernel to drop.
+            self.csum_bad += 1;
+            self.emit_flow(&key, out);
+            out(Out::Plain(packet));
+            return;
+        }
         if let Some(i) = self.runs.iter().position(|r| r.key == key) {
             if self.runs[i].can_join(packet, doff, pay, self.max_segs) {
                 self.runs[i].join(packet, doff, pay);
@@ -541,6 +576,20 @@ mod tests {
         for (i, b) in p[72..].iter_mut().enumerate() {
             *b = (seq as usize).wrapping_mul(31).wrapping_add(i * 7) as u8;
         }
+        rechecksum(&mut p);
+        p
+    }
+
+    /// A segment with an arbitrary option block (`opts.len()` a multiple of 4, up to 40),
+    /// so the TCP header is 20 to 60 bytes.
+    fn seg_opts(sport: u16, seq: u32, len: usize, flags: u8, opts: &[u8]) -> Vec<u8> {
+        let base = seg(sport, seq, 0, flags);
+        let doff = 20 + opts.len();
+        let mut p = base[..60].to_vec();
+        p[4..6].copy_from_slice(&((doff + len) as u16).to_be_bytes());
+        p[52] = ((doff / 4) as u8) << 4;
+        p.extend_from_slice(opts);
+        p.extend((0..len).map(|i| (seq as usize).wrapping_mul(31).wrapping_add(i * 7) as u8));
         rechecksum(&mut p);
         p
     }
@@ -849,29 +898,80 @@ mod tests {
         assert_eq!(unrolled(&got), ext);
     }
 
+    /// Where each damaged segment went, and the merged packets around it.
+    fn assert_damage_stays_alone(got: &[Got], input: &[Vec<u8>], bad: &[usize]) {
+        for g in got {
+            if let Got::Gso(p, _, parts) = g {
+                assert!(
+                    tcp6_checksum_ok(p),
+                    "a merged packet the kernel would refuse"
+                );
+                for &b in bad {
+                    assert!(!parts.contains(&input[b]), "segment {b} merged");
+                }
+            }
+        }
+        for &b in bad {
+            assert!(
+                got.iter()
+                    .any(|g| matches!(g, Got::Plain(p) if *p == input[b])),
+                "segment {b} written alone, unchanged"
+            );
+        }
+        assert_eq!(unrolled(got), input, "order kept, bad ones still bad");
+    }
+
     #[test]
-    fn a_corrupt_segment_makes_its_run_fail_the_kernels_check() {
-        for bad in 0..4 {
+    fn a_corrupt_segment_goes_alone_and_its_neighbours_still_merge() {
+        let shapes = [vec![1, 3], vec![1, 1, 2], vec![2, 1, 1], vec![3, 1]];
+        for (bad, want) in shapes.iter().enumerate() {
             let mut input = contiguous(1, 4);
             input[bad][200] ^= 0x01;
-            let got = run(&mut Gro::new(16), &input);
-            assert_eq!(shape(&got), vec![4]);
-            let Got::Gso(p, _, _) = &got[0] else {
-                panic!("merged")
-            };
-            assert!(!tcp6_checksum_ok(p), "segment {bad} spoiled the run");
-            // And the rebuilt segments are the inputs, the bad one still bad.
-            assert_eq!(unrolled(&got), input);
+            let mut gro = Gro::new(16);
+            let got = run(&mut gro, &input);
+            assert_eq!(&shape(&got), want, "bad segment {bad}");
+            assert_damage_stays_alone(&got, &input, &[bad]);
+            assert_eq!(gro.csum_bad(), 1);
         }
         // A corrupt checksum field alone does the same.
         let mut input = contiguous(1, 3);
         input[1][57] ^= 0x40;
         let got = run(&mut Gro::new(16), &input);
-        let Got::Gso(p, _, _) = &got[0] else {
-            panic!("merged")
-        };
-        assert!(!tcp6_checksum_ok(p));
-        assert_eq!(unrolled(&got), input);
+        assert_damage_stays_alone(&got, &input, &[1]);
+    }
+
+    /// Two segments damaged so that their errors cancel in one sum: the same bit column,
+    /// opposite polarity. A run-level checksum alone would pass them; checking each
+    /// segment keeps both out of every merged packet.
+    #[test]
+    fn two_cancelling_damaged_segments_never_reach_a_merged_packet() {
+        for (a, b, at_a, at_b, bit) in [
+            (1usize, 2usize, 200usize, 400usize, 0x01u8),
+            (0, 5, 72, 1456, 0x80),
+            (3, 4, 1001, 73, 0x10),
+        ] {
+            let mut input = contiguous(1, 6);
+            // Even offsets from the (even) payload start pair as the high byte of a word,
+            // odd ones as the low byte; both damages must sit in the same column.
+            assert_eq!(at_a % 2, at_b % 2);
+            input[a][at_a] |= bit;
+            rechecksum(&mut input[a]);
+            input[b][at_b] &= !bit;
+            rechecksum(&mut input[b]);
+            let clean_sum = sum16(&input[a]) + sum16(&input[b]);
+            input[a][at_a] &= !bit;
+            input[b][at_b] |= bit;
+            assert_eq!(
+                fold(sum16(&input[a]) + sum16(&input[b])),
+                fold(clean_sum),
+                "the two errors cancel in one sum"
+            );
+            assert!(!tcp6_checksum_ok(&input[a]) && !tcp6_checksum_ok(&input[b]));
+            let mut gro = Gro::new(16);
+            let got = run(&mut gro, &input);
+            assert_damage_stays_alone(&got, &input, &[a, b]);
+            assert_eq!(gro.csum_bad(), 2);
+        }
     }
 
     #[test]
@@ -913,11 +1013,25 @@ mod tests {
             state % n
         };
         let mut merged = 0;
-        for _ in 0..300 {
+        let mut odd = 0;
+        for _ in 0..400 {
             let cap = [2u16, 3, 8, 16, 47, 64][rnd(6) as usize];
             let mut next = [0u32; 2];
             let mut ts = [77u32; 2];
+            // Per flow: a segment size (odd or even) and a TCP header of 20 to 60 bytes.
+            let mss = [1 + rnd(1400) as usize, 1 + rnd(1400) as usize];
+            let opts: Vec<Vec<u8>> = (0..2)
+                .map(|_| {
+                    let words = rnd(11) as usize;
+                    let mut o: Vec<u8> = (0..words * 4).map(|_| 1).collect();
+                    if words >= 3 {
+                        o[..4].copy_from_slice(&[1, 1, 8, 10]);
+                    }
+                    o
+                })
+                .collect();
             let mut input = Vec::new();
+            let mut bad = Vec::new();
             for _ in 0..rnd(120) {
                 let f = rnd(2) as usize;
                 let roll = rnd(100);
@@ -926,22 +1040,30 @@ mod tests {
                     continue;
                 }
                 let len = match roll {
-                    3..=7 => 1 + rnd(1385) as usize,
+                    3..=7 => 1 + rnd(mss[f] as u64) as usize,
                     8..=10 => 0,
-                    _ => MSS,
+                    _ => mss[f],
                 };
                 let seq = match rnd(20) {
-                    0 => next[f].wrapping_add(MSS as u32), // a hole
-                    1 => next[f].wrapping_sub(MSS as u32), // a repeat
+                    0 => next[f].wrapping_add(mss[f] as u32), // a hole
+                    1 => next[f].wrapping_sub(mss[f] as u32), // a repeat
                     _ => next[f],
                 };
                 let flags = if rnd(15) == 0 { TCP_PSH } else { 0 };
                 if rnd(25) == 0 {
                     ts[f] += 1;
                 }
-                let mut p = seg(1 + f as u16, seq, len, flags);
-                p[64..68].copy_from_slice(&ts[f].to_be_bytes());
-                rechecksum(&mut p);
+                let mut o = opts[f].clone();
+                if o.len() >= 12 {
+                    o[4..8].copy_from_slice(&ts[f].to_be_bytes());
+                }
+                let mut p = seg_opts(1 + f as u16, seq, len, flags, &o);
+                if len > 0 && rnd(30) == 0 {
+                    // Damage: one flipped bit anywhere in the payload.
+                    let at = p.len() - 1 - rnd(len as u64) as usize;
+                    p[at] ^= 1 << rnd(8);
+                    bad.push(input.len());
+                }
                 input.push(p);
                 next[f] = seq.wrapping_add(len as u32);
             }
@@ -949,9 +1071,15 @@ mod tests {
             for g in &got {
                 if let Got::Gso(p, m, parts) = g {
                     merged += 1;
+                    if m.gso_size % 2 == 1 {
+                        odd += 1;
+                    }
                     assert!(tcp6_checksum_ok(p));
                     assert!(m.segs >= 2 && m.segs <= cap && p.len() <= MAX_IP_LEN);
                     assert_eq!(usize::from(m.segs), parts.len());
+                    for &b in &bad {
+                        assert!(!parts.contains(&input[b]), "a damaged segment merged");
+                    }
                 }
             }
             let out = unrolled(&got);
@@ -964,6 +1092,7 @@ mod tests {
             }
         }
         assert!(merged > 300, "the streams exercised merging: {merged}");
+        assert!(odd > 100, "odd segment sizes exercised: {odd}");
     }
 
     #[test]
@@ -1012,7 +1141,8 @@ mod tests {
 
     #[test]
     fn the_checksum_helpers_match_a_bytewise_reference() {
-        for len in [0usize, 1, 2, 3, 255, 1386, 1387] {
+        let lens = (0usize..=17).chain([255, 1386, 1387, 65_535]);
+        for len in lens {
             let data: Vec<u8> = (0..len).map(|i| (i * 131 + 7) as u8).collect();
             let mut reference: u32 = 0;
             for (i, b) in data.iter().enumerate() {

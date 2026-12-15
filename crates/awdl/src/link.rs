@@ -250,6 +250,9 @@ pub struct Stats {
     pub rx_gso_errors: u64,
     /// Segments written one by one after their merged packet was refused.
     pub rx_replayed: u64,
+    /// Segments whose own TCP checksum failed while coalescing was on: never merged,
+    /// written alone for the kernel to drop and count.
+    pub rx_csum_bad: u64,
 }
 
 /// Outcome of one non-blocking read step on a radio or tunnel descriptor.
@@ -330,6 +333,9 @@ impl fmt::Display for Stats {
         }
         if self.rx_gso_errors > 0 {
             write!(f, " groerr={}/{}", self.rx_gso_errors, self.rx_replayed)?;
+        }
+        if self.rx_csum_bad > 0 {
+            write!(f, " csumbad={}", self.rx_csum_bad)?;
         }
         // Silent until something has actually been sent: a link that has never carried a
         // packet should not print a row of zeroes that reads like a measurement.
@@ -1643,6 +1649,7 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
         stats.rx_tcp_reordered = tcp.reordered;
         stats.rx_tcp_retrans = tcp.retransmitted;
         stats.rx_tcp_dups = tcp.duplicates;
+        stats.rx_csum_bad = self.gro.csum_bad();
         stats
     }
 
@@ -4173,6 +4180,38 @@ mod tests {
         drain(&mut l);
         assert_eq!(l.tunnel.outbound.len(), 1);
         assert_eq!(l.stats().rx_gso_errors, 1);
+    }
+
+    #[test]
+    fn a_damaged_segment_is_written_alone_and_counted() {
+        let mut l = gro_link();
+        let me = node().addr;
+        let mut segs: Vec<Vec<u8>> = (0..4).map(|k| peer_seg(k * 1386, 1386, 5, 0)).collect();
+        segs[2][500] ^= 0x04;
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), me, 1, false, &segs));
+        drain(&mut l);
+        let out = &l.tunnel.outbound;
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            &out[0][..gro::VNET_HDR_LEN],
+            &gro::GsoMeta {
+                gso_size: 1386,
+                hdr_len: 72,
+                segs: 2
+            }
+            .header()
+        );
+        assert!(gro::tcp6_checksum_ok(&out[0][gro::VNET_HDR_LEN..]));
+        assert_eq!(
+            out[1], segs[2],
+            "alone and unchanged, for the kernel to drop"
+        );
+        assert_eq!(out[2], segs[3], "a run of one is written plain");
+        let s = l.stats();
+        assert_eq!(s.rx_csum_bad, 1);
+        assert!(s.to_string().contains(" csumbad=1"), "{s}");
     }
 
     #[test]

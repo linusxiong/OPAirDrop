@@ -129,7 +129,8 @@ impl TunDevice {
         self.vnet
     }
 
-    fn write_all(&self, iov: &[libc::iovec]) -> io::Result<()> {
+    /// One `writev`: a tun write is one packet, taken whole or not at all.
+    fn write_iov(&self, iov: &[libc::iovec]) -> io::Result<()> {
         let want: usize = iov.iter().map(|v| v.iov_len).sum();
         // SAFETY: every `iovec` points into a slice that outlives this call, with its own
         // length, and `iov.len()` is the number of them.
@@ -201,7 +202,7 @@ impl Tunnel for TunDevice {
 
     fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         if self.vnet {
-            return self.write_all(&[
+            return self.write_iov(&[
                 libc::iovec {
                     iov_base: PLAIN.as_ptr() as *mut c_void,
                     iov_len: VNET_HDR_LEN,
@@ -240,9 +241,23 @@ impl Tunnel for TunDevice {
         if !self.vnet {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        self.write_all(&[libc::iovec {
-            iov_base: frame.as_ptr() as *mut c_void,
-            iov_len: frame.len(),
-        }])
+        // SAFETY: `frame` is a live slice and the length passed is its own.
+        let n = unsafe {
+            libc::write(
+                self.fd.as_raw_fd(),
+                frame.as_ptr() as *const c_void,
+                frame.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n as usize != frame.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                format!("wrote {n} of {} bytes", frame.len()),
+            ));
+        }
+        Ok(())
     }
 }

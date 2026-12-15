@@ -9,9 +9,10 @@
 //!
 //! It runs on the build host's kernel, not the phone's; the phone's first run is the real
 //! proof. What it pins down: the kernel takes `GSO_TCPV6` packets without `NEEDS_CSUM`
-//! and verifies their checksum itself (a corrupt run is dropped), delivers merged runs in
-//! order, out of order, overlapping and duplicated, and hands the TX side MTU-sized,
-//! fully checksummed packets behind an all-zero header.
+//! and verifies their checksum itself (a merged packet spoiled after joining is dropped
+//! and counted); a damaged segment costs only itself; merged runs are delivered in order,
+//! out of order, overlapping and duplicated; and the TX side gets MTU-sized, fully
+//! checksummed packets behind an all-zero header.
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 use std::io::Read;
@@ -198,6 +199,45 @@ impl Peer {
     fn acked_segments(&self) -> usize {
         (self.acked.wrapping_sub(ISN + 1) as usize) / MSS
     }
+
+    /// Segments `[from, to)` merged from clean segments, then one payload bit flipped in
+    /// the merged packet: what a slip in the joining code would hand the kernel.
+    fn send_spoiled_merged(&mut self, from: usize, to: usize) {
+        let opts = timestamps(500, self.tsecr);
+        let mut gro = Gro::new(16);
+        let mut frames = Vec::new();
+        let mut sink = |o: Out<'_>| {
+            if let Out::Gso(m) = o {
+                frames.push(m.frame().to_vec());
+            }
+        };
+        for k in from..to {
+            let payload: Vec<u8> = (k * MSS..(k + 1) * MSS).map(byte).collect();
+            let p = segment(ISN + 1 + (k * MSS) as u32, self.ack, 0x10, &opts, &payload);
+            gro.push(&p, &mut sink);
+        }
+        gro.flush(&mut sink);
+        assert_eq!(frames.len(), 1);
+        let mut frame = frames.remove(0);
+        let at = frame.len() - 700;
+        frame[at] ^= 0x20;
+        self.tun
+            .send_gso(&frame)
+            .expect("the kernel takes the write");
+    }
+}
+
+/// `InCsumErrors` from this namespace's `/proc/net/snmp`.
+fn csum_errors() -> u64 {
+    let text = std::fs::read_to_string("/proc/net/snmp").expect("snmp");
+    let mut rows = text.lines().filter(|l| l.starts_with("Tcp:"));
+    let (names, values) = (rows.next().unwrap(), rows.next().unwrap());
+    names
+        .split_whitespace()
+        .zip(values.split_whitespace())
+        .find(|(n, _)| *n == "InCsumErrors")
+        .and_then(|(_, v)| v.parse().ok())
+        .expect("InCsumErrors")
 }
 
 fn ip(args: &[&str]) {
@@ -299,17 +339,27 @@ fn merged_runs_reach_a_local_socket_through_a_vnet_tun() {
     peer.settle();
     assert_eq!(peer.acked_segments(), 40);
 
-    // A corrupt segment: its run fails the kernel's own check and is dropped whole.
-    peer.send_run(40, 48, 16, Some(43));
+    // A corrupt segment goes alone: 40..43 merge and land, 43 is dropped by the kernel
+    // (one checksum error), 44..48 merge and wait behind the hole.
+    let errors = csum_errors();
+    assert_eq!(peer.send_run(40, 48, 16, Some(43)), (1, 2));
+    peer.settle();
+    assert_eq!(peer.acked_segments(), 43, "only the bad segment was lost");
+    assert_eq!(csum_errors(), errors + 1);
+    peer.send_run(43, 44, 16, None);
+    peer.settle();
+    assert_eq!(peer.acked_segments(), 48);
+
+    // A merged packet spoiled after joining: the kernel's own check refuses it whole.
+    let errors = csum_errors();
+    peer.send_spoiled_merged(48, 52);
     peer.settle();
     assert_eq!(
         peer.acked_segments(),
-        40,
-        "the kernel verified and refused the run"
+        48,
+        "the kernel verified the merged packet"
     );
-    peer.send_run(40, 48, 16, None);
-    peer.settle();
-    assert_eq!(peer.acked_segments(), 48);
+    assert_eq!(csum_errors(), errors + 1);
 
     // The largest run the coalescer builds at MSS 1386: 47 segments, 65 214 bytes.
     assert_eq!(peer.send_run(48, 95, 64, None), (0, 1));
