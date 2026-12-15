@@ -36,7 +36,7 @@ import android.widget.TextView;
  */
 public final class AboutActivity extends Activity {
     /** 源码仓库。行里显示的就是它，点一下交给浏览器。 */
-    private static final String REPO = "https://github.com/cyan-lamp/OPAirDrop";
+    private static final String REPO = "https://github.com/linusxiong/OPAirDrop";
     /** 开发作者酷安主页。 */
     private static final String AUTHOR_UID = "5052885";
     private static final String AUTHOR_URL = "https://www.coolapk.com/u/" + AUTHOR_UID;
@@ -319,7 +319,7 @@ public final class AboutActivity extends Activity {
         LinearLayout repoRow = chrome.featureRow(
                 IconView.REPO,
                 L10n.tr("源代码仓库", "原始碼儲存庫", "Source Repository", "ソースリポジトリ", "소스 저장소"),
-                "github.com/cyan-lamp/OPAirDrop", chevron());
+                "github.com/linusxiong/OPAirDrop", chevron());
         chrome.addRow(card, repoRow, chrome.rowHeight());
         chrome.setRowAction(repoRow, true, Scheme.CORNERS_TOP, () -> open(REPO));
 

@@ -53,9 +53,12 @@ import java.util.regex.Pattern;
  */
 public final class AppUpdater {
 
-    public static final String REPO = "https://github.com/cyan-lamp/OPAirDrop";
+    // 这个 fork 只发 SM8850（一加 15T 等）版本：更新只看 fork 自己的发布页，
+    // 而且只认文件名带 "sm8850" 的 APK，绝不下载给别的芯片编译的驱动。
+    public static final String REPO = "https://github.com/linusxiong/OPAirDrop";
+    private static final String PLATFORM_TAG = "sm8850";
     private static final String RELEASES_API =
-            "https://api.github.com/repos/cyan-lamp/OPAirDrop/releases?per_page=1";
+            "https://api.github.com/repos/linusxiong/OPAirDrop/releases?per_page=1";
     private static final int TIMEOUT_MS = 8000;
     private static final int DOWNLOAD_TIMEOUT_MS = 20000;
     private static final int MAX_REDIRECTS = 6;
@@ -206,7 +209,8 @@ public final class AppUpdater {
                     }
                     String aName = asset.optString("name", "").trim();
                     String aUrl = asset.optString("browser_download_url", "").trim();
-                    if (aName.toLowerCase(Locale.US).endsWith(".apk") && !aUrl.isEmpty()) {
+                    String lower = aName.toLowerCase(Locale.US);
+                    if (lower.endsWith(".apk") && lower.contains(PLATFORM_TAG) && !aUrl.isEmpty()) {
                         apkUrl = aUrl;
                         apkName = aName;
                         apkSize = asset.optLong("size", 0L);
