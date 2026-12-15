@@ -115,12 +115,41 @@ mod cli {
         }
     }
 
-    /// Sixteen rather than the 47 that fill 64 KB: 96 % of the per-write saving measured
-    /// on a host kernel (0.26 against 0.15 µs per segment), while an ACK of a merged
-    /// packet still keeps 62 % of an XNU sender's slow-start credit (its per-ACK cap is
-    /// ten segments; at 47 it keeps 21 %), and a refused or pruned write is a third the
-    /// size.
-    pub const DEFAULT_RX_GRO: u16 = 16;
+    /// Off until the device A/B has run: the merged packet shape is proven on a host
+    /// kernel and read in the device kernel's source, not yet seen on the phone. The arm
+    /// to test is 16 (`files/rx-gro`, see `awdl-stack.sh`), not the 47 that fill 64 KB:
+    /// 96 % of the per-write saving measured on a host kernel (0.26 against 0.15 µs per
+    /// segment), while an ACK of a merged packet still keeps 62 % of an XNU sender's
+    /// slow-start credit (its per-ACK cap is ten segments; at 47 it keeps 21 %), and a
+    /// refused or pruned write is a third the size.
+    pub const DEFAULT_RX_GRO: u16 = 0;
+
+    /// `InCsumErrors` from the `Tcp:` rows of `/proc/net/snmp`.
+    pub fn tcp_in_csum_errors(snmp: &str) -> Option<u64> {
+        let mut rows = snmp.lines().filter(|l| l.starts_with("Tcp:"));
+        let names = rows.next()?;
+        let values = rows.next()?;
+        names
+            .split_whitespace()
+            .zip(values.split_whitespace())
+            .find(|(name, _)| *name == "InCsumErrors")
+            .and_then(|(_, value)| value.parse().ok())
+    }
+
+    /// Whether `TcpInCsumErrors` rose by more than the segments coalescing already knew
+    /// were bad (each written alone, each counted once by the kernel) while merged packets
+    /// were being written: then something merged was refused by the kernel's own check,
+    /// and coalescing has to stop. System-wide, so another interface's errors can trip it
+    /// too; that errs towards off.
+    pub fn merged_csum_errors(
+        errors: (u64, u64),
+        merged_writes: (u64, u64),
+        known_bad: (u64, u64),
+    ) -> Option<u64> {
+        let rose = errors.1.saturating_sub(errors.0);
+        let expected = known_bad.1.saturating_sub(known_bad.0);
+        (merged_writes.1 > merged_writes.0 && rose > expected).then_some(rose - expected)
+    }
 
     /// Whether receive coalescing may be asked for, for the life of the process.
     ///
@@ -151,8 +180,9 @@ mod cli {
             }
         }
 
-        /// Record that the kernel refused a merged packet. True the first time, when the
-        /// caller should say so.
+        /// Record that coalescing must stop for this process: the kernel refused a merged
+        /// packet's header, or its checksum count rose while merging. True the first
+        /// time, when the caller should say so.
         pub fn refuse(&mut self) -> bool {
             let first = !self.refused && self.cap() > 0;
             self.refused = true;
@@ -393,7 +423,23 @@ mod cli {
             assert!(!args.no_live);
             assert!(!args.quiet);
             assert_eq!(args.rcvbuf_mb, 4);
-            assert_eq!(args.rx_gro, 16);
+            assert_eq!(args.rx_gro, 0, "off until the device A/B");
+        }
+
+        #[test]
+        fn the_kernels_checksum_counter_is_read_and_judged() {
+            let snmp = "Ip: Forwarding DefaultTTL\nIp: 1 64\n\
+                        Tcp: RtoAlgorithm RtoMin InSegs InErrs InCsumErrors\n\
+                        Tcp: 1 200 123456 7 42\nUdp: InDatagrams\nUdp: 5\n";
+            assert_eq!(tcp_in_csum_errors(snmp), Some(42));
+            assert_eq!(tcp_in_csum_errors("Tcp: InSegs\nTcp: 5\n"), None);
+            assert_eq!(tcp_in_csum_errors(""), None);
+            // Rose by exactly the bad segments passed on alone: expected.
+            assert_eq!(merged_csum_errors((10, 12), (5, 9), (3, 5)), None);
+            // Rose by more while merging: off.
+            assert_eq!(merged_csum_errors((10, 13), (5, 9), (3, 5)), Some(1));
+            // Rose with no merged writes in the interval: not ours to judge.
+            assert_eq!(merged_csum_errors((10, 20), (9, 9), (3, 3)), None);
         }
 
         #[test]
@@ -808,6 +854,9 @@ mod device {
         // every read, and a wake opens a new socket.
         let mut sock_packets: u64 = 0;
         let mut sock_drops: u64 = 0;
+        // (TcpInCsumErrors, merged writes, known-bad segments) at the last STAT tick, while
+        // coalescing is on; reset with every new link, whose counters start at zero.
+        let mut csum_watch: Option<(u64, u64, u64)> = None;
         let mut rx_wd_last_total: u64 = 0;
         let mut rx_wd_last_rx_us: u64 = 0;
         let mut rx_wd_last_kick_us: u64 = 0;
@@ -1032,6 +1081,36 @@ mod device {
                     sock_packets += u64::from(packets);
                     sock_drops += u64::from(drops);
                 }
+                // A merged packet the kernel's checksum refused means the joining code is
+                // wrong somewhere: stop, for the process, rather than keep losing runs.
+                if active_link.rx_gro() > 1 {
+                    let s = active_link.stats();
+                    let errors = std::fs::read_to_string("/proc/net/snmp")
+                        .ok()
+                        .and_then(|t| cli::tcp_in_csum_errors(&t));
+                    if let Some(errors) = errors {
+                        let tripped = csum_watch.and_then(|(e, m, b)| {
+                            cli::merged_csum_errors(
+                                (e, errors),
+                                (m, s.rx_gso_writes),
+                                (b, s.rx_csum_bad),
+                            )
+                        });
+                        if let Some(extra) = tripped {
+                            gro_policy.refuse();
+                            active_link.set_rx_gro(0);
+                            println!(
+                                "RX_GRO off: TcpInCsumErrors rose by {extra} more than the \
+                                 segments already bad while merging; coalescing off for this \
+                                 process"
+                            );
+                            let _ = io::stdout().flush();
+                            csum_watch = None;
+                        } else {
+                            csum_watch = Some((errors, s.rx_gso_writes, s.rx_csum_bad));
+                        }
+                    }
+                }
                 let stats = active_link.stats();
                 // A channel that changes under us — the STA roamed, or a coex policy
                 // moved the tap — leaves every slot in the schedule open at the wrong
@@ -1187,6 +1266,7 @@ mod device {
                                                 rx_wd_last_rx_us = 0;
                                                 rx_wd_last_kick_us = 0;
                                                 rx_wd_had_peer = false;
+                                                csum_watch = None;
                                                 tlvs_logged = false;
                                                 if let Some(rc) = rate_ctl.as_mut() {
                                                     rc.reset();
