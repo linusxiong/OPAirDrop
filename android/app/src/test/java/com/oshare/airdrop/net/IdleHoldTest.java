@@ -281,14 +281,51 @@ public class IdleHoldTest {
 
     @Test
     public void verdictIsReusedOnlyWhileTheFrameworkFingerprintIsUnchanged() {
-        long maxAge = 5 * 60 * S;
-        StaBand.Verdict v = new StaBand.Verdict("5180|2/36/3", at(0), 5180, 0, true);
-        assertTrue(v.usable("5180|2/36/3", at(1), maxAge));
-        assertTrue(v.usable("5180|2/36/3", at(299), maxAge));
-        assertFalse(v.usable("5180|2/36/3", at(300), maxAge));   // 太旧：重读
-        assertFalse(v.usable("5745|2/149/3", at(10), maxAge));   // 系统报的变了：重读
-        assertFalse(v.usable("5180|2/36/3", at(0) - 1, maxAge)); // 时钟倒退：不信
-        assertFalse(new StaBand.Verdict(null, at(0), 0, 0, false).usable(null, at(1), maxAge));
+        String fp = StaBand.fingerprint(5180, new String[]{"2/36/3"});
+        StaBand.Verdict v = StaBand.Verdict.fromRoot(fp, at(0), 5180, 0);
+        assertTrue(v.timeShares);
+        assertTrue(v.usable(fp, at(1)));
+        assertTrue(v.usable(fp, at(299)));
+        assertFalse(v.usable(fp, at(300)));                      // 5 分钟到了：重读
+        assertFalse(v.usable(StaBand.fingerprint(5745, new String[]{"2/149/3"}), at(10))); // 链路变了
+        assertFalse(v.usable(fp, at(0) - 1));                    // 时钟倒退：不信
+        assertFalse(new StaBand.Verdict(null, at(0), 0, 0, false, StaBand.REUSE_MS).usable(null, at(1)));
+    }
+
+    @Test
+    public void failedRootReadingIsTrustedForOneMinuteOnly() {
+        // su 超时或 iw 说没关联（读到 0），而系统说可能在 5 GHz：只信 60 秒，不让规则停掉 5 分钟。
+        String fp = StaBand.fingerprint(5180, new String[0]);
+        StaBand.Verdict failed = StaBand.Verdict.fromRoot(fp, at(0), 0, 0);
+        assertFalse(failed.timeShares);
+        assertEquals(StaBand.FAILED_REUSE_MS, failed.lifetimeMs);
+        assertEquals(60 * S, StaBand.FAILED_REUSE_MS);
+        assertTrue(failed.usable(fp, at(59)));
+        assertFalse(failed.usable(fp, at(60)));
+        // 读到了频率（不管分不分时）：照旧 5 分钟。
+        assertEquals(StaBand.REUSE_MS, StaBand.Verdict.fromRoot(fp, at(0), 5745, 80).lifetimeMs);
+        assertEquals(StaBand.REUSE_MS, StaBand.Verdict.fromRoot(fp, at(0), 5180, 0).lifetimeMs);
+    }
+
+    @Test
+    public void mloFingerprintIgnoresTheFrameworkFrequency() {
+        String[] links = {"2/36/3", "8/37/2"};
+        // 多链路时 getFrequency() 可能跟着最强链路跳：只要链路不变，指纹就不变。
+        assertEquals(StaBand.fingerprint(5180, links), StaBand.fingerprint(6135, links));
+        // 链路顺序不算变化。
+        assertEquals(StaBand.fingerprint(5180, links),
+                StaBand.fingerprint(5180, new String[]{"8/37/2", "2/36/3"}));
+        // 链路状态变了才算。
+        assertFalse(StaBand.fingerprint(5180, links)
+                .equals(StaBand.fingerprint(5180, new String[]{"2/36/2", "8/37/3"})));
+        // 单链路（没有 MLO 链路）：照旧按频率。
+        assertFalse(StaBand.fingerprint(5180, new String[0])
+                .equals(StaBand.fingerprint(5200, new String[0])));
+        assertEquals(StaBand.fingerprint(5180, null), StaBand.fingerprint(5180, new String[0]));
+        // 调用方的数组不被改动。
+        String[] order = {"8/37/2", "2/36/3"};
+        StaBand.fingerprint(0, order);
+        assertEquals("8/37/2", order[0]);
     }
 
     @Test

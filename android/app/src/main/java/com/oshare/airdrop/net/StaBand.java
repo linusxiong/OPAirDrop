@@ -48,8 +48,37 @@ final class StaBand {
         return timeShares(frameworkMhz);
     }
 
+    /** 一次 root 读数在系统报的状态不变时能复用多久。 */
+    static final long REUSE_MS = 5 * 60_000L;
     /**
-     * 最近一次 STA 结论，连同当时系统报的指纹（频率、MLO 链路）。指纹没变且不太旧时直接复用，
+     * root 没读出频率（{@code su} 超时、或 iw 说没关联）而系统说可能在 5 GHz：两边对不上，
+     * 只信它 60 秒。按 5 分钟缓存的话，一次失败的读数会让规则白白停掉 5 分钟。
+     */
+    static final long FAILED_REUSE_MS = 60_000L;
+
+    /** root 读到 {@code mhz} 之后，这个结论能复用多久。 */
+    static long reuseMs(int mhz) {
+        return mhz > 0 ? REUSE_MS : FAILED_REUSE_MS;
+    }
+
+    /**
+     * 系统报的 STA 状态的指纹，用来判断「变没变」。
+     *
+     * <p>有 MLO 链路时只用链路（频段/信道/状态）：多链路关联下 {@code getFrequency()} 可能跟着
+     * 信号最强的那条链路来回跳，拿它做指纹会让每一拍都重跑一次 root 读数。链路顺序不算变化。
+     * 没有 MLO 链路时就用系统报的频率。
+     */
+    static String fingerprint(int frameworkMhz, String[] mloLinks) {
+        if (mloLinks != null && mloLinks.length > 0) {
+            String[] sorted = mloLinks.clone();
+            java.util.Arrays.sort(sorted);
+            return "mlo:" + String.join("|", sorted);
+        }
+        return "f:" + frameworkMhz;
+    }
+
+    /**
+     * 最近一次 STA 结论，连同当时系统报的指纹与它能复用多久。指纹没变且没过期时直接复用，
      * 不再跑 root 读数；指纹一变就重读。不可变，可跨线程发布。
      */
     static final class Verdict {
@@ -58,18 +87,26 @@ final class StaBand {
         final int mhz;
         final int widthMhz;
         final boolean timeShares;
+        final long lifetimeMs;
 
-        Verdict(String fingerprint, long at, int mhz, int widthMhz, boolean timeShares) {
+        Verdict(String fingerprint, long at, int mhz, int widthMhz, boolean timeShares,
+                long lifetimeMs) {
             this.fingerprint = fingerprint;
             this.at = at;
             this.mhz = mhz;
             this.widthMhz = widthMhz;
             this.timeShares = timeShares;
+            this.lifetimeMs = lifetimeMs;
         }
 
-        boolean usable(String currentFingerprint, long now, long maxAgeMs) {
+        /** 一次 root 读数的结论：分时与否、能复用多久都由读到的频率定。 */
+        static Verdict fromRoot(String fingerprint, long at, int mhz, int widthMhz) {
+            return new Verdict(fingerprint, at, mhz, widthMhz, timeShares(mhz), reuseMs(mhz));
+        }
+
+        boolean usable(String currentFingerprint, long now) {
             return fingerprint != null && fingerprint.equals(currentFingerprint)
-                    && now >= at && now - at < maxAgeMs;
+                    && now >= at && now - at < lifetimeMs;
         }
     }
 }

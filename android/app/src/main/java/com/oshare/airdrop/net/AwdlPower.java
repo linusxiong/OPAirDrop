@@ -122,13 +122,6 @@ public final class AwdlPower {
     private static final String PREFERENCES = "opairdrop";
     /** 功能页「空闲让路 Wi-Fi」开关（默认开）。 */
     private static final String KEY_IDLE_YIELD = "power.idle_yield";
-    /**
-     * 一次 root 读到的 STA 结论能用多久：系统报的频率/MLO 链路没变时，最多这么久才再跑一次
-     * {@code su iw}（MLO 时是两个）。系统一报变化就立即重读；系统说 Wi-Fi 没开、没连上或不在
-     * 5 GHz 时根本不读。
-     */
-    private static final long STA_RECHECK_MS = 5 * 60_000L;
-
     /** 空闲让路的状态，受 {@link #STATE_LOCK} 保护。 */
     private static final IdleHold HOLD = new IdleHold();
     /** 截止时刻复查的那一拍；只在主线程上读写。 */
@@ -481,7 +474,8 @@ public final class AwdlPower {
      * {@link #onStaVerdict} 里落定，hold 也在那里、同一把锁里定下。
      *
      * <p>STA 的结论按代价从低到高取：系统（一次 binder，不要 root）说不在 5 GHz 就到此为止；系统报的
-     * 频率/MLO 链路与上次 root 读数时一样、且不到 {@link #STA_RECHECK_MS}，复用上次的结论；否则在
+     * 指纹（MLO 链路，或单链路时的频率）与上次 root 读数时一样、且没过期（读到频率时 5 分钟，没读出
+     * 来时 60 秒，见 {@link StaBand#reuseMs}），复用上次的结论；否则在
      * 射频线程上跑一次 {@code su iw}。结论被 hold 锁存，{@link #needAwake} 只看 hold 与时钟。
      */
     private static void maybeYieldToWifi(Context app, boolean bleScanActive) {
@@ -511,12 +505,13 @@ public final class AwdlPower {
         // 先问系统（不要 root）：Wi-Fi 没开、没连上、不在 5 GHz，就没有分时可言，不跑 su。
         FrameworkSta fw = readFrameworkSta(app);
         if (!fw.mayTimeShare) {
-            noteStaVerdict(new StaBand.Verdict(fw.fingerprint, now, fw.mhz, 0, false), "framework");
+            // 这个结论不进复用：下一拍照样先问系统（免费），不会走到 root。
+            noteStaVerdict(new StaBand.Verdict(fw.fingerprint, now, fw.mhz, 0, false, 0L), "framework");
             return;
         }
         // 系统报的频率/链路没变、上次 root 读数还不旧：直接用上次的结论。
         StaBand.Verdict last = staVerdict;
-        if (last != null && last.usable(fw.fingerprint, now, STA_RECHECK_MS)) {
+        if (last != null && last.usable(fw.fingerprint, now)) {
             if (last.timeShares) {
                 MAIN.post(() -> onStaVerdict(app, last));
             }
@@ -528,8 +523,8 @@ public final class AwdlPower {
         try {
             RadioSession.probeSta(app, (mhz, width) -> MAIN.post(() -> {
                 STA_PROBING.set(false);
-                StaBand.Verdict read = new StaBand.Verdict(fw.fingerprint,
-                        SystemClock.elapsedRealtime(), mhz, width, StaBand.timeShares(mhz));
+                StaBand.Verdict read = StaBand.Verdict.fromRoot(fw.fingerprint,
+                        SystemClock.elapsedRealtime(), mhz, width);
                 onStaVerdict(app, read);
             }));
         } catch (RuntimeException failed) {
@@ -570,19 +565,18 @@ public final class AwdlPower {
                 return new FrameworkSta(false, "not-associated", 0);
             }
             int mhz = info.getFrequency();
-            StringBuilder fp = new StringBuilder().append(mhz);
             boolean mlo5g = false;
             java.util.List<android.net.wifi.MloLink> links = info.getAssociatedMloLinks();
-            if (links != null) {
-                for (android.net.wifi.MloLink link : links) {
-                    fp.append('|').append(link.getBand()).append('/').append(link.getChannel())
-                            .append('/').append(link.getState());
-                    if (link.getBand() == android.net.wifi.ScanResult.WIFI_BAND_5_GHZ) {
-                        mlo5g = true;
-                    }
+            String[] parts = new String[links == null ? 0 : links.size()];
+            for (int i = 0; i < parts.length; i++) {
+                android.net.wifi.MloLink link = links.get(i);
+                parts[i] = link.getBand() + "/" + link.getChannel() + "/" + link.getState();
+                if (link.getBand() == android.net.wifi.ScanResult.WIFI_BAND_5_GHZ) {
+                    mlo5g = true;
                 }
             }
-            return new FrameworkSta(StaBand.mayTimeShare(true, true, mhz, mlo5g), fp.toString(), mhz);
+            return new FrameworkSta(StaBand.mayTimeShare(true, true, mhz, mlo5g),
+                    StaBand.fingerprint(mhz, parts), mhz);
         } catch (Throwable failed) {
             return new FrameworkSta(true, "unreadable", 0);
         }
@@ -617,7 +611,7 @@ public final class AwdlPower {
 
     /**
      * 有了 STA 结论（主线程）：分时就在锁里复核一遍并定下 hold；不分时就什么都不做，结论被缓存，
-     * 系统报的 Wi-Fi 状态不变时 {@link #STA_RECHECK_MS} 内不再用 root 读。
+     * 系统报的 Wi-Fi 状态不变时，过期前（{@link StaBand#reuseMs}）不再用 root 读。
      *
      * <p>只看 {@link StaBand#timeShares}：同在 149 上的窄频宽不分时，藏手机换不来网速。
      */
