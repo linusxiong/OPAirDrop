@@ -50,6 +50,7 @@
 
 pub mod action;
 pub mod frame;
+pub mod gro;
 pub mod link;
 pub mod mac;
 pub mod rxseq;

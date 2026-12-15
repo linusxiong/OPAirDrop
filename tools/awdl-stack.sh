@@ -2076,6 +2076,10 @@ start_daemon() {
         if [ "${TX_ADDBA:-0}" = 1 ]; then set -- "$@" --tx-addba; fi
         knob=$(daemon_knob "${RCVBUF_MB:-}" rcvbuf-mb 1 64)
         if [ -n "$knob" ]; then set -- "$@" --rcvbuf-mb "$knob"; fi
+        # Receive coalescing cap (awdld default 16); 0 is the off switch, e.g.
+        # `su -c 'echo 0 > /data/data/com.oshare.airdrop/files/rx-gro'`.
+        knob=$(daemon_knob "${RX_GRO:-}" rx-gro 0 64)
+        if [ -n "$knob" ]; then set -- "$@" --rx-gro "$knob"; fi
         if [ -x "$BASE/wonder-ven" ]; then
             set -- "$@" --wonder-ven "$BASE/wonder-ven" --wifi-if "$AWDL_IF" \
                 --rate-wide "$RATE_WIDE" --rate-busy-bytes "$RATE_BUSY_BYTES"
