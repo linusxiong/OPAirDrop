@@ -52,7 +52,9 @@ use std::io;
 
 use crate::action::{self, NodeInfo};
 use crate::frame::{self, Inbound};
+use crate::gro::{Gro, Out};
 use crate::mac::Mac;
+use crate::rxseq::{self, L2Seq, TcpSeq};
 use crate::schedule::{MapVerdict, Schedule, AW_PERIOD_TU, PSF_INTERVAL_TU, SLOT_TU, TU_US};
 
 /// The radio, as this layer needs it: raw 802.11 frames in and out.
@@ -97,6 +99,18 @@ pub trait Tunnel {
 
     /// Hand one packet to the kernel.
     fn send(&mut self, packet: &[u8]) -> io::Result<()>;
+
+    /// Whether [`Tunnel::send_gso`] works: the tunnel carries a `virtio_net_hdr`.
+    fn gso(&self) -> bool {
+        false
+    }
+
+    /// Hand the kernel one merged packet: `frame` is its [`crate::gro::VNET_HDR_LEN`]-byte
+    /// header followed by the packet ([`crate::gro::Merged::frame`]).
+    fn send_gso(&mut self, frame: &[u8]) -> io::Result<()> {
+        let _ = frame;
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// What has crossed the link, in totals a status line can print.
@@ -201,6 +215,44 @@ pub struct Stats {
     pub tx_wait_n: u64,
     /// Those waits, bucketed by [`WAIT_BUCKETS_US`]; the last bucket is "over the top".
     pub tx_wait_buckets: [u64; 7],
+    /// 802.11 sequence accounting of unicast QoS data addressed to this node, per sender
+    /// and TID (see [`rxseq::L2Seq`]): jumps forward, frames that filled a jump late,
+    /// numbers given up, repeats, and frames with the retry bit.
+    pub rx_l2_gaps: u64,
+    /// See [`Stats::rx_l2_gaps`].
+    pub rx_l2_late: u64,
+    /// See [`Stats::rx_l2_gaps`].
+    pub rx_l2_lost: u64,
+    /// See [`Stats::rx_l2_gaps`].
+    pub rx_l2_dups: u64,
+    /// See [`Stats::rx_l2_gaps`].
+    pub rx_l2_retries: u64,
+    /// TCP sequence accounting of inbound data (see [`rxseq::TcpSeq`]): holes opened,
+    /// and segments below the highest sequence split into reordered originals,
+    /// retransmissions and duplicates. Apart because only the last two cost the peer a
+    /// send; the first is the radio path handing frames up out of order.
+    pub rx_tcp_holes: u64,
+    /// See [`Stats::rx_tcp_holes`].
+    pub rx_tcp_reordered: u64,
+    /// See [`Stats::rx_tcp_holes`].
+    pub rx_tcp_retrans: u64,
+    /// See [`Stats::rx_tcp_holes`].
+    pub rx_tcp_dups: u64,
+    /// Writes to the tunnel on the receive side, plain or merged: the number receive
+    /// coalescing ([`Link::set_rx_gro`]) exists to cut. `rx_packets` counts packets.
+    pub rx_writes: u64,
+    /// Of those, merged packets the kernel took, and the segments they carried.
+    pub rx_gso_writes: u64,
+    /// See [`Stats::rx_gso_writes`].
+    pub rx_gso_segs: u64,
+    /// Merged packets the kernel refused; their segments were written one by one instead
+    /// ([`Stats::rx_replayed`]).
+    pub rx_gso_errors: u64,
+    /// Segments written one by one after their merged packet was refused.
+    pub rx_replayed: u64,
+    /// Segments whose own TCP checksum failed while coalescing was on: never merged,
+    /// written alone for the kernel to drop and count.
+    pub rx_csum_bad: u64,
 }
 
 /// Outcome of one non-blocking read step on a radio or tunnel descriptor.
@@ -250,6 +302,40 @@ impl fmt::Display for Stats {
                 " park={}/{}/{}",
                 self.park_acks, self.park_reopens, self.park_mispredicts
             )?;
+        }
+        let l2 = [
+            self.rx_l2_gaps,
+            self.rx_l2_late,
+            self.rx_l2_lost,
+            self.rx_l2_dups,
+            self.rx_l2_retries,
+        ];
+        if l2.iter().any(|&n| n > 0) {
+            write!(f, " l2={}/{}/{}/{}/{}", l2[0], l2[1], l2[2], l2[3], l2[4])?;
+        }
+        let tcp = [
+            self.rx_tcp_holes,
+            self.rx_tcp_reordered,
+            self.rx_tcp_retrans,
+            self.rx_tcp_dups,
+        ];
+        if tcp.iter().any(|&n| n > 0) {
+            write!(f, " tcp={}/{}/{}/{}", tcp[0], tcp[1], tcp[2], tcp[3])?;
+        }
+        // Writes / merged writes / segments in them: present in both arms of an A/B, so
+        // writes per second compare directly.
+        if self.rx_writes > 0 {
+            write!(
+                f,
+                " gro={}/{}/{}",
+                self.rx_writes, self.rx_gso_writes, self.rx_gso_segs
+            )?;
+        }
+        if self.rx_gso_errors > 0 {
+            write!(f, " groerr={}/{}", self.rx_gso_errors, self.rx_replayed)?;
+        }
+        if self.rx_csum_bad > 0 {
+            write!(f, " csumbad={}", self.rx_csum_bad)?;
         }
         // Silent until something has actually been sent: a link that has never carried a
         // packet should not print a row of zeroes that reads like a measurement.
@@ -832,6 +918,62 @@ pub struct Link<R: Radio, T: Tunnel> {
     park: Option<Park>,
     /// A peer whose predicted departures proved wrong, and until when it is not parked.
     park_distrust: Option<(Mac, u64)>,
+    /// Receive-side sequence accounting; observation only (see [`crate::rxseq`]).
+    l2_seq: L2Seq,
+    tcp_seq: TcpSeq,
+    /// Receive coalescing, off until [`Link::set_rx_gro`] turns it on for a tunnel that
+    /// can take merged packets.
+    gro: Gro,
+    /// Where a refused merged packet is rebuilt into its segments.
+    rx_scratch: Vec<u8>,
+    /// The kernel refused a merged packet's header (`EINVAL`): coalescing is off for good.
+    gro_refused: bool,
+}
+
+/// Write what receive coalescing hands on. A merged packet the kernel refuses for any
+/// reason is written again as its original segments, so a refusal costs no data; only
+/// `EINVAL` — the kernel rejecting the header itself — also sets `refused`, which turns
+/// coalescing off for the rest of the process.
+fn rx_emit<T: Tunnel>(
+    tunnel: &mut T,
+    stats: &mut Stats,
+    scratch: &mut Vec<u8>,
+    refused: &mut bool,
+    out: Out<'_>,
+) {
+    match out {
+        Out::Plain(packet) => {
+            stats.rx_writes += 1;
+            if tunnel.send(packet).is_err() {
+                stats.rx_errors += 1;
+            }
+        }
+        Out::Gso(merged) => {
+            if !*refused {
+                stats.rx_writes += 1;
+                match tunnel.send_gso(merged.frame()) {
+                    Ok(()) => {
+                        stats.rx_gso_writes += 1;
+                        stats.rx_gso_segs += u64::from(merged.segs());
+                        return;
+                    }
+                    Err(err) => {
+                        stats.rx_gso_errors += 1;
+                        if err.kind() == io::ErrorKind::InvalidInput {
+                            *refused = true;
+                        }
+                    }
+                }
+            }
+            merged.segments(scratch, |segment| {
+                stats.rx_writes += 1;
+                stats.rx_replayed += 1;
+                if tunnel.send(segment).is_err() {
+                    stats.rx_errors += 1;
+                }
+            });
+        }
+    }
 }
 
 impl<R: Radio, T: Tunnel> Link<R, T> {
@@ -880,6 +1022,72 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
             rx_bulk_us: 0,
             park: None,
             park_distrust: None,
+            l2_seq: L2Seq::default(),
+            tcp_seq: TcpSeq::default(),
+            gro: Gro::default(),
+            rx_scratch: Vec::new(),
+            gro_refused: false,
+        }
+    }
+
+    /// Join up to `max_segs` in-order TCP segments of a flow into one packet per tunnel
+    /// write ([`crate::gro`]); 0 turns it off. Ignored unless the tunnel takes merged
+    /// packets ([`Tunnel::gso`]) and the kernel has not refused one. Whatever is held is
+    /// written first.
+    ///
+    /// Off by default, so a caller that never calls [`Link::rx_flush`] cannot strand data.
+    pub fn set_rx_gro(&mut self, max_segs: u16) {
+        let max_segs = if self.tunnel.gso() && !self.gro_refused {
+            max_segs
+        } else {
+            0
+        };
+        let Link {
+            gro,
+            tunnel,
+            stats,
+            rx_scratch,
+            gro_refused,
+            ..
+        } = self;
+        gro.set_max_segs(max_segs, &mut |out| {
+            rx_emit(tunnel, stats, rx_scratch, gro_refused, out)
+        });
+    }
+
+    /// The segment cap in force; 0 or 1 is off.
+    pub fn rx_gro(&self) -> u16 {
+        self.gro.max_segs()
+    }
+
+    /// Whether the kernel refused a merged packet's header, which turned coalescing off.
+    /// A caller that re-opens the link should not ask for it again.
+    pub fn rx_gro_refused(&self) -> bool {
+        self.gro_refused
+    }
+
+    /// Write whatever receive coalescing still holds. Call at the end of every drain of
+    /// the radio, before waiting again.
+    pub fn rx_flush(&mut self) {
+        if self.gro.is_idle() {
+            return;
+        }
+        let Link {
+            gro,
+            tunnel,
+            stats,
+            rx_scratch,
+            gro_refused,
+            ..
+        } = self;
+        gro.flush(&mut |out| rx_emit(tunnel, stats, rx_scratch, gro_refused, out));
+        self.after_rx_emit();
+    }
+
+    /// Turn coalescing off once the kernel has refused it.
+    fn after_rx_emit(&mut self) {
+        if self.gro_refused && self.gro.max_segs() > 0 {
+            self.set_rx_gro(0);
         }
     }
 
@@ -1434,7 +1642,20 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
 
     /// The totals so far.
     pub fn stats(&self) -> Stats {
-        self.stats
+        let mut stats = self.stats;
+        let l2 = self.l2_seq.counts();
+        stats.rx_l2_gaps = l2.gaps;
+        stats.rx_l2_late = l2.late;
+        stats.rx_l2_lost = l2.lost;
+        stats.rx_l2_dups = l2.dups;
+        stats.rx_l2_retries = l2.retries;
+        let tcp = self.tcp_seq.counts();
+        stats.rx_tcp_holes = tcp.holes;
+        stats.rx_tcp_reordered = tcp.reordered;
+        stats.rx_tcp_retrans = tcp.retransmitted;
+        stats.rx_tcp_dups = tcp.duplicates;
+        stats.rx_csum_bad = self.gro.csum_bad();
+        stats
     }
 
     /// 时钟源那个 peer 最近一次 presence 帧的时刻（微秒，调度时钟）。
@@ -2192,6 +2413,13 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
         if let Some(mhz) = frame::phy_mhz(frame) {
             self.phy_mhz = Some(mhz);
         }
+        // Before the A-MSDU split: the sequence number belongs to the MPDU, however many
+        // packets it carries.
+        if let Some(h) = rxseq::l2_header(frame) {
+            if h.dst == self.node.addr && h.src != self.node.addr && h.frag == 0 {
+                self.l2_seq.note(h.src, h.tid, h.sn, h.retry);
+            }
+        }
         // 802.11 QoS A-MSDU data frames carry multiple AWDL IPv6 subframes behind one MAC
         // header (used by iPhone whenever our ADDBA Response advertises A-MSDU Supported).
         let mut amsdu_forwarded = false;
@@ -2218,15 +2446,8 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
                     self.rx_bulk_us = now_us;
                 }
             }
-            match self.tunnel.send(sub.packet) {
-                Ok(()) => {
-                    self.stats.rx_packets += 1;
-                    self.stats.rx_bytes += sub.packet.len() as u64;
-                    amsdu_forwarded = true;
-                }
-                Err(_) => {
-                    self.stats.rx_errors += 1;
-                }
+            if self.rx_deliver(sub.packet, sub.dst == self.node.addr) {
+                amsdu_forwarded = true;
             }
         }) {
             if !amsdu_seen {
@@ -2298,24 +2519,49 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
                         self.rx_bulk_us = now_us;
                     }
                 }
-                match self.tunnel.send(packet) {
-                    Ok(()) => {
-                        self.stats.rx_packets += 1;
-                        self.stats.rx_bytes += packet.len() as u64;
-                        Ok(Step::Forwarded)
-                    }
-                    Err(_) => {
-                        self.stats.rx_errors += 1;
-                        Ok(Step::Discarded)
-                    }
-                }
+                Ok(if self.rx_deliver(packet, dst == self.node.addr) {
+                    Step::Forwarded
+                } else {
+                    Step::Discarded
+                })
             }
         }
     }
 
-    /// Convenience wrapper over [`Link::down_step`] returning `true` when a packet was forwarded.
+    /// Hand one received IPv6 packet towards the kernel: written now, or held by receive
+    /// coalescing until the next [`Link::rx_flush`] at the latest.
+    ///
+    /// Counted in `rx_packets` here, on acceptance, because a held packet is written at
+    /// the end of the drain; a write the kernel refuses is counted in `rx_errors` then.
+    /// `to_us` says it was addressed to this node rather than to a group, which is what
+    /// the TCP sequence accounting follows.
+    fn rx_deliver(&mut self, packet: &[u8], to_us: bool) -> bool {
+        if to_us {
+            self.tcp_seq.note(packet);
+        }
+        self.stats.rx_packets += 1;
+        self.stats.rx_bytes += packet.len() as u64;
+        let Link {
+            gro,
+            tunnel,
+            stats,
+            rx_scratch,
+            gro_refused,
+            ..
+        } = self;
+        gro.push(packet, &mut |out| {
+            rx_emit(tunnel, stats, rx_scratch, gro_refused, out)
+        });
+        self.after_rx_emit();
+        true
+    }
+
+    /// Convenience wrapper over [`Link::down_step`] returning `true` when a packet was
+    /// forwarded; it flushes receive coalescing, so nothing is left held.
     pub fn down(&mut self, buf: &mut [u8], now_us: u64) -> io::Result<bool> {
-        Ok(matches!(self.down_step(buf, now_us)?, Step::Forwarded))
+        let step = self.down_step(buf, now_us);
+        self.rx_flush();
+        Ok(matches!(step?, Step::Forwarded))
     }
 
     /// Update the active unicast `data_peer` without letting small background control/mDNS/probe
@@ -2673,12 +2919,42 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gro;
     use crate::schedule::{SLOTS, SLOT_US};
 
     /// A radio and a tunnel that keep their frames in a queue.
     struct Mock {
         inbound: Vec<Vec<u8>>,
         outbound: Vec<Vec<u8>>,
+        /// As a tunnel: takes merged packets, recorded in `outbound` with their header.
+        gso: bool,
+        /// As a tunnel: what `send_gso` answers instead of taking the packet.
+        gso_err: Option<io::ErrorKind>,
+        /// As a tunnel: what a read looks like before the device strips it.
+        framing: Framing,
+    }
+
+    /// How a tunnel read reaches the link.
+    #[derive(Clone, Copy, Debug)]
+    enum Framing {
+        /// A plain tun: the packet.
+        Plain,
+        /// An `IFF_VNET_HDR` tun handing this header in front of the packet.
+        Header([u8; gro::VNET_HDR_LEN]),
+        /// An `IFF_VNET_HDR` tun with checksum offload: `NEEDS_CSUM`, the TCP checksum
+        /// field holding only the pseudo-header sum.
+        NeedsCsum,
+    }
+
+    /// The vnet framings a TX path must not be able to tell from [`Framing::Plain`].
+    fn vnet_framings() -> [Framing; 3] {
+        let mut data_valid = gro::PLAIN_HEADER;
+        data_valid[0] = 2;
+        [
+            Framing::Header(gro::PLAIN_HEADER),
+            Framing::Header(data_valid),
+            Framing::NeedsCsum,
+        ]
     }
 
     impl Mock {
@@ -2686,6 +2962,9 @@ mod tests {
             Mock {
                 inbound: Vec::new(),
                 outbound: Vec::new(),
+                gso: false,
+                gso_err: None,
+                framing: Framing::Plain,
             }
         }
     }
@@ -2711,13 +2990,52 @@ mod tests {
             if self.inbound.is_empty() {
                 return Ok(None);
             }
-            let packet = self.inbound.remove(0);
+            let mut packet = self.inbound.remove(0);
+            let header = match self.framing {
+                Framing::Plain => None,
+                Framing::Header(h) => Some(h),
+                Framing::NeedsCsum if packet.len() >= 60 && packet[6] == 6 => {
+                    // What the kernel leaves for a device that finishes checksums.
+                    let mut sum: u32 = packet[8..40]
+                        .chunks(2)
+                        .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+                        .sum();
+                    sum += (packet.len() - 40) as u32 + 6;
+                    while sum >> 16 != 0 {
+                        sum = (sum & 0xffff) + (sum >> 16);
+                    }
+                    packet[56..58].copy_from_slice(&(sum as u16).to_be_bytes());
+                    let mut h = gro::PLAIN_HEADER;
+                    h[0] = 1;
+                    h[6..8].copy_from_slice(&40u16.to_ne_bytes());
+                    h[8..10].copy_from_slice(&16u16.to_ne_bytes());
+                    Some(h)
+                }
+                Framing::NeedsCsum => Some(gro::PLAIN_HEADER),
+            };
             let n = packet.len().min(buf.len());
             buf[..n].copy_from_slice(&packet[..n]);
+            // What `TunDevice::recv` does after its `readv`.
+            if let Some(h) = header {
+                gro::finish_read(&h, &mut buf[..n]);
+            }
             Ok(Some(n))
         }
         fn send(&mut self, packet: &[u8]) -> io::Result<()> {
             self.outbound.push(packet.to_vec());
+            Ok(())
+        }
+        fn gso(&self) -> bool {
+            self.gso
+        }
+        fn send_gso(&mut self, frame: &[u8]) -> io::Result<()> {
+            if !self.gso {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            if let Some(kind) = self.gso_err {
+                return Err(kind.into());
+            }
+            self.outbound.push(frame.to_vec());
             Ok(())
         }
     }
@@ -3644,6 +3962,312 @@ mod tests {
         assert!(!l.up(&mut buf, 0).expect("up"));
     }
 
+    /// A TCP/IPv6 data segment from the peer to this node: timestamps option, ACK flag
+    /// plus `flags`, a payload pattern keyed on `seq`, and a correct checksum.
+    fn peer_seg(seq: u32, len: usize, tsval: u32, flags: u8) -> Vec<u8> {
+        let mut p = vec![0u8; 40 + 32 + len];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&((32 + len) as u16).to_be_bytes());
+        p[6] = 6;
+        p[7] = 64;
+        p[8..24].copy_from_slice(&peer().link_local());
+        p[24..40].copy_from_slice(&node().addr.link_local());
+        p[40..42].copy_from_slice(&59861u16.to_be_bytes());
+        p[42..44].copy_from_slice(&8770u16.to_be_bytes());
+        p[44..48].copy_from_slice(&seq.to_be_bytes());
+        p[48..52].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+        p[52] = 8 << 4;
+        p[53] = 0x10 | flags;
+        p[54..56].copy_from_slice(&2048u16.to_be_bytes());
+        p[60..64].copy_from_slice(&[1, 1, 8, 10]);
+        p[64..68].copy_from_slice(&tsval.to_be_bytes());
+        p[68..72].copy_from_slice(&7u32.to_be_bytes());
+        for (i, b) in p[72..].iter_mut().enumerate() {
+            *b = (seq as usize).wrapping_add(i * 7) as u8;
+        }
+        let sum = tcp_checksum(&p);
+        p[56..58].copy_from_slice(&sum.to_be_bytes());
+        p
+    }
+
+    /// An A-MSDU data frame from `src` to `dst` carrying `packets`, with 802.11 sequence
+    /// number `sn` and the retry bit when `retry`.
+    fn amsdu_frame(src: Mac, dst: Mac, sn: u16, retry: bool, packets: &[Vec<u8>]) -> Vec<u8> {
+        let mut f = frame::radiotap(36).to_vec();
+        let fc = frame::FC_QOS_DATA | if retry { 0x0800 } else { 0 };
+        f.extend_from_slice(&fc.to_le_bytes());
+        f.extend_from_slice(&[0, 0]);
+        f.extend_from_slice(dst.as_slice());
+        f.extend_from_slice(src.as_slice());
+        f.extend_from_slice(Mac::AWDL_BSSID.as_slice());
+        f.extend_from_slice(&((sn & 0x0fff) << 4).to_le_bytes());
+        f.extend_from_slice(&0x0080u16.to_le_bytes());
+        for (i, pkt) in packets.iter().enumerate() {
+            let sub_len = 16 + pkt.len();
+            f.extend_from_slice(dst.as_slice());
+            f.extend_from_slice(src.as_slice());
+            f.extend_from_slice(&(sub_len as u16).to_be_bytes());
+            f.extend_from_slice(&frame::LLC_SNAP);
+            f.extend_from_slice(&frame::DATA_HEAD.to_le_bytes());
+            f.extend_from_slice(&(i as u16).to_le_bytes());
+            f.extend_from_slice(&[0, 0]);
+            f.extend_from_slice(&frame::ETHERTYPE_IPV6.to_be_bytes());
+            f.extend_from_slice(pkt);
+            if i + 1 < packets.len() {
+                f.resize(f.len() + (4 - (14 + sub_len) % 4) % 4, 0);
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn a_retried_mpdu_handed_up_late_is_counted_as_reorder_not_loss() {
+        let mut l = link();
+        let me = node().addr;
+        let segs: Vec<Vec<u8>> = (0..12).map(|k| peer_seg(k * 100, 100, 9, 0)).collect();
+        // Three A-MSDUs of four; the middle one (sn 2, retried) arrives last.
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), me, 1, false, &segs[0..4]));
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), me, 3, false, &segs[8..12]));
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), me, 2, true, &segs[4..8]));
+        let mut buf = [0u8; 4096];
+        for _ in 0..3 {
+            assert!(l.down(&mut buf, 2_000_000).expect("down"));
+        }
+        let s = l.stats();
+        assert_eq!(s.rx_packets, 12);
+        assert_eq!(
+            (
+                s.rx_l2_gaps,
+                s.rx_l2_late,
+                s.rx_l2_lost,
+                s.rx_l2_dups,
+                s.rx_l2_retries
+            ),
+            (1, 1, 0, 0, 1)
+        );
+        assert_eq!(
+            (
+                s.rx_tcp_holes,
+                s.rx_tcp_reordered,
+                s.rx_tcp_retrans,
+                s.rx_tcp_dups
+            ),
+            (1, 4, 0, 0)
+        );
+        let line = s.to_string();
+        assert!(line.contains(" l2=1/1/0/0/1"), "{line}");
+        assert!(line.contains(" tcp=1/4/0/0"), "{line}");
+    }
+
+    /// A link whose tunnel takes merged packets, coalescing up to 16.
+    fn gro_link() -> Link<Mock, Mock> {
+        let mut l = link();
+        l.tunnel.gso = true;
+        l.set_rx_gro(16);
+        assert_eq!(l.rx_gro(), 16);
+        l
+    }
+
+    /// Two A-MSDUs of four contiguous segments each from the peer to this node.
+    fn eight_segments(l: &mut Link<Mock, Mock>) -> Vec<Vec<u8>> {
+        let me = node().addr;
+        let segs: Vec<Vec<u8>> = (0..8).map(|k| peer_seg(k * 1386, 1386, 5, 0)).collect();
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), me, 1, false, &segs[0..4]));
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), me, 2, false, &segs[4..8]));
+        segs
+    }
+
+    fn drain(l: &mut Link<Mock, Mock>) {
+        let mut buf = vec![0u8; 16 * 1024];
+        while l.down_step(&mut buf, 2_000_000).expect("down") != Step::Empty {}
+        l.rx_flush();
+    }
+
+    #[test]
+    fn receive_coalescing_turns_a_drain_of_amsdus_into_one_write() {
+        let mut l = gro_link();
+        let segs = eight_segments(&mut l);
+        let mut buf = [0u8; 8192];
+        // Held until the drain ends.
+        assert_eq!(
+            l.down_step(&mut buf, 2_000_000).expect("down"),
+            Step::Forwarded
+        );
+        assert!(l.tunnel.outbound.is_empty());
+        drain(&mut l);
+        assert_eq!(l.tunnel.outbound.len(), 1);
+        let frame = &l.tunnel.outbound[0];
+        let meta = gro::GsoMeta {
+            gso_size: 1386,
+            hdr_len: 72,
+            segs: 8,
+        };
+        assert_eq!(&frame[..gro::VNET_HDR_LEN], &meta.header());
+        let packet = &frame[gro::VNET_HDR_LEN..];
+        assert!(gro::tcp6_checksum_ok(packet), "the kernel will verify this");
+        let payload: Vec<u8> = segs.iter().flat_map(|s| s[72..].to_vec()).collect();
+        assert_eq!(&packet[72..], &payload[..]);
+        assert_eq!(&packet[44..48], &segs[0][44..48]);
+        let s = l.stats();
+        assert_eq!(
+            (s.rx_packets, s.rx_writes, s.rx_gso_writes, s.rx_gso_segs),
+            (8, 1, 1, 8)
+        );
+        assert_eq!(s.rx_bytes, segs.iter().map(|p| p.len() as u64).sum::<u64>());
+        assert!(s.to_string().contains(" gro=1/1/8"), "{s}");
+    }
+
+    #[test]
+    fn receive_coalescing_is_off_by_default_and_without_a_gso_tunnel() {
+        // A tunnel that cannot take merged packets: asking changes nothing.
+        let mut l = link();
+        l.set_rx_gro(16);
+        assert_eq!(l.rx_gro(), 0);
+        let segs = eight_segments(&mut l);
+        drain(&mut l);
+        assert_eq!(l.tunnel.outbound, segs);
+        // A tunnel that can, but nobody asked.
+        let mut l = link();
+        l.tunnel.gso = true;
+        let segs = eight_segments(&mut l);
+        drain(&mut l);
+        assert_eq!(l.tunnel.outbound, segs);
+        assert!(l.stats().to_string().contains(" gro=8/0/0"));
+    }
+
+    #[test]
+    fn a_refused_header_is_replayed_byte_for_byte_and_turns_coalescing_off() {
+        let mut l = gro_link();
+        l.tunnel.gso_err = Some(io::ErrorKind::InvalidInput);
+        let segs = eight_segments(&mut l);
+        drain(&mut l);
+        assert_eq!(l.tunnel.outbound, segs, "every segment as it arrived");
+        assert!(l.rx_gro_refused());
+        assert_eq!(l.rx_gro(), 0);
+        // Asking again on this link is ignored; later traffic goes plain, untried.
+        l.set_rx_gro(16);
+        assert_eq!(l.rx_gro(), 0);
+        l.tunnel.outbound.clear();
+        let segs: Vec<Vec<u8>> = (8..12).map(|k| peer_seg(k * 1386, 1386, 5, 0)).collect();
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), node().addr, 3, false, &segs));
+        drain(&mut l);
+        assert_eq!(l.tunnel.outbound, segs);
+        let s = l.stats();
+        assert_eq!((s.rx_gso_errors, s.rx_replayed, s.rx_errors), (1, 8, 0));
+        assert!(s.to_string().contains(" groerr=1/8"), "{s}");
+    }
+
+    #[test]
+    fn any_other_refusal_is_replayed_and_coalescing_stays_on() {
+        let mut l = gro_link();
+        l.tunnel.gso_err = Some(io::ErrorKind::OutOfMemory);
+        let segs = eight_segments(&mut l);
+        drain(&mut l);
+        assert_eq!(l.tunnel.outbound, segs);
+        assert!(!l.rx_gro_refused());
+        assert_eq!(l.rx_gro(), 16);
+        // Memory back: the next drain merges again.
+        l.tunnel.gso_err = None;
+        l.tunnel.outbound.clear();
+        eight_segments(&mut l);
+        drain(&mut l);
+        assert_eq!(l.tunnel.outbound.len(), 1);
+        assert_eq!(l.stats().rx_gso_errors, 1);
+    }
+
+    #[test]
+    fn a_damaged_segment_is_written_alone_and_counted() {
+        let mut l = gro_link();
+        let me = node().addr;
+        let mut segs: Vec<Vec<u8>> = (0..4).map(|k| peer_seg(k * 1386, 1386, 5, 0)).collect();
+        segs[2][500] ^= 0x04;
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), me, 1, false, &segs));
+        drain(&mut l);
+        let out = &l.tunnel.outbound;
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            &out[0][..gro::VNET_HDR_LEN],
+            &gro::GsoMeta {
+                gso_size: 1386,
+                hdr_len: 72,
+                segs: 2
+            }
+            .header()
+        );
+        assert!(gro::tcp6_checksum_ok(&out[0][gro::VNET_HDR_LEN..]));
+        assert_eq!(
+            out[1], segs[2],
+            "alone and unchanged, for the kernel to drop"
+        );
+        assert_eq!(out[2], segs[3], "a run of one is written plain");
+        let s = l.stats();
+        assert_eq!(s.rx_csum_bad, 1);
+        assert!(s.to_string().contains(" csumbad=1"), "{s}");
+    }
+
+    #[test]
+    fn other_traffic_in_an_amsdu_passes_without_reordering_the_flow() {
+        let mut l = gro_link();
+        let me = node().addr;
+        let mut udp = ipv6_to(&me.link_local(), 8);
+        udp[8..24].copy_from_slice(&peer().link_local());
+        let a: Vec<Vec<u8>> = (0..4).map(|k| peer_seg(k * 1386, 1386, 5, 0)).collect();
+        // A pure ACK of the same flow in the middle flushes what came before it.
+        let ack = peer_seg(4 * 1386, 0, 5, 0);
+        let b: Vec<Vec<u8>> = (4..6).map(|k| peer_seg(k * 1386, 1386, 5, 0)).collect();
+        let sub = vec![
+            a[0].clone(),
+            a[1].clone(),
+            udp.clone(),
+            a[2].clone(),
+            a[3].clone(),
+            ack.clone(),
+            b[0].clone(),
+            b[1].clone(),
+        ];
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), me, 1, false, &sub));
+        drain(&mut l);
+        let out = &l.tunnel.outbound;
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0], udp);
+        assert_eq!(
+            &out[1][..gro::VNET_HDR_LEN],
+            &gro::GsoMeta {
+                gso_size: 1386,
+                hdr_len: 72,
+                segs: 4
+            }
+            .header()
+        );
+        assert_eq!(out[2], ack);
+        assert_eq!(
+            &out[3][..gro::VNET_HDR_LEN],
+            &gro::GsoMeta {
+                gso_size: 1386,
+                hdr_len: 72,
+                segs: 2
+            }
+            .header()
+        );
+        assert_eq!(l.stats().rx_packets, 8);
+    }
+
     /// A presence frame from a node that is not this one, plus the boundary it announces.
     ///
     /// `anchored_us` is the peer's own slot origin, so passing a value a little in the
@@ -4127,8 +4751,24 @@ mod tests {
 
     #[test]
     fn acks_close_the_window_before_a_long_absence_and_reopen_it_on_return() {
+        parking_through(Framing::Plain);
+    }
+
+    /// The TX path reads the same bytes through a vnet-header tunnel, so it sends the
+    /// same frames: zero-window rewrite (with its incremental checksum) and reopen alike.
+    #[test]
+    fn parking_is_byte_identical_through_a_vnet_tunnel() {
+        let plain = parking_through(Framing::Plain);
+        for framing in vnet_framings() {
+            assert_eq!(parking_through(framing), plain, "{framing:?}");
+        }
+    }
+
+    /// The parking walk-through, the tunnel framed as `framing`; the frames sent.
+    fn parking_through(framing: Framing) -> Vec<Vec<u8>> {
         let mid = ANCHOR_US + SLOT_US + 30 * TU_US;
         let mut l = parking_link(6, mid - 1_000);
+        l.tunnel.framing = framing;
         let mut buf = [0u8; 2048];
 
         // Mid-run, receiving: the ACK goes out as the kernel wrote it.
@@ -4194,6 +4834,7 @@ mod tests {
         assert!(l.park.is_none());
         assert_eq!(l.radio.outbound.len(), 5);
         assert!(l.stats.to_string().contains(" park=2/2/0"));
+        l.radio.outbound
     }
 
     #[test]
@@ -4405,6 +5046,20 @@ mod tests {
 
     #[test]
     fn newer_pure_tcp_ack_supersedes_older_burst_copies_while_keeping_tail_burst() {
+        supersede_through(Framing::Plain);
+    }
+
+    #[test]
+    fn pure_ack_supersede_is_unchanged_through_a_vnet_tunnel() {
+        let plain = supersede_through(Framing::Plain);
+        // These ACKs carry no checksum, so only the header-only framings are byte-equal.
+        for framing in &vnet_framings()[..2] {
+            assert_eq!(supersede_through(*framing), plain, "{framing:?}");
+        }
+    }
+
+    /// The supersede walk-through, the tunnel framed as `framing`; the packets queued.
+    fn supersede_through(framing: Framing) -> Vec<(Vec<u8>, u8, u8)> {
         fn pure_ack(dst_mac: Mac, ack_seq: u32, flags: u8, with_sack: bool) -> Vec<u8> {
             let tcp_len = if with_sack { 32 } else { 20 };
             let mut pkt = vec![0u8; 40 + tcp_len];
@@ -4454,6 +5109,7 @@ mod tests {
         );
 
         let mut l = Link::new(Mock::new(), Mock::new(), node(), 0, 36);
+        l.tunnel.framing = framing;
         let mut buf = [0u8; 2048];
         // Enqueue ACK #1000, send its 1st of 4 burst copies (3 remain waiting for +16/+32/+48 ms).
         l.tunnel.inbound.push(a1);
@@ -4482,16 +5138,34 @@ mod tests {
         assert_eq!(l.up_step(&mut buf, 13_500).unwrap(), Step::Forwarded);
         assert_eq!(l.queue.len(), 2);
         assert_eq!(l.queue[1].copies, 1);
+        l.queue
+            .iter()
+            .map(|e| (e.packet.clone(), e.copies, e.remaining))
+            .collect()
     }
 
     #[test]
     fn dms_wraps_ipv6_multicast_into_unicast_80211_frames_for_live_peers() {
+        dms_through(Framing::Plain);
+    }
+
+    #[test]
+    fn dms_is_unchanged_through_a_vnet_tunnel() {
+        let plain = dms_through(Framing::Plain);
+        for framing in vnet_framings() {
+            assert_eq!(dms_through(framing), plain, "{framing:?}");
+        }
+    }
+
+    /// The DMS walk-through, the tunnel framed as `framing`; the packets queued last.
+    fn dms_through(framing: Framing) -> Vec<(Vec<u8>, Mac)> {
         let peer_addr = Mac::parse("f6:89:bd:30:71:69").unwrap();
         let peer_node = NodeInfo::master_of(peer_addr, "iphone", 149);
         let peer_sched = Schedule::anchored(0, 149);
         let mif = action::presence(&peer_node, &peer_sched, 1_000, 1, true, 36);
 
         let mut l = Link::new(Mock::new(), Mock::new(), node(), 0, 36);
+        l.tunnel.framing = framing;
         l.set_dms(true);
         let mut buf = [0u8; 2048];
         l.radio.inbound.push(mif);
@@ -4547,6 +5221,7 @@ mod tests {
         assert_eq!(l.queue.len(), 1);
         assert_eq!(l.queue[0].dst, peer_addr);
         assert_eq!(&l.queue[0].packet[24..40], &mcast[24..40]);
+        l.queue.iter().map(|e| (e.packet.clone(), e.dst)).collect()
     }
 
     #[test]

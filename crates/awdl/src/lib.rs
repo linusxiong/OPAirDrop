@@ -50,8 +50,10 @@
 
 pub mod action;
 pub mod frame;
+pub mod gro;
 pub mod link;
 pub mod mac;
+pub mod rxseq;
 pub mod schedule;
 
 // Android is Linux, but `target_os` is "android" there, and the phone is the half that

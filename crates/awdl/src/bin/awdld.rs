@@ -79,6 +79,12 @@ mod cli {
         /// Optional path to `awdl-stack.sh` for in-process zero-`su` dormant sleep/wake.
         pub stack_script: Option<String>,
         pub quiet: bool,
+        /// Receive buffer of the raw socket, in MiB (1-64). Default 4, the value before the
+        /// flag existed.
+        pub rcvbuf_mb: u16,
+        /// Receive coalescing: at most this many TCP segments per tunnel write (2-64);
+        /// 0 or 1 is off and opens the tunnel exactly as before the flag existed.
+        pub rx_gro: u16,
     }
 
     impl Args {
@@ -103,7 +109,84 @@ mod cli {
                 rate_busy_bytes: 32_768,
                 stack_script: None,
                 quiet: false,
+                rcvbuf_mb: 4,
+                rx_gro: DEFAULT_RX_GRO,
             }
+        }
+    }
+
+    /// Off until the device A/B has run: the merged packet shape is proven on a host
+    /// kernel and read in the device kernel's source, not yet seen on the phone. The arm
+    /// to test is 16 (`files/rx-gro`, see `awdl-stack.sh`), not the 47 that fill 64 KB:
+    /// 96 % of the per-write saving measured on a host kernel (0.26 against 0.15 µs per
+    /// segment), while an ACK of a merged packet still keeps 62 % of an XNU sender's
+    /// slow-start credit (its per-ACK cap is ten segments; at 47 it keeps 21 %), and a
+    /// refused or pruned write is a third the size.
+    pub const DEFAULT_RX_GRO: u16 = 0;
+
+    /// `InCsumErrors` from the `Tcp:` rows of `/proc/net/snmp`.
+    pub fn tcp_in_csum_errors(snmp: &str) -> Option<u64> {
+        let mut rows = snmp.lines().filter(|l| l.starts_with("Tcp:"));
+        let names = rows.next()?;
+        let values = rows.next()?;
+        names
+            .split_whitespace()
+            .zip(values.split_whitespace())
+            .find(|(name, _)| *name == "InCsumErrors")
+            .and_then(|(_, value)| value.parse().ok())
+    }
+
+    /// Whether `TcpInCsumErrors` rose by more than the segments coalescing already knew
+    /// were bad (each written alone, each counted once by the kernel) while merged packets
+    /// were being written: then something merged was refused by the kernel's own check,
+    /// and coalescing has to stop. System-wide, so another interface's errors can trip it
+    /// too; that errs towards off.
+    pub fn merged_csum_errors(
+        errors: (u64, u64),
+        merged_writes: (u64, u64),
+        known_bad: (u64, u64),
+    ) -> Option<u64> {
+        let rose = errors.1.saturating_sub(errors.0);
+        let expected = known_bad.1.saturating_sub(known_bad.0);
+        (merged_writes.1 > merged_writes.0 && rose > expected).then_some(rose - expected)
+    }
+
+    /// Whether receive coalescing may be asked for, for the life of the process.
+    ///
+    /// Process-level because the link is rebuilt on every wake: a kernel that refused a
+    /// merged packet's header once (`EINVAL`) will refuse it again, and each refusal
+    /// costs a replay.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct GroPolicy {
+        cap: u16,
+        refused: bool,
+    }
+
+    impl GroPolicy {
+        /// Coalescing up to `cap` segments; 0 or 1 is off.
+        pub fn new(cap: u16) -> Self {
+            GroPolicy {
+                cap,
+                refused: false,
+            }
+        }
+
+        /// The cap to open the next link with; 0 means a plain tunnel.
+        pub fn cap(&self) -> u16 {
+            if self.refused || self.cap <= 1 {
+                0
+            } else {
+                self.cap
+            }
+        }
+
+        /// Record that coalescing must stop for this process: the kernel refused a merged
+        /// packet's header, or its checksum count rose while merging. True the first
+        /// time, when the caller should say so.
+        pub fn refuse(&mut self) -> bool {
+            let first = !self.refused && self.cap() > 0;
+            self.refused = true;
+            first
         }
     }
 
@@ -219,6 +302,30 @@ mod cli {
                         .parse()
                         .map_err(|_| "--ack-park-tu is not a number")?;
                 }
+                "--rcvbuf-mb" => {
+                    let mb: u16 = it
+                        .next()
+                        .ok_or("--rcvbuf-mb needs a value")?
+                        .as_ref()
+                        .parse()
+                        .map_err(|_| "--rcvbuf-mb is not a number")?;
+                    if !(1..=64).contains(&mb) {
+                        return Err("--rcvbuf-mb must be 1-64".into());
+                    }
+                    args.rcvbuf_mb = mb;
+                }
+                "--rx-gro" => {
+                    let n: u16 = it
+                        .next()
+                        .ok_or("--rx-gro needs a value")?
+                        .as_ref()
+                        .parse()
+                        .map_err(|_| "--rx-gro is not a number")?;
+                    if n > 64 {
+                        return Err("--rx-gro must be 0-64".into());
+                    }
+                    args.rx_gro = n;
+                }
                 other => return Err(format!("unknown argument {other}")),
             }
         }
@@ -315,6 +422,45 @@ mod cli {
             assert!(!args.tx_addba);
             assert!(!args.no_live);
             assert!(!args.quiet);
+            assert_eq!(args.rcvbuf_mb, 4);
+            assert_eq!(args.rx_gro, 0, "off until the device A/B");
+        }
+
+        #[test]
+        fn the_kernels_checksum_counter_is_read_and_judged() {
+            let snmp = "Ip: Forwarding DefaultTTL\nIp: 1 64\n\
+                        Tcp: RtoAlgorithm RtoMin InSegs InErrs InCsumErrors\n\
+                        Tcp: 1 200 123456 7 42\nUdp: InDatagrams\nUdp: 5\n";
+            assert_eq!(tcp_in_csum_errors(snmp), Some(42));
+            assert_eq!(tcp_in_csum_errors("Tcp: InSegs\nTcp: 5\n"), None);
+            assert_eq!(tcp_in_csum_errors(""), None);
+            // Rose by exactly the bad segments passed on alone: expected.
+            assert_eq!(merged_csum_errors((10, 12), (5, 9), (3, 5)), None);
+            // Rose by more while merging: off.
+            assert_eq!(merged_csum_errors((10, 13), (5, 9), (3, 5)), Some(1));
+            // Rose with no merged writes in the interval: not ours to judge.
+            assert_eq!(merged_csum_errors((10, 20), (9, 9), (3, 3)), None);
+        }
+
+        #[test]
+        fn a_refused_gso_header_keeps_coalescing_off_for_every_later_link() {
+            let mut policy = GroPolicy::new(
+                parse_args_from(["--rx-gro", "47"], "H".into())
+                    .unwrap()
+                    .rx_gro,
+            );
+            assert_eq!(policy.cap(), 47);
+            assert!(policy.refuse(), "said once");
+            assert!(!policy.refuse());
+            // What the wake-time `open_link` is given from then on.
+            assert_eq!(policy.cap(), 0);
+            assert_eq!(policy.cap(), 0);
+            assert_eq!(GroPolicy::new(0).cap(), 0);
+            assert_eq!(GroPolicy::new(1).cap(), 0);
+            assert!(
+                !GroPolicy::new(0).refuse(),
+                "nothing to say when it was off"
+            );
         }
 
         #[test]
@@ -344,8 +490,14 @@ mod cli {
                 "/data/user/0/com.oshare.airdrop/files/kernel/awdl-stack.sh",
                 "--channel",
                 "149",
+                "--rcvbuf-mb",
+                "16",
+                "--rx-gro",
+                "0",
             ];
             let args = parse_args_from(argv, "Default".into()).unwrap();
+            assert_eq!(args.rcvbuf_mb, 16);
+            assert_eq!(args.rx_gro, 0);
             assert_eq!(args.uid, Some(10415));
             assert_eq!(args.name, "OnePlus 13");
             assert!(args.he80);
@@ -372,6 +524,11 @@ mod cli {
             assert!(parse_args_from(["--uid", "abc"], "H".into()).is_err());
             assert!(parse_args_from(["--burst", "999"], "H".into()).is_err());
             assert!(parse_args_from(["--stack-script"], "H".into()).is_err());
+            assert!(parse_args_from(["--rcvbuf-mb", "0"], "H".into()).is_err());
+            assert!(parse_args_from(["--rcvbuf-mb", "65"], "H".into()).is_err());
+            assert!(parse_args_from(["--rcvbuf-mb"], "H".into()).is_err());
+            assert!(parse_args_from(["--rx-gro", "65"], "H".into()).is_err());
+            assert!(parse_args_from(["--rx-gro", "x"], "H".into()).is_err());
         }
 
         #[test]
@@ -499,7 +656,7 @@ mod device {
     use std::os::fd::{AsRawFd, RawFd};
     use std::process::Command;
 
-    use crate::cli::{self, Args};
+    use crate::cli::{self, Args, GroPolicy};
     use opairdrop_awdl::link::Step;
     use opairdrop_awdl::linux::{poll_fixed, RawSocket, TunDevice};
     use opairdrop_awdl::{Link, Mac, NodeInfo};
@@ -555,11 +712,20 @@ mod device {
     fn open_link(
         args: &Args,
         last_service_raw: &str,
+        rx_gro: u16,
     ) -> Result<Link<RawSocket, TunDevice>, String> {
         let mac = read_mac(&args.iface)
             .map_err(|err| format!("cannot read {}'s address: {err}", args.iface))?;
-        let tun =
-            TunDevice::open(&args.tun).map_err(|err| format!("cannot open a TUN device: {err}"))?;
+        // With coalescing off the tunnel is opened exactly as before it existed.
+        let tun = if rx_gro > 1 {
+            TunDevice::open_vnet(&args.tun).or_else(|err| {
+                eprintln!("awdld: IFF_VNET_HDR refused ({err}); receive coalescing off");
+                TunDevice::open(&args.tun)
+            })
+        } else {
+            TunDevice::open(&args.tun)
+        }
+        .map_err(|err| format!("cannot open a TUN device: {err}"))?;
         if let Err(err) = configure_tun(&args.tun, mac, args.uid) {
             eprintln!("awdld: warning: could not configure {}: {err}", args.tun);
         }
@@ -570,7 +736,7 @@ mod device {
             local.as_deref().unwrap_or("none"),
             mtu(&args.tun).unwrap_or(0)
         );
-        let radio = RawSocket::open(&args.iface)
+        let radio = RawSocket::open_with_rcvbuf(&args.iface, usize::from(args.rcvbuf_mb) << 20)
             .map_err(|err| format!("cannot open {}: {err}", args.iface))?;
         if !args.quiet {
             println!(
@@ -603,6 +769,7 @@ mod device {
         if args.tx_addba {
             link.set_tx_addba(true);
         }
+        link.set_rx_gro(rx_gro);
         if !last_service_raw.is_empty() {
             let active = last_service_raw.starts_with("on");
             let (on, sui) = link.set_service_state(active, start);
@@ -617,7 +784,7 @@ mod device {
             Ok(args) => args,
             Err(err) => {
                 eprintln!("awdld: {err}");
-                eprintln!("usage: awdld [--iface NAME] [--tun NAME] [--name HOST] [--channel N] [--rate N] [--uid N] [--burst N] [--ctl DIR] [--stack-script PATH] [--no-live] [--he80] [--tx-addba] [--quiet]");
+                eprintln!("usage: awdld [--iface NAME] [--tun NAME] [--name HOST] [--channel N] [--rate N] [--uid N] [--burst N] [--ctl DIR] [--stack-script PATH] [--no-live] [--he80] [--tx-addba] [--rcvbuf-mb N] [--rx-gro N] [--quiet]");
                 return Err(2);
             }
         };
@@ -653,7 +820,8 @@ mod device {
             return Err(1);
         }
 
-        let mut link = match open_link(&args, "") {
+        let mut gro_policy = GroPolicy::new(args.rx_gro);
+        let mut link = match open_link(&args, "", gro_policy.cap()) {
             Ok(link) => Some(link),
             Err(err) => {
                 eprintln!("awdld: {err}");
@@ -686,6 +854,16 @@ mod device {
             if args.no_live { "off" } else { "on" },
             if args.he80 { "on" } else { "off" },
             if args.tx_addba { "on" } else { "off" }
+        );
+        println!(
+            "RX rcvbuf={}MiB gro={} vnet={}",
+            args.rcvbuf_mb,
+            link.as_ref().unwrap().rx_gro(),
+            if link.as_ref().unwrap().tunnel().vnet() {
+                "on"
+            } else {
+                "off"
+            }
         );
         let _ = io::stdout().flush();
 
@@ -751,6 +929,13 @@ mod device {
             ))
         }
 
+        // `PACKET_STATISTICS` totals for the process: the kernel resets its counters on
+        // every read, and a wake opens a new socket.
+        let mut sock_packets: u64 = 0;
+        let mut sock_drops: u64 = 0;
+        // (TcpInCsumErrors, merged writes, known-bad segments) at the last STAT tick, while
+        // coalescing is on; reset with every new link, whose counters start at zero.
+        let mut csum_watch: Option<(u64, u64, u64)> = None;
         let mut rx_wd_last_total: u64 = 0;
         let mut rx_wd_last_rx_us: u64 = 0;
         let mut rx_wd_last_kick_us: u64 = 0;
@@ -837,6 +1022,17 @@ mod device {
                             return Err(1);
                         }
                     }
+                }
+                // Nothing held across the wait: receive coalescing writes its runs now,
+                // before the TX drain reads the ACKs they earn.
+                active_link.rx_flush();
+                if active_link.rx_gro_refused() && gro_policy.refuse() {
+                    println!(
+                        "RX_GRO refused: the kernel rejected a merged packet (EINVAL); \
+                         its segments were written one by one and coalescing is off \
+                         for this process"
+                    );
+                    let _ = io::stdout().flush();
                 }
             }
             // Also drain `awdltun0` immediately after an RX burst even if `ready[1]` was
@@ -968,6 +1164,40 @@ mod device {
             if now.saturating_sub(last_status) >= STATUS_EVERY_US {
                 let txloop_line = txloop.take_line(now.saturating_sub(last_status));
                 last_status = now;
+                if let Ok((packets, drops)) = active_link.radio().take_stats() {
+                    sock_packets += u64::from(packets);
+                    sock_drops += u64::from(drops);
+                }
+                // A merged packet the kernel's checksum refused means the joining code is
+                // wrong somewhere: stop, for the process, rather than keep losing runs.
+                if active_link.rx_gro() > 1 {
+                    let s = active_link.stats();
+                    let errors = std::fs::read_to_string("/proc/net/snmp")
+                        .ok()
+                        .and_then(|t| cli::tcp_in_csum_errors(&t));
+                    if let Some(errors) = errors {
+                        let tripped = csum_watch.and_then(|(e, m, b)| {
+                            cli::merged_csum_errors(
+                                (e, errors),
+                                (m, s.rx_gso_writes),
+                                (b, s.rx_csum_bad),
+                            )
+                        });
+                        if let Some(extra) = tripped {
+                            gro_policy.refuse();
+                            active_link.set_rx_gro(0);
+                            println!(
+                                "RX_GRO off: TcpInCsumErrors rose by {extra} more than the \
+                                 segments already bad while merging; coalescing off for this \
+                                 process"
+                            );
+                            let _ = io::stdout().flush();
+                            csum_watch = None;
+                        } else {
+                            csum_watch = Some((errors, s.rx_gso_writes, s.rx_csum_bad));
+                        }
+                    }
+                }
                 let stats = active_link.stats();
                 // A channel that changes under us — the STA roamed, or a coex policy
                 // moved the tap — leaves every slot in the schedule open at the wrong
@@ -991,7 +1221,7 @@ mod device {
                         None => "off".to_string(),
                     };
                     println!(
-                        "STAT {} phy={} peer={} peer_age={} err={}tu elect={} slot={} next_tu={} aw={} own={} radio={} peer_map={}",
+                        "STAT {} phy={} peer={} peer_age={} err={}tu elect={} slot={} next_tu={} aw={} own={} radio={} peer_map={} sock={}/{}",
                         stats,
                         match (active_link.phy_channel(), active_link.phy_mhz()) {
                             (Some(ch), Some(mhz)) if active_link.off_channel() =>
@@ -1012,7 +1242,9 @@ mod device {
                         active_link.schedule().aw_counter(now),
                         active_link.schedule().describe(),
                         radio_line,
-                        active_link.schedule().describe_peer()
+                        active_link.schedule().describe_peer(),
+                        sock_packets,
+                        sock_drops
                     );
                     if !tlvs_logged {
                         if let Some(list) = active_link.peer_tlvs() {
@@ -1110,7 +1342,8 @@ mod device {
                                                 args.channel = channel;
                                             }
                                         }
-                                        match open_link(&args, &last_service_raw) {
+                                        match open_link(&args, &last_service_raw, gro_policy.cap())
+                                        {
                                             Ok(new_link) => {
                                                 radio_fd = new_link.radio().as_raw_fd();
                                                 tun_fd = new_link.tunnel().fd();
@@ -1124,6 +1357,7 @@ mod device {
                                                 rx_wd_last_rx_us = 0;
                                                 rx_wd_last_kick_us = 0;
                                                 rx_wd_had_peer = false;
+                                                csum_watch = None;
                                                 tlvs_logged = false;
                                                 if let Some(rc) = rate_ctl.as_mut() {
                                                     rc.reset();

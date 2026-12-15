@@ -41,6 +41,9 @@ const RX_BATCH: usize = 64;
 /// while sending, which never needs this buffer, ran at 20–25 MB/s.
 const RX_SLOT_CAP: usize = 16 * 1024;
 
+/// The receive buffer [`RawSocket::open`] asks for.
+pub const DEFAULT_RCVBUF: usize = 4 * 1024 * 1024;
+
 /// A raw 802.11 socket bound to one interface.
 pub struct RawSocket {
     fd: OwnedFd,
@@ -53,11 +56,18 @@ pub struct RawSocket {
 }
 
 impl RawSocket {
-    /// Bind to `ifname`, which must already exist and be up.
+    /// Bind to `ifname`, which must already exist and be up, with the default receive
+    /// buffer ([`DEFAULT_RCVBUF`]).
     ///
     /// Requires `CAP_NET_RAW`; as the app this fails with `EPERM`, which is why the
     /// binary that calls it runs as root.
     pub fn open(ifname: &str) -> io::Result<Self> {
+        Self::open_with_rcvbuf(ifname, DEFAULT_RCVBUF)
+    }
+
+    /// [`RawSocket::open`] asking for `rcvbuf` bytes of receive buffer (the kernel doubles
+    /// the number for its own accounting).
+    pub fn open_with_rcvbuf(ifname: &str, rcvbuf: usize) -> io::Result<Self> {
         let name = CString::new(ifname)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name has a NUL"))?;
         // SAFETY: `name` is a live NUL-terminated string for the duration of the call.
@@ -111,7 +121,10 @@ impl RawSocket {
         // 就是重传和窗口收缩——表现成「链路只有 450 KB/s」，然后在 20 秒的边缘被对端放弃。
         // 4 MiB 是八秒的量。SO_RCVBUFFORCE 跳过 `net.core.rmem_max`（这个进程是 root，
         // 有 CAP_NET_ADMIN）；没有权限时退到普通 SO_RCVBUF，至少翻倍。
-        let buffer: libc::c_int = 4 * 1024 * 1024;
+        // 2026-12-15: sized by the caller (`awdld --rcvbuf-mb`, default 4 MiB). At ~55 k
+        // segments/s in 6 KB A-MSDUs of ~8-16 KB truesize, the doubled 8 MiB holds roughly
+        // 35-70 ms of stall; `take_stats` says whether that was ever too little.
+        let buffer = libc::c_int::try_from(rcvbuf).unwrap_or(libc::c_int::MAX / 2);
         // SAFETY: `fd` is live, and the option buffer is a `c_int` of the stated length.
         let forced = unsafe {
             libc::setsockopt(
@@ -168,6 +181,40 @@ impl RawSocket {
             rx_head: 0,
             rx_tail: 0,
         })
+    }
+
+    /// Frames the kernel handed this socket and frames it dropped for want of buffer
+    /// space, since the previous call (reading resets the kernel's counters).
+    ///
+    /// `PACKET_STATISTICS` on a ring-less (`TPACKET_V1`) socket: `tp_packets` already
+    /// includes `tp_drops`, and there is no freeze count, which only `TPACKET_V3` rings
+    /// keep. The constant and layout are spelled out here rather than taken from `libc`,
+    /// whose copy lives in a uapi module that is not exported for every Android target.
+    pub fn take_stats(&self) -> io::Result<(u32, u32)> {
+        const PACKET_STATISTICS: libc::c_int = 6;
+        #[repr(C)]
+        #[derive(Default)]
+        struct TpacketStats {
+            tp_packets: u32,
+            tp_drops: u32,
+        }
+        let mut st = TpacketStats::default();
+        let mut len = std::mem::size_of::<TpacketStats>() as libc::socklen_t;
+        // SAFETY: `fd` is a live AF_PACKET socket; `st` is a writable buffer of `len`
+        // bytes, and the kernel writes at most that many.
+        let rc = unsafe {
+            libc::getsockopt(
+                self.fd.as_raw_fd(),
+                libc::SOL_PACKET,
+                PACKET_STATISTICS,
+                &mut st as *mut TpacketStats as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((st.tp_packets, st.tp_drops))
     }
 
     /// The interface this socket is bound to.
