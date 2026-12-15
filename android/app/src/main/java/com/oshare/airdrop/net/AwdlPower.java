@@ -23,8 +23,10 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.view.Display;
 
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * AWDL 链路按需休眠 / 秒级唤醒状态机（方案 A + B 省电核心）。
@@ -50,6 +52,13 @@ import java.util.concurrent.Executors;
  *       防抖后调用 {@code awdl-stack.sh sleep}，仅停 {@code awdld} 并拆 {@code wonder0}/{@code opairsharerx0}，
  *       立刻释放两把内核锁，恢复正常深度休眠。</li>
  * </ul>
+ *
+ * <p># 空闲让路 Wi-Fi（{@link IdleHold}）
+ *
+ * <p>手机自己的 Wi-Fi 连在 149 以外的 5 GHz 上时，AWDL 醒着就是 MCC 分时，网速掉到原来的一半以下。
+ * 开关 {@code power.idle_yield}（默认开）打开、BLE 敲门扫描在工作时：AWDL 醒着 60 秒没有 AirDrop
+ * 请求，就睡下并在 2 分钟内不理会敲门（hold）。传输、待答的 {@code /Ask}、亮屏时开着的发送页永远
+ * 不受影响；亮屏、解锁、回到应用、开接收、开关发送页都立即解除 hold。
  */
 public final class AwdlPower {
 
@@ -109,6 +118,25 @@ public final class AwdlPower {
     private static volatile int wakeFailures;
     private static volatile long wakeRetryAt;
     private static volatile Runnable pendingWakeRetry;
+
+    private static final String PREFERENCES = "opairdrop";
+    /** 功能页「空闲让路 Wi-Fi」开关（默认开）。 */
+    private static final String KEY_IDLE_YIELD = "power.idle_yield";
+    /** 空闲让路的状态，受 {@link #STATE_LOCK} 保护。 */
+    private static final IdleHold HOLD = new IdleHold();
+    /** 截止时刻复查的那一拍；只在主线程上读写。 */
+    private static Runnable pendingIdleTick;
+    private static long idleTickDueAt;
+    private static volatile Runnable pendingHoldEnd;
+    private static final AtomicBoolean STA_PROBING = new AtomicBoolean(false);
+    /** 最近一次 STA 结论（见 {@link StaBand.Verdict}）；null 表示还没读过。 */
+    private static volatile StaBand.Verdict staVerdict;
+    /** 上一次写进日志的 STA 结论，结论变了才再写一行。 */
+    private static volatile String staLogged;
+    /** 一次 hold 里被按下的敲门只记一行日志（敲门每 3 秒一次）。 */
+    private static volatile boolean holdKnockLogged;
+    /** 首页「接收文件」一行：hold 开始/结束、链路睡下/醒来时重画。 */
+    private static final CopyOnWriteArrayList<Runnable> HOLD_WATCHERS = new CopyOnWriteArrayList<>();
 
     private AwdlPower() {}
 
@@ -191,6 +219,9 @@ public final class AwdlPower {
             State initial = Policy.initialState(linkUp, driverReady);
             synchronized (STATE_LOCK) {
                 state = initial;
+                if (initial == State.AWAKE && linkUp) {
+                    HOLD.awake(SystemClock.elapsedRealtime());
+                }
             }
             Log.i(TAG, "power| installed screenOn=" + screenOn
                     + " link=" + linkUp + " driverReady=" + driverReady + " state=" + initial);
@@ -212,6 +243,9 @@ public final class AwdlPower {
         }
         screenOn = on;
         Log.i(TAG, "power| screen " + (on ? "ON" : "OFF") + " (" + source + ")");
+        if (on) {
+            noteIntent("screen on");
+        }
         if (on && ReceiveService.listening(app)) {
             BleWakeScanner.boost(app);
             extendBleWindow(app, SCREEN_ON_WARM_WINDOW_MS);
@@ -227,6 +261,7 @@ public final class AwdlPower {
             onScreenChange(app, true, Intent.ACTION_USER_PRESENT);
             return;
         }
+        noteIntent("unlock");
         if (ReceiveService.listening(app)) {
             Log.i(TAG, "power| user unlocked — warming AWDL for "
                     + (SCREEN_ON_WARM_WINDOW_MS / 1000L) + "s");
@@ -286,6 +321,11 @@ public final class AwdlPower {
         return state == State.WAKING;
     }
 
+    /** 正在休眠途中（已撤广播、正在拆网卡）。{@link StackKeeper} 这时不能再把广播补起来。 */
+    public static boolean sleepingOut() {
+        return state == State.SLEEPING_OUT;
+    }
+
     public static boolean screenOn() {
         return screenOn;
     }
@@ -295,9 +335,429 @@ public final class AwdlPower {
         cancelSleep();
         synchronized (STATE_LOCK) {
             state = State.AWAKE;
+            HOLD.awake(SystemClock.elapsedRealtime());
         }
         clearWakeBackoff("driver booted");
     }
+
+    // ---- 空闲让路 Wi-Fi ----------------------------------------------------------------
+
+    /** 功能页开关：冲突 5G 下空闲 60 秒是否让 AWDL 睡下并 hold 2 分钟（默认开）。 */
+    public static boolean idleYieldEnabled(Context context) {
+        if (context == null) {
+            return false;
+        }
+        return context.getApplicationContext()
+                .getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+                .getBoolean(KEY_IDLE_YIELD, true);
+    }
+
+    public static void setIdleYieldEnabled(Context context, boolean on) {
+        if (context == null) {
+            return;
+        }
+        Context app = context.getApplicationContext();
+        appContext = app;
+        app.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_IDLE_YIELD, on)
+                .apply();
+        Log.i(TAG, "power| idle yield switch=" + on);
+        if (on) {
+            // 刚打开开关不能在一秒内就把链路睡掉：当作一次请求，60 秒从现在算。
+            noteIntent("idle yield switched on");
+        } else {
+            boolean was;
+            synchronized (STATE_LOCK) {
+                was = HOLD.holding(SystemClock.elapsedRealtime());
+                HOLD.release();
+            }
+            cancelHoldEnd();
+            if (was) {
+                refreshSurfaces(app);
+            }
+        }
+        evaluate(app);
+    }
+
+    /**
+     * 一次 AirDrop 请求或用户动作（见 {@link IdleHold}）：60 秒重新起算，hold 立即解除。
+     * 任何线程都可以调。
+     */
+    public static void noteIntent(String why) {
+        long now = SystemClock.elapsedRealtime();
+        boolean wasHolding;
+        synchronized (STATE_LOCK) {
+            wasHolding = HOLD.holding(now);
+            HOLD.intent(now);
+        }
+        Context app = appContext;
+        if (!wasHolding || app == null) {
+            return;
+        }
+        cancelHoldEnd();
+        holdKnockLogged = false;
+        Log.i(TAG, "power| idle hold released (" + why + ")");
+        MAIN.post(() -> {
+            refreshSurfaces(app);
+            evaluate(app);
+        });
+    }
+
+    /** 此刻是否因「空闲让路」而对附近设备不可见（链路已睡下且 hold 生效）。给首页与磁贴。 */
+    public static boolean idleHidden(Context context) {
+        if (context == null || state != State.SLEEPING || !BleWakeScanner.active()) {
+            return false;
+        }
+        return heldUntil() > SystemClock.elapsedRealtime()
+                && idleYieldEnabled(context)
+                && ReceiveService.listening(context);
+    }
+
+    /** 诊断用的一句话：off / holding Ns / cap in Ns / armed。 */
+    public static String idleHoldLine() {
+        long now = SystemClock.elapsedRealtime();
+        long until;
+        long deadline;
+        long awakeAt;
+        synchronized (STATE_LOCK) {
+            until = HOLD.heldUntil();
+            deadline = HOLD.deadline();
+            awakeAt = HOLD.awakeAt();
+        }
+        Context app = appContext;
+        if (app != null && !idleYieldEnabled(app)) {
+            return "off";
+        }
+        if (until > now) {
+            return "holding " + ((until - now + 999L) / 1000L) + "s";
+        }
+        if (awakeAt > 0L) {
+            return "cap in " + Math.max(0L, (deadline - now + 999L) / 1000L) + "s";
+        }
+        return "armed";
+    }
+
+    public static void addHoldWatcher(Runnable watcher) {
+        if (watcher != null && !HOLD_WATCHERS.contains(watcher)) {
+            HOLD_WATCHERS.add(watcher);
+        }
+    }
+
+    public static void removeHoldWatcher(Runnable watcher) {
+        if (watcher != null) {
+            HOLD_WATCHERS.remove(watcher);
+        }
+    }
+
+    private static long heldUntil() {
+        synchronized (STATE_LOCK) {
+            return HOLD.heldUntil();
+        }
+    }
+
+    /** 磁贴与首页那一行。不能在 {@link #STATE_LOCK} 里调。 */
+    private static void refreshSurfaces(Context app) {
+        AirdropTile.refresh(app);
+        for (Runnable watcher : HOLD_WATCHERS) {
+            try {
+                watcher.run();
+            } catch (RuntimeException ignored) {
+                // 一个页面的重画失败不该影响电源状态机。
+            }
+        }
+    }
+
+    /**
+     * 判定入口（{@link #evaluate} 里先于 {@link #needAwake} 跑）：AWDL 醒着、链路在、60 秒没有请求、
+     * 入站已安静、只剩被动理由（敲门窗口或空等的连接）撑着时，确定 STA 是否分时；结论在
+     * {@link #onStaVerdict} 里落定，hold 也在那里、同一把锁里定下。
+     *
+     * <p>STA 的结论按代价从低到高取：系统（一次 binder，不要 root）说不在 5 GHz 就到此为止；系统报的
+     * 指纹（MLO 链路，或单链路时的频率）与上次 root 读数时一样、且没过期（读到频率时 5 分钟，没读出
+     * 来时 60 秒，见 {@link StaBand#reuseMs}），复用上次的结论；否则在
+     * 射频线程上跑一次 {@code su iw}。结论被 hold 锁存，{@link #needAwake} 只看 hold 与时钟。
+     */
+    private static void maybeYieldToWifi(Context app, boolean bleScanActive) {
+        // 没有 BLE 敲门扫描就没有「有人来找」的回路：那种模式下保持原来的常醒，不让路。
+        if (!bleScanActive || !screenOn || !idleYieldEnabled(app)) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        boolean due;
+        synchronized (STATE_LOCK) {
+            if (state != State.AWAKE) {
+                return;
+            }
+            // 截止时刻还没到就不必去枚举网卡（evaluate 很频繁）。
+            if (HOLD.awakeAt() != 0L && now < HOLD.deadline()) {
+                return;
+            }
+            if (!StackKeeper.link()) {
+                return;
+            }
+            HOLD.awakeIfUnknown(now);
+            due = HOLD.capDue(state, true, now, Listener.handshaking(), Listener.lastInboundAt());
+        }
+        if (!due || !holdEligible(app, bleScanActive, now)) {
+            return;
+        }
+        // 先问系统（不要 root）：Wi-Fi 没开、没连上、不在 5 GHz，就没有分时可言，不跑 su。
+        FrameworkSta fw = readFrameworkSta(app);
+        if (!fw.mayTimeShare) {
+            // 这个结论不进复用：下一拍照样先问系统（免费），不会走到 root。
+            noteStaVerdict(new StaBand.Verdict(fw.fingerprint, now, fw.mhz, 0, false, 0L), "framework");
+            return;
+        }
+        // 系统报的频率/链路没变、上次 root 读数还不旧：直接用上次的结论。
+        StaBand.Verdict last = staVerdict;
+        if (last != null && last.usable(fw.fingerprint, now)) {
+            if (last.timeShares) {
+                MAIN.post(() -> onStaVerdict(app, last));
+            }
+            return;
+        }
+        if (!STA_PROBING.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            RadioSession.probeSta(app, (mhz, width) -> MAIN.post(() -> {
+                STA_PROBING.set(false);
+                StaBand.Verdict read = StaBand.Verdict.fromRoot(fw.fingerprint,
+                        SystemClock.elapsedRealtime(), mhz, width);
+                onStaVerdict(app, read);
+            }));
+        } catch (RuntimeException failed) {
+            STA_PROBING.set(false);
+            Log.w(TAG, "power| idle hold: STA probe could not start: " + failed);
+        }
+    }
+
+    /** 系统（不要 root）看到的 STA：够不够格让 root 去读，以及用来判断「变没变」的指纹。 */
+    private static final class FrameworkSta {
+        final boolean mayTimeShare;
+        final String fingerprint;
+        final int mhz;
+
+        FrameworkSta(boolean mayTimeShare, String fingerprint, int mhz) {
+            this.mayTimeShare = mayTimeShare;
+            this.fingerprint = fingerprint;
+            this.mhz = mhz;
+        }
+    }
+
+    /**
+     * 一次 binder 调用读系统的 Wi-Fi 状态。频率与 MLO 链路的频段/信道/状态不受位置权限脱敏
+     * （SSID/BSSID/MAC 才会）。读不出来时宁可让 root 去读，也不当成「不分时」。
+     */
+    private static FrameworkSta readFrameworkSta(Context app) {
+        try {
+            WifiManager wm = app.getSystemService(WifiManager.class);
+            if (wm == null) {
+                return new FrameworkSta(true, "no-wifi-manager", 0);
+            }
+            if (!wm.isWifiEnabled()) {
+                return new FrameworkSta(false, "wifi-off", 0);
+            }
+            @SuppressWarnings("deprecation")
+            WifiInfo info = wm.getConnectionInfo();
+            if (info == null || info.getSupplicantState() != android.net.wifi.SupplicantState.COMPLETED) {
+                return new FrameworkSta(false, "not-associated", 0);
+            }
+            int mhz = info.getFrequency();
+            boolean mlo5g = false;
+            java.util.List<android.net.wifi.MloLink> links = info.getAssociatedMloLinks();
+            String[] parts = new String[links == null ? 0 : links.size()];
+            for (int i = 0; i < parts.length; i++) {
+                android.net.wifi.MloLink link = links.get(i);
+                parts[i] = link.getBand() + "/" + link.getChannel() + "/" + link.getState();
+                if (link.getBand() == android.net.wifi.ScanResult.WIFI_BAND_5_GHZ) {
+                    mlo5g = true;
+                }
+            }
+            return new FrameworkSta(StaBand.mayTimeShare(true, true, mhz, mlo5g),
+                    StaBand.fingerprint(mhz, parts), mhz);
+        } catch (Throwable failed) {
+            return new FrameworkSta(true, "unreadable", 0);
+        }
+    }
+
+    /** 记下 STA 结论；结论（频率 + 是否分时）变了才写一行日志。 */
+    private static void noteStaVerdict(StaBand.Verdict verdict, String source) {
+        staVerdict = verdict;
+        String key = verdict.mhz + "/" + verdict.widthMhz + "/" + verdict.timeShares;
+        if (!key.equals(staLogged)) {
+            staLogged = key;
+            String sta = verdict.widthMhz > 0
+                    ? (verdict.mhz + " MHz/" + verdict.widthMhz + " MHz") : (verdict.mhz + " MHz");
+            Log.i(TAG, "power| idle hold: STA " + sta + (verdict.timeShares
+                    ? " time-shares the radio with AWDL on ch149" : " does not time-share with AWDL")
+                    + " (" + source + ")");
+        }
+    }
+
+    private static boolean holdEligible(Context app, boolean bleScanActive, long now) {
+        return Policy.holdEligible(
+                SendSession.busy() || Listener.transferring(),
+                Listener.busy(),
+                HotspotState.active(app),
+                SendSession.active(),
+                screenOn,
+                ReceiveService.listening(app),
+                bleScanActive,
+                now,
+                bleWakeUntil);
+    }
+
+    /**
+     * 有了 STA 结论（主线程）：分时就在锁里复核一遍并定下 hold；不分时就什么都不做，结论被缓存，
+     * 系统报的 Wi-Fi 状态不变时，过期前（{@link StaBand#reuseMs}）不再用 root 读。
+     *
+     * <p>只看 {@link StaBand#timeShares}：同在 149 上的窄频宽不分时，藏手机换不来网速。
+     */
+    private static void onStaVerdict(Context app, StaBand.Verdict verdict) {
+        long now = SystemClock.elapsedRealtime();
+        noteStaVerdict(verdict, "iw");
+        String sta = verdict.widthMhz > 0
+                ? (verdict.mhz + " MHz/" + verdict.widthMhz + " MHz") : (verdict.mhz + " MHz");
+        if (!verdict.timeShares) {
+            armIdleTick(app);
+            return;
+        }
+        boolean bleScanActive = BleWakeScanner.active();
+        if (!bleScanActive || !screenOn || !idleYieldEnabled(app)
+                || !holdEligible(app, bleScanActive, now)) {
+            armIdleTick(app);
+            return;
+        }
+        boolean entered;
+        long until = 0L;
+        synchronized (STATE_LOCK) {
+            entered = HOLD.capDue(state, StackKeeper.link(), now,
+                    Listener.handshaking(), Listener.lastInboundAt());
+            if (entered) {
+                HOLD.hold(now);
+                until = HOLD.heldUntil();
+            }
+        }
+        if (!entered) {
+            armIdleTick(app);
+            return;
+        }
+        holdKnockLogged = false;
+        Log.i(TAG, "power| idle hold: no AirDrop request for " + (IdleHold.IDLE_MS / 1000L)
+                + "s while Wi-Fi (STA " + sta + ") time-shares the radio -> sleeping AWDL, knocks held for "
+                + (IdleHold.HOLD_MS / 1000L) + "s");
+        scheduleHoldEnd(app, until);
+        evaluate(app);
+        refreshSurfaces(app);
+    }
+
+    /**
+     * 定下 hold 之后、真正拆链路之前若有新的入站活动（新握手或新字节），撤销这次 hold：
+     * 那可能正是一次点按发送的 {@code /Ask}。推迟总量受 {@link IdleHold#MAX_POSTPONE_MS} 限制。
+     */
+    private static boolean revokeHoldIfInbound(Context app, String where) {
+        boolean revoked;
+        synchronized (STATE_LOCK) {
+            revoked = HOLD.revokeIfInbound(SystemClock.elapsedRealtime(),
+                    Listener.handshaking(), Listener.lastInboundAt());
+        }
+        if (revoked) {
+            onHoldRevoked(app, where);
+        }
+        return revoked;
+    }
+
+    private static void onHoldRevoked(Context app, String where) {
+        cancelHoldEnd();
+        Log.i(TAG, "power| idle hold revoked: inbound connection activity after the decision (" + where + ")");
+        MAIN.post(() -> {
+            refreshSurfaces(app);
+            armIdleTick(app);
+        });
+    }
+
+    /** 在这次 hold 到期时（{@code until}，elapsedRealtime）重新裁决一次。 */
+    private static void scheduleHoldEnd(Context app, long until) {
+        cancelHoldEnd();
+        Runnable[] holder = new Runnable[1];
+        Runnable end = () -> {
+            if (pendingHoldEnd == holder[0]) {
+                pendingHoldEnd = null;
+            }
+            // 这一拍只属于定下它的那次 hold：那次已被请求解除、或之后又定了新的，就不说「结束」。
+            if (heldUntil() != until) {
+                return;
+            }
+            holdKnockLogged = false;
+            Log.i(TAG, "power| idle hold ended; BLE knocks wake AWDL again");
+            refreshSurfaces(app);
+            evaluate(app);
+        };
+        holder[0] = end;
+        pendingHoldEnd = end;
+        MAIN.postDelayed(end, Math.max(0L, until - SystemClock.elapsedRealtime()) + 250L);
+    }
+
+    private static void cancelHoldEnd() {
+        Runnable old = pendingHoldEnd;
+        if (old != null) {
+            MAIN.removeCallbacks(old);
+            pendingHoldEnd = null;
+        }
+    }
+
+    /**
+     * 排下一次截止时刻复查（主线程）。只在规则可能生效时排：开关开、亮屏、BLE 扫描在工作、
+     * 链路醒着；否则撤掉。已经排了更早的一拍就不动它。
+     */
+    private static void armIdleTick(Context app) {
+        if (Looper.myLooper() != MAIN.getLooper()) {
+            MAIN.post(() -> armIdleTick(app));
+            return;
+        }
+        boolean applies = screenOn && state == State.AWAKE && BleWakeScanner.active()
+                && idleYieldEnabled(app);
+        if (!applies) {
+            cancelIdleTick();
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        long delay;
+        synchronized (STATE_LOCK) {
+            delay = HOLD.tickDelay(now, Listener.handshaking(), Listener.lastInboundAt());
+        }
+        long due = now + delay;
+        Runnable old = pendingIdleTick;
+        if (old != null && idleTickDueAt <= due) {
+            return;
+        }
+        if (old != null) {
+            MAIN.removeCallbacks(old);
+        }
+        Runnable[] holder = new Runnable[1];
+        Runnable tick = () -> {
+            if (pendingIdleTick == holder[0]) {
+                pendingIdleTick = null;
+            }
+            evaluate(app);
+        };
+        holder[0] = tick;
+        pendingIdleTick = tick;
+        idleTickDueAt = due;
+        MAIN.postDelayed(tick, delay);
+    }
+
+    private static void cancelIdleTick() {
+        Runnable old = pendingIdleTick;
+        if (old != null) {
+            MAIN.removeCallbacks(old);
+            pendingIdleTick = null;
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
 
     /** 无参重载：给不持 Context 的静态状态位（{@link SendSession}）调用。 */
     public static void evaluate() {
@@ -309,6 +769,7 @@ public final class AwdlPower {
 
     /** 发送页到了人眼前：这是人明确要用隔空投送，因连续唤醒失败而暂停的自动唤醒就此恢复。 */
     public static void onSendOpened() {
+        noteIntent("send page opened");
         clearWakeBackoff("send page opened");
         Context app = appContext;
         if (app != null) {
@@ -344,7 +805,13 @@ public final class AwdlPower {
         if (context == null || !ReceiveService.listening(context)) {
             return false;
         }
-        return maybeAutoInstall(context.getApplicationContext(), "app foreground, receive on");
+        Context app = context.getApplicationContext();
+        // 人回到了应用里：这是一次「要用隔空投送」的动作，空闲让路的 hold 就此解除。不另开唤醒
+        // 窗口——还在敲门的那台设备 3 秒内就会把链路叫醒。
+        noteIntent("app foreground");
+        boolean installing = maybeAutoInstall(app, "app foreground, receive on");
+        evaluate(app);
+        return installing;
     }
     /**
      * The user explicitly wants AirDrop now (receive switched on, or the send page opened),
@@ -447,10 +914,25 @@ public final class AwdlPower {
         } else {
             PowerManager pm = app.getSystemService(PowerManager.class);
             if (pm != null) {
+                boolean was = screenOn;
                 screenOn = pm.isInteractive();
+                if (!was && screenOn) {
+                    // 某个定时器的 evaluate 先于显示回调看到了亮屏：之后的 onScreenChange(true) 会因
+                    // 「状态没变」直接返回。亮屏这次请求不能因此丢掉，否则 hold 要拖到到期或解锁。
+                    noteIntent("screen on");
+                }
             }
         }
+        try {
+            decide(app);
+        } finally {
+            armIdleTick(app);
+        }
+    }
+
+    private static void decide(Context app) {
         boolean bleScanActive = syncBleScanner(app);
+        maybeYieldToWifi(app, bleScanActive);
         boolean need = needAwake(app, bleScanActive);
         if (need) {
             cancelSleep();
@@ -481,6 +963,7 @@ public final class AwdlPower {
             synchronized (STATE_LOCK) {
                 if (state == State.SLEEPING) {
                     state = State.AWAKE;
+                    HOLD.awake(SystemClock.elapsedRealtime());
                 }
             }
             Log.i(TAG, "power| reconciled stale SLEEPING state with live awdltun0 -> scheduling sleep");
@@ -490,6 +973,7 @@ public final class AwdlPower {
 
     /** 发送传输结束时调用：保留 15 秒热身窗，避免刚发完 0.3s 就休眠导致连续发送被迫冷唤醒。 */
     public static void onSendTransferEnded() {
+        noteIntent("send finished");
         Context app = appContext;
         if (app == null) {
             return;
@@ -499,6 +983,7 @@ public final class AwdlPower {
 
     /** 发送面板关闭时：若亮屏且接收开着，给 BLE 扫描 5 秒交接窗口，无缝承接附近仍在发送的 iPhone，避免先睡再醒导致对端闪掉。 */
     public static void onSendClosed() {
+        noteIntent("send page closed");
         Context app = appContext;
         if (app == null) {
             return;
@@ -594,6 +1079,7 @@ public final class AwdlPower {
             return;
         }
         Context app = context.getApplicationContext();
+        noteIntent("receive switched on");
         clearWakeBackoff("receive switched on");
         BleWakeScanner.boost(app);
         extendBleWindow(app, MANUAL_WARM_WINDOW_MS);
@@ -610,7 +1096,10 @@ public final class AwdlPower {
         long now = android.os.SystemClock.elapsedRealtime();
         long cap = now + POST_TRANSFER_COOLDOWN_MS;
         synchronized (STATE_LOCK) {
-            if (bleWakeUntil > cap || bleWakeUntil < now) {
+            // 链路睡着（或正在睡）时不开窗：那是睡下之后才断掉的空闲连接（SO_TIMEOUT 可达 60 秒），
+            // 开一个 15 秒窗口只会把刚睡下的 AWDL 白白叫醒。醒着、正在醒时照旧。
+            if ((state == State.AWAKE || state == State.WAKING)
+                    && (bleWakeUntil > cap || bleWakeUntil < now)) {
                 bleWakeUntil = cap;
                 Runnable old = pendingBleExpire;
                 if (old != null) {
@@ -640,6 +1129,17 @@ public final class AwdlPower {
         }
         Context app = context.getApplicationContext();
         State current = state;
+        long now = android.os.SystemClock.elapsedRealtime();
+        long until = heldUntil();
+        if (until > now && BleWakeScanner.active() && idleYieldEnabled(app)) {
+            // 空闲让路的 hold：敲门不叫醒、也不续窗口。hold 结束后只有新的敲门才会叫醒链路。
+            if (!holdKnockLogged) {
+                holdKnockLogged = true;
+                Log.i(TAG, "power| BLE knock held: AWDL yields to Wi-Fi for another "
+                        + ((until - now + 999L) / 1000L) + "s");
+            }
+            return;
+        }
         extendBleWindow(app, BLE_WAKE_WINDOW_MS);
         // 已清醒且链路在线，或正在唤醒中：纯续期窗口，避免每条敲门广播重复触发 evaluate/syncBleScanner。
         if ((current == State.AWAKE && StackKeeper.link()) || current == State.WAKING) {
@@ -684,7 +1184,11 @@ public final class AwdlPower {
 
     /** 显式同步 BLE 硬件扫描开关（有副作用，仅由 {@link #evaluate} 统一调用）。 */
     private static boolean syncBleScanner(Context app) {
-        boolean busy = SendSession.busy() || Listener.busy();
+        boolean transferBusy = SendSession.busy() || Listener.transferring();
+        // 「空闲让路」开着时只为真正的传输停扫描：一条答完 /Discover 后空等的连接能撑 60 秒，
+        // 那期间若也停扫描，让路就判不了（它只在扫描器工作时生效），hold 结束后的敲门也听不见。
+        // 开关关着时与原来一字不差。
+        boolean busy = idleYieldEnabled(app) ? transferBusy : (transferBusy || Listener.busy());
         boolean receiveOn = ReceiveService.listening(app);
         boolean hotspotOn = HotspotState.active(app);
         boolean sendOpen = SendSession.active();
@@ -699,15 +1203,20 @@ public final class AwdlPower {
     }
 
     private static boolean needAwake(Context app, boolean bleScanActive) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        // hold 在定下时已经锁存了 STA 的读数：这里只看 hold 与时钟，不读 STA、不跑 su。
+        boolean held = heldUntil() > now && idleYieldEnabled(app);
         return Policy.shouldKeepAwake(
-                SendSession.busy() || Listener.busy(),
+                SendSession.busy() || Listener.transferring(),
+                Listener.busy(),
                 HotspotState.active(app),
                 SendSession.active(),
                 screenOn,
                 ReceiveService.listening(app),
                 bleScanActive,
-                android.os.SystemClock.elapsedRealtime(),
-                bleWakeUntil);
+                now,
+                bleWakeUntil,
+                held);
     }
 
     /** Pure policy logic for AWDL wake/sleep arbitration (unit-testable without Android Looper). */
@@ -760,10 +1269,25 @@ public final class AwdlPower {
             return (!linkUp && driverReadyThisBoot) ? State.SLEEPING : State.AWAKE;
         }
 
-        static boolean shouldKeepAwake(boolean busy, boolean hotspotActive, boolean sendActive,
-                boolean screenOn, boolean receiveListening, boolean bleScanActive,
-                long nowElapsedMs, long bleWakeUntilMs) {
-            if (busy) {
+        /**
+         * AWDL 该不该醒着。
+         *
+         * <p>{@code transferBusy}：有发送在走，或有入站连接已经说出 {@code /Ask}（被问、在传、在搬）。
+         * {@code connectionBusy}：有任何入站连接开着，包括只答过 {@code /Discover} 的空等连接。
+         * {@code idleHeld}：「空闲让路 Wi-Fi」的 hold 生效中。它只在 BLE 敲门扫描工作时起作用
+         * （没有扫描就没有人能把链路叫回来，那种模式保持原来的常醒），而且只压被动的理由：
+         * 敲门窗口、无扫描时的亮屏常醒、空等的连接；传输与亮屏时开着的发送页永远不压。
+         * {@code idleHeld == false} 时与原来的判据完全一致。
+         */
+        static boolean shouldKeepAwake(boolean transferBusy, boolean connectionBusy,
+                boolean hotspotActive, boolean sendActive, boolean screenOn,
+                boolean receiveListening, boolean bleScanActive,
+                long nowElapsedMs, long bleWakeUntilMs, boolean idleHeld) {
+            boolean hold = idleHeld && bleScanActive;
+            if (transferBusy) {
+                return true;
+            }
+            if (connectionBusy && !hold) {
                 return true;
             }
             if (hotspotActive) {
@@ -774,11 +1298,29 @@ public final class AwdlPower {
             }
             if (screenOn && receiveListening) {
                 if (bleScanActive) {
-                    return nowElapsedMs < bleWakeUntilMs;
+                    return !hold && nowElapsedMs < bleWakeUntilMs;
                 }
                 return true;
             }
             return false;
+        }
+
+        /**
+         * 「空闲让路」能不能在此刻生效：BLE 扫描在工作、亮屏、接收开着，没有传输、热点、发送页，
+         * 而且链路确实只被被动理由撑着（敲门窗口没过期，或有空等的连接）。被动理由都没了的时候
+         * 链路本来就会照常睡下，不该再额外挂一个 hold 去挡后面的敲门。
+         */
+        static boolean holdEligible(boolean transferBusy, boolean connectionBusy,
+                boolean hotspotActive, boolean sendActive, boolean screenOn,
+                boolean receiveListening, boolean bleScanActive,
+                long nowElapsedMs, long bleWakeUntilMs) {
+            if (!bleScanActive || !screenOn || !receiveListening) {
+                return false;
+            }
+            if (transferBusy || hotspotActive || sendActive) {
+                return false;
+            }
+            return connectionBusy || nowElapsedMs < bleWakeUntilMs;
         }
     }
 
@@ -818,6 +1360,10 @@ public final class AwdlPower {
                         pendingSleep = null;
                     }
                 }
+                // 空闲让路定下之后的 300 ms 里若来了新握手或新字节，撤销 hold、不睡（推迟有上限）。
+                if (revokeHoldIfInbound(app, "sleep task")) {
+                    return;
+                }
                 if (needAwake(app) || state == State.SLEEPING || state == State.SLEEPING_OUT
                         || !driverReadyThisBoot(app)) {
                     return;
@@ -831,12 +1377,22 @@ public final class AwdlPower {
     }
 
     private static void doSleep(Context app) {
+        boolean revoked;
         synchronized (STATE_LOCK) {
-            if (needAwake(app) || state == State.SLEEPING || state == State.SLEEPING_OUT
-                    || DriverSetup.busy()) {
-                return;
+            // 拆链路前最后一次复核入站活动，与改成 SLEEPING_OUT 在同一把锁里。
+            revoked = HOLD.revokeIfInbound(SystemClock.elapsedRealtime(),
+                    Listener.handshaking(), Listener.lastInboundAt());
+            if (!revoked) {
+                if (needAwake(app) || state == State.SLEEPING || state == State.SLEEPING_OUT
+                        || DriverSetup.busy()) {
+                    return;
+                }
+                state = State.SLEEPING_OUT;
             }
-            state = State.SLEEPING_OUT;
+        }
+        if (revoked) {
+            onHoldRevoked(app, "before teardown");
+            return;
         }
         DriverSetup.Result result;
         try {
@@ -863,6 +1419,7 @@ public final class AwdlPower {
         if (result.code() == 0) {
             boolean alreadyWaking = false;
             synchronized (STATE_LOCK) {
+                HOLD.asleep();
                 if (state == State.WAKING) {
                     alreadyWaking = true;
                 } else {
@@ -889,7 +1446,7 @@ public final class AwdlPower {
                     return;
                 }
             }
-            AirdropTile.refresh(app);
+            refreshSurfaces(app);
         } else {
             synchronized (STATE_LOCK) {
                 if (state == State.SLEEPING_OUT) {
@@ -901,17 +1458,33 @@ public final class AwdlPower {
         }
     }
 
+    /**
+     * 唤醒没走到底时把 WAKING 收回到链路的真实样子（调用方持 {@link #STATE_LOCK}）。
+     * 链路在就是醒着，这一段清醒的起点没记过就从现在记；不在就是睡着。
+     */
+    private static void settleWakingLocked() {
+        if (state != State.WAKING) {
+            return;
+        }
+        if (StackKeeper.link()) {
+            state = State.AWAKE;
+            HOLD.awakeIfUnknown(SystemClock.elapsedRealtime());
+        } else {
+            state = State.SLEEPING;
+            HOLD.asleep();
+        }
+    }
+
     private static void doWake(Context app) {
         if (!needAwake(app) || DriverSetup.busy()) {
             synchronized (STATE_LOCK) {
-                if (state == State.WAKING) {
-                    state = StackKeeper.link() ? State.AWAKE : State.SLEEPING;
-                }
+                settleWakingLocked();
             }
             return;
         }
         synchronized (STATE_LOCK) {
             if (state == State.AWAKE && StackKeeper.link()) {
+                HOLD.awakeIfUnknown(SystemClock.elapsedRealtime());
                 return;
             }
             state = State.WAKING;
@@ -929,15 +1502,14 @@ public final class AwdlPower {
         } finally {
             if (!completed) {
                 synchronized (STATE_LOCK) {
-                    if (state == State.WAKING) {
-                        state = StackKeeper.link() ? State.AWAKE : State.SLEEPING;
-                    }
+                    settleWakingLocked();
                 }
             }
         }
         if (result.code() == 0 && StackKeeper.link()) {
             synchronized (STATE_LOCK) {
                 state = State.AWAKE;
+                HOLD.awake(SystemClock.elapsedRealtime());
             }
             clearWakeBackoff("wake ok");
             Log.i(TAG, "power| AWDL link awake");
@@ -946,16 +1518,16 @@ public final class AwdlPower {
             }
             Peers.nudgeAwake();
             StackKeeper.nudge();
-            AirdropTile.refresh(app);
+            refreshSurfaces(app);
             // 唤醒耗时 1-2 s；若期间已息屏或关开关，补挂一次休眠裁决。
             if (!needAwake(app)) {
                 scheduleSleep(app);
             }
+            // 新的一段清醒：60 秒从现在算，排上截止时刻的复查。
+            armIdleTick(app);
         } else {
             synchronized (STATE_LOCK) {
-                if (state == State.WAKING) {
-                    state = StackKeeper.link() ? State.AWAKE : State.SLEEPING;
-                }
+                settleWakingLocked();
             }
             Log.w(TAG, "power| wake failed rc=" + result.code()
                     + " tun=" + StackKeeper.link() + " " + result.problem()

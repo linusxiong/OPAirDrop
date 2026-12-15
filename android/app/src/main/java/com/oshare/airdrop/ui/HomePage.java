@@ -172,6 +172,7 @@ public final class HomePage {
             @Override
             public void onViewAttachedToWindow(View v) {
                 receiveRowAttached = true;
+                com.oshare.airdrop.net.AwdlPower.addHoldWatcher(holdWatcher);
                 updateReceiveRow();
                 scheduleReceiveTick();
             }
@@ -179,6 +180,7 @@ public final class HomePage {
             @Override
             public void onViewDetachedFromWindow(View v) {
                 receiveRowAttached = false;
+                com.oshare.airdrop.net.AwdlPower.removeHoldWatcher(holdWatcher);
                 RECEIVE_TICKER.removeCallbacks(receiveTick);
             }
         });
@@ -189,6 +191,16 @@ public final class HomePage {
     private TextView receiveStatusText;
     private TextView receiveSub;
     private boolean receiveRowAttached;
+
+    /**
+     * 「空闲让路 Wi-Fi」开始或结束、链路睡下或醒来时由 {@code AwdlPower} 叫（任意线程）：只重画
+     * 副标题。磁贴那种一直开着（没有倒计时）的模式下没有每秒一拍，靠的就是这一下。
+     */
+    private final Runnable holdWatcher = () -> RECEIVE_TICKER.post(() -> {
+        if (receiveRowAttached) {
+            updateReceiveRow();
+        }
+    });
 
     private final Runnable receiveTick = new Runnable() {
         @Override
@@ -245,6 +257,15 @@ public final class HomePage {
         }
         if (!isReceiveOn()) {
             return L10n.tr("不可被 Apple 设备发现", "無法被 Apple 裝置發現", "Not discoverable by Apple devices", "Apple デバイスから検出されません", "Apple 기기에서 검색되지 않음");
+        }
+        if (com.oshare.airdrop.net.AwdlPower.idleHidden(host)) {
+            // 接收仍开着、倒计时照走，只是 AWDL 为了 Wi-Fi 网速睡了：如实说，并说清多久回来。
+            return L10n.tr(
+                    "为保 Wi-Fi 网速暂时隐藏，2 分钟内恢复",
+                    "為維持 Wi-Fi 網速暫時隱藏，2 分鐘內恢復",
+                    "Hidden for Wi-Fi speed; back within 2 min",
+                    "Wi-Fi 速度のため一時非表示（2 分以内に復帰）",
+                    "Wi-Fi 속도를 위해 잠시 숨김(2분 내 복귀)");
         }
         long left = ReceiveService.remaining(host);
         if (left > 0L) {

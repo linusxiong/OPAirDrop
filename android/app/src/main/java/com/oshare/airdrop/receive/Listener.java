@@ -316,6 +316,31 @@ public final class Listener {
     private final AtomicInteger accepted = new AtomicInteger();
 
     /**
+     * 已经说出 {@code /Ask}、还没结束的连接数：有人在被问、或字节正在走、或正在搬进公共目录。
+     *
+     * <p>与 {@link #serving} 分开数，是因为「连接开着」不等于「有人要发东西」：一个答完
+     * {@code /Discover} 的 keep-alive 连接可以空等 60 秒（{@link #REQUEST_TIMEOUT_MS}），分享面板
+     * 开着时还会反复来。{@link AwdlPower} 的「空闲让路 Wi-Fi」只在这个数为 0 时才可能让 AWDL 睡；
+     * {@code /Upload} 只会落在 {@code /Ask} 被接受的那条连接上，所以这个数覆盖了整段传输。
+     */
+    private final AtomicInteger asking = new AtomicInteger();
+
+    /**
+     * 正在做 TLS 握手的连接数。握手可以到 12 秒（{@link #HANDSHAKE_TIMEOUT_MS}），而一次点按
+     * 发送的 {@code /Ask} 就跟在它后面：握手进行中不能让 AWDL 睡。
+     */
+    private final AtomicInteger handshaking = new AtomicInteger();
+
+    /**
+     * 最近一次入站动静的时刻（{@code elapsedRealtime}）：接下一条连接、或读到正文/请求头的字节。
+     *
+     * <p>{@code /Ask} 可能落在已经开着的连接上，而 Java 要等整份 {@code /Ask} 读完（summary
+     * 回调）才知道；在那之前唯一看得见的就是字节在动。{@link Patient} 是握手之后每个字节都要
+     * 经过的那一层，在那里记。
+     */
+    private static volatile long lastInboundAt;
+
+    /**
      * 那一次「问人」的独占权：一张卡，一次只问一个人。
      *
      * <p># 为什么要有
@@ -406,6 +431,27 @@ public final class Listener {
     public static boolean busy() {
         Listener cur = shared;
         return cur != null && cur.serving.get() > 0;
+    }
+
+    /** 此刻是否有连接已经说出 {@code /Ask} 且还没结束（见 {@link #asking}）。 */
+    public static boolean transferring() {
+        Listener cur = shared;
+        return cur != null && cur.asking.get() > 0;
+    }
+
+    /** 此刻有几条连接还在 TLS 握手里。 */
+    public static int handshaking() {
+        Listener cur = shared;
+        return cur == null ? 0 : cur.handshaking.get();
+    }
+
+    /** 最近一次入站动静的 {@code elapsedRealtime}；从来没有过时为 0。 */
+    public static long lastInboundAt() {
+        return lastInboundAt;
+    }
+
+    private static void inboundNow() {
+        lastInboundAt = android.os.SystemClock.elapsedRealtime();
     }
 
     /** Detaches the page. The receiver keeps running; there is simply nobody to tell. */
@@ -769,11 +815,17 @@ public final class Listener {
             return;
         }
         serving.incrementAndGet();
+        // 握手从这里就算开始：连接已经接下，对面的 ClientHello 正在路上。
+        handshaking.incrementAndGet();
+        java.util.concurrent.atomic.AtomicBoolean shaking =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        inboundNow();
         com.oshare.airdrop.AppExecutors.net().execute(() -> {
             try {
                 AwdlPower.evaluate(context);
-                handle(peer);
+                handle(peer, shaking);
             } finally {
+                handshakeOver(shaking);
                 if (serving.decrementAndGet() == 0) {
                     ReceiveService.onTransferEnded(context);
                 }
@@ -788,9 +840,16 @@ public final class Listener {
      * 是零，而不接的代价是旧的死法——那条线程以前就是 accept 循环本身，于是一次没预料到的
      * 运行时异常死掉的不是一条连接，是整个接收端。
      */
-    private void handle(SSLSocket peer) {
+    /** 这条连接的握手结束了（成也好败也好）。幂等：只有第一次真的减。 */
+    private void handshakeOver(java.util.concurrent.atomic.AtomicBoolean shaking) {
+        if (shaking.compareAndSet(true, false)) {
+            handshaking.decrementAndGet();
+        }
+    }
+
+    private void handle(SSLSocket peer, java.util.concurrent.atomic.AtomicBoolean shaking) {
         try {
-            serve(peer);
+            serve(peer, shaking);
         } catch (RuntimeException unexpected) {
             Log.w(TAG, "connection from " + Explains.where(peer) + " broke the server: "
                     + Explains.describe(unexpected));
@@ -893,7 +952,7 @@ public final class Listener {
     }
 
     /** Completes the handshake, hands the connection to the library, and puts what it stored on the page. */
-    private void serve(SSLSocket peer) {
+    private void serve(SSLSocket peer, java.util.concurrent.atomic.AtomicBoolean shaking) {
         long openedAt = System.nanoTime();
         // 表读不出来就是 null，下面每个取数都会回落到常量——握手这个界不该因为设置文件坏了而
         // 从「等 12 秒」变成「不等」。
@@ -918,6 +977,9 @@ public final class Listener {
             // 的人，和他在同一个页面上改的其它数字，应该真的生效。
             peer.setSoTimeout(timeoutOf(tuned, "server.handshake_timeout_ms", HANDSHAKE_TIMEOUT_MS));
             peer.startHandshake();
+            // 握手刚收完对面的最后一组记录：这也是入站动静，3 秒安静期从这里重新算。
+            inboundNow();
+            handshakeOver(shaking);
             // What was negotiated, once there is a session to ask. It is worth a line because
             // a peer that settled on something unexpected — TLS 1.2 where 1.3 was expected, a
             // suite whose key size this radio chokes on — looks exactly like a healthy
@@ -942,6 +1004,7 @@ public final class Listener {
             // this side had nothing to say until this line existed.
             Log.i(TAG, "handshake from " + Explains.where(peer) + " failed after " + Explains.millis(openedAt)
                     + " ms: " + Explains.describe(failed));
+            handshakeOver(shaking);
             return;
         }
 
@@ -984,6 +1047,8 @@ public final class Listener {
         // 收完之后 {@code Publish} 搬文件也可能要几秒，那时「线安静」是正常的，不该报。
         Stall stall = null;
         boolean[] radioTransferEntered = new boolean[1];
+        // 这条连接说过 /Ask 没有（见 {@link #asking}）。数组只为能在回调里改。
+        boolean[] asked = new boolean[1];
         try {
             staged = Publish.stage(context);
             stall = new Stall(meter, Explains.where(peer));
@@ -1015,6 +1080,13 @@ public final class Listener {
                             Explains.where(peer), System.currentTimeMillis(), declared),
                     peer.getOutputStream(),
                     summary -> {
+                        // 一次 /Ask 就是一次 AirDrop 请求：「空闲让路 Wi-Fi」的 60 秒从这里重新
+                        // 算，而且直到这条连接结束都不让 AWDL 睡（问人、传输、搬文件都在里面）。
+                        if (!asked[0]) {
+                            asked[0] = true;
+                            asking.incrementAndGet();
+                        }
+                        AwdlPower.noteIntent("inbound /Ask");
                         // The one moment a serving thread can tell a request from a body: the
                         // library has parsed the request and is about to read a file. From here
                         // on, a gap of eight seconds means a slow transfer, not an idle peer.
@@ -1223,6 +1295,12 @@ public final class Listener {
             // 这里原来还有一句 {@code meter.abandon()}，去撤一条普通通知上的进度条。那条
             // 通知连同它一起没了（2026-11-19）：进度只画在流体云那张卡上，一处一句。
             attempt.abandon();
+            // 说过 /Ask 的连接到此才算完（文件已经搬完）：60 秒从这一刻重新算。
+            if (asked[0]) {
+                asked[0] = false;
+                asking.decrementAndGet();
+                AwdlPower.noteIntent("inbound /Ask ended");
+            }
             if (attempt.answered()) {
                 AwdlPower.onTransferEnded(context);
             }
@@ -1499,7 +1577,8 @@ public final class Listener {
      * 抛 {@link SocketTimeoutException} 只表示真的超时。读完没有由 Rust 的分帧
      * （{@code Bounded} 读够、{@code Chunked} 读到 0 长度块或边界 EOF）决定。
      *
-     * <p>这一层只剩一件事是它自己的：每 2 秒播报一次真实吞吐。
+     * <p>这一层只剩两件事是它自己的：每 2 秒播报一次真实吞吐；以及记下「刚有入站字节」
+     * （{@link #lastInboundAt}），让 {@link AwdlPower} 不在一次 {@code /Ask} 读到一半时让路。
      */
     private static final class Patient extends FilterInputStream {
         /** 正文已经过手多少字节。只为吞吐播报，不参与任何判定。 */
@@ -1517,6 +1596,7 @@ public final class Listener {
             int got = super.read();
             if (got >= 0) {
                 body++;
+                inboundNow();
             }
             return got;
         }
@@ -1526,6 +1606,7 @@ public final class Listener {
             int got = super.read(into, at, len);
             if (got > 0) {
                 body += got;
+                inboundNow();
                 observe(got, len);
             }
             return got;

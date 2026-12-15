@@ -8,41 +8,87 @@ import org.junit.Test;
 
 public class AwdlPowerTest {
 
+    // 参数顺序：transferBusy, connectionBusy, hotspot, sendActive, screenOn, receive, bleScan,
+    // now, bleWakeUntil, idleHeld。idleHeld=false 时与改动前的判据一致（busy 拆成两项）。
+
     @Test
     public void activeTransferAlwaysStaysAwakeEvenWithHotspotOrScreenOff() {
-        assertTrue(AwdlPower.Policy.shouldKeepAwake(true, true, false, false, false, true, 1000, 0));
+        assertTrue(AwdlPower.Policy.shouldKeepAwake(true, true, true, false, false, false, true, 1000, 0, false));
     }
 
     @Test
     public void hotspotForcesSleepWhenIdle() {
-        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, true, true, true, true, false, 1000, 5000));
+        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, false, true, true, true, true, false, 1000, 5000, false));
     }
 
     @Test
     public void sendSheetKeepsAwakeWhenNoHotspot() {
-        assertTrue(AwdlPower.Policy.shouldKeepAwake(false, false, true, true, false, true, 1000, 0));
+        assertTrue(AwdlPower.Policy.shouldKeepAwake(false, false, false, true, true, false, true, 1000, 0, false));
     }
 
     @Test
     public void sendSheetSleepsWhenScreenOff() {
-        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, false, true, false, false, false, 1000, 0));
+        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, false, false, true, false, false, false, 1000, 0, false));
     }
 
     @Test
     public void screenOnReceiveWithoutBleScanStaysAwake() {
-        assertTrue(AwdlPower.Policy.shouldKeepAwake(false, false, false, true, true, false, 1000, 0));
+        assertTrue(AwdlPower.Policy.shouldKeepAwake(false, false, false, false, true, true, false, 1000, 0, false));
     }
 
     @Test
     public void screenOnReceiveWithBleScanRespectsWakeWindow() {
-        assertTrue(AwdlPower.Policy.shouldKeepAwake(false, false, false, true, true, true, 1000, 2000));
-        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, false, false, true, true, true, 2000, 2000));
-        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, false, false, true, true, true, 3000, 2000));
+        assertTrue(AwdlPower.Policy.shouldKeepAwake(false, false, false, false, true, true, true, 1000, 2000, false));
+        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, false, false, false, true, true, true, 2000, 2000, false));
+        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, false, false, false, true, true, true, 3000, 2000, false));
     }
 
     @Test
     public void screenOffIdleSleeps() {
-        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, false, false, false, true, false, 1000, 5000));
+        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, false, false, false, false, true, false, 1000, 5000, false));
+    }
+
+    @Test
+    public void anyOpenConnectionKeepsAwakeWithoutHold() {
+        // 拆开之前的 busy 就是「有连接开着」：一条只答过 /Discover 的连接照旧让 AWDL 醒着。
+        assertTrue(AwdlPower.Policy.shouldKeepAwake(false, true, false, false, false, false, false, 1000, 0, false));
+        assertTrue(AwdlPower.Policy.shouldKeepAwake(false, true, true, false, true, true, true, 1000, 0, false));
+    }
+
+    @Test
+    public void holdSuppressesKnockWindowAndIdleConnection() {
+        // 敲门窗口还开着、还有一条空等的连接，hold 生效时两者都不再撑着链路。
+        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, false, false, false, true, true, true, 1000, 50_000, true));
+        assertFalse(AwdlPower.Policy.shouldKeepAwake(false, true, false, false, true, true, true, 1000, 50_000, true));
+    }
+
+    @Test
+    public void holdNeverInterruptsTransferOrSendPage() {
+        assertTrue(AwdlPower.Policy.shouldKeepAwake(true, true, false, false, true, true, true, 1000, 0, true));
+        assertTrue(AwdlPower.Policy.shouldKeepAwake(false, false, false, true, true, true, true, 1000, 0, true));
+    }
+
+    @Test
+    public void holdHasNoEffectWithoutBleScanner() {
+        // 没有敲门扫描就没有人能把链路叫回来：保持原来的亮屏常醒，连接也照旧撑着。
+        assertTrue(AwdlPower.Policy.shouldKeepAwake(false, false, false, false, true, true, false, 1000, 0, true));
+        assertTrue(AwdlPower.Policy.shouldKeepAwake(false, true, false, false, false, false, false, 1000, 0, true));
+    }
+
+    @Test
+    public void holdEligibleOnlyWhenPassiveReasonsAloneKeepTheLinkUp() {
+        // 敲门窗口开着 / 只有空等连接：可以让路。
+        assertTrue(AwdlPower.Policy.holdEligible(false, false, false, false, true, true, true, 1000, 5000));
+        assertTrue(AwdlPower.Policy.holdEligible(false, true, false, false, true, true, true, 9000, 5000));
+        // 被动理由都没了：链路本来就会照常睡，不另挂 hold。
+        assertFalse(AwdlPower.Policy.holdEligible(false, false, false, false, true, true, true, 9000, 5000));
+        // 传输、热点、发送页、息屏、接收关、没有扫描器：都不让路。
+        assertFalse(AwdlPower.Policy.holdEligible(true, true, false, false, true, true, true, 1000, 5000));
+        assertFalse(AwdlPower.Policy.holdEligible(false, false, true, false, true, true, true, 1000, 5000));
+        assertFalse(AwdlPower.Policy.holdEligible(false, false, false, true, true, true, true, 1000, 5000));
+        assertFalse(AwdlPower.Policy.holdEligible(false, false, false, false, false, true, true, 1000, 5000));
+        assertFalse(AwdlPower.Policy.holdEligible(false, false, false, false, true, false, true, 1000, 5000));
+        assertFalse(AwdlPower.Policy.holdEligible(false, false, false, false, true, true, false, 1000, 5000));
     }
 
     @Test

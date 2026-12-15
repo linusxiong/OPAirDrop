@@ -181,8 +181,14 @@ public final class StackKeeper {
                     }
                     // 链路在而广播没在，是另一条独立的失败（换网卡、守护进程重启换了 ifindex、
                     // 上次启动时链路还没建好就放弃了）。这一句幂等，起来之后什么都不做。
-                    Listener.of(context).retryAnnouncing();
-                } else if (AwdlPower.sleeping() || AwdlPower.waking()) {
+                    //
+                    // 休眠途中（SLEEPING_OUT）除外：doSleep 刚发完 TTL=0 撤回包、正在拆网卡，链路
+                    // 还要再在约 1 秒。这时把广播补起来，附近开着分享面板的 iPhone 会重新看见本机，
+                    // 点下去却是一条马上消失的链路。
+                    if (!AwdlPower.sleepingOut()) {
+                        Listener.of(context).retryAnnouncing();
+                    }
+                } else if (AwdlPower.sleeping() || AwdlPower.waking() || AwdlPower.sleepingOut()) {
                     // 链路是按省电策略主动休眠或正在秒级唤醒中，不误报「未建立，请去功能页建链」。
                     if (before || !note.isEmpty()) {
                         note = "";
