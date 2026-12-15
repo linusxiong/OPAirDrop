@@ -260,6 +260,9 @@ public final class AirdropTile extends TileService {
         tile.setState(TileState.stateOf(wanted, live, effectiveLinked));
         if (live && !linked && waking) {
             tile.setSubtitle(L10n.tr("正在唤醒链路…", "正在喚醒鏈路…", "Waking link…", "リンク起動中…", "링크 깨우는 중…"));
+        } else if (live && sleeping && AwdlPower.idleHidden(this)) {
+            // 空闲让路 Wi-Fi 的 hold：接收仍开着，只是这 2 分钟里附近设备看不见本机。
+            tile.setSubtitle(L10n.tr("Wi-Fi 优先", "Wi-Fi 優先", "Wi-Fi first", "Wi-Fi 優先", "Wi-Fi 우선"));
         } else if (live && (linked || sleeping)) {
             tile.setSubtitle(L10n.tr("所有人", "所有人", "Everyone", "すべての人", "모든 사람"));
         } else {

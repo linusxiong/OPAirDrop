@@ -193,13 +193,41 @@ public final class RadioSession {
      * 判断当前 STA 关联是否与 80 MHz ch 149 AWDL 存在 5 GHz 冲突：
      * 非 149 信道（异频 MCC / DFS），或同在 149 信道但 STA 频宽窄于 80 MHz（如 20/40 MHz，
      * 会把 80 MHz 接收速率从 ~80 MB/s 拖到 ~15 MB/s）；
-     * 2.4 GHz（DBS）、6 GHz（SBS）与 149 信道 80 MHz（SCC）均放行不断网。
+     * 2.4 GHz（DBS）、6 GHz（未实测，暂放行）与 149 信道 80 MHz（SCC）均放行不断网。
+     * 判据本身在 {@link StaBand}，「空闲让路 Wi-Fi」用的是同一份。
      */
     static boolean isConflicting5g(int mhz, int widthMhz) {
-        if (mhz < 5000 || mhz >= 5955) {
-            return false;
-        }
-        return mhz != 5745 || (widthMhz > 0 && widthMhz < 80);
+        return StaBand.conflicting5g(mhz, widthMhz);
+    }
+
+    /** {@link #probeStaConflict} 的回执：读到的 STA 频率、频宽，以及按 {@link StaBand} 判出的结论。 */
+    public interface StaProbe {
+        void done(int mhz, int widthMhz, boolean conflicting);
+    }
+
+    /**
+     * 实时读一次 STA 落点，在射频线程上回调（纪律 1：本类的 su 只在那条线程上跑）。
+     *
+     * <p>与传输期独占用同一个读法（{@code iw dev wlan0 info}，MLO 时退到 {@code iw dev wlan0 link}，
+     * 读不到退回执）与同一个判据，一加 15T 的 MLO 关联在这条路上读到的是 5180 MHz。wlan0 被管理性
+     * 关掉时没有 STA，直接判不冲突。
+     */
+    public static void probeStaConflict(Context context, StaProbe done) {
+        Context app = context.getApplicationContext();
+        submit(() -> {
+            int mhz = 0;
+            int width = 0;
+            try {
+                if (!isDown()) {
+                    StaRadio sta = readLiveStaRadio(app);
+                    mhz = sta.mhz;
+                    width = sta.widthMhz;
+                }
+            } catch (Throwable failed) {
+                Log.w("OPAirDrop", "读 STA 落点失败：" + failed);
+            }
+            done.done(mhz, width, isConflicting5g(mhz, width));
+        });
     }
 
     /** 传输结束后给 {@code Peers.expire()} 刷宽限期的短交接窗（浏览线程 250 ms 一轮，1 s 留足余量）。 */

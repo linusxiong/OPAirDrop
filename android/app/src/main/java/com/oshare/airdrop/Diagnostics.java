@@ -314,6 +314,7 @@ public final class Diagnostics {
                 ? ("已激活 (scoped=" + Lsp.scoped() + ")")
                 : "未激活")
                 .append(" | AWDL=").append(AwdlPower.sleeping() ? "sleeping" : "awake")
+                .append(" | idleHold=").append(AwdlPower.idleHoldLine())
                 .append(" | HotspotConflict=").append(HotspotState.active(app))
                 .append('\n');
 

@@ -5,6 +5,7 @@ import com.oshare.airdrop.SettingsScreen;
 import com.oshare.airdrop.StackState;
 
 import com.oshare.airdrop.App;
+import com.oshare.airdrop.net.AwdlPower;
 import com.oshare.airdrop.net.BleWakeScanner;
 import com.oshare.airdrop.net.BootDriver;
 import com.oshare.airdrop.net.BootModuleManager;
@@ -108,6 +109,7 @@ public final class FeaturePage {
     private boolean autoBootBusy;
     private TextView exclusive5gValue;
     private TextView bleWakeValue;
+    private TextView idleYieldValue;
     private TextView liveAutoCloseValue;
 
     /** 卸载在跑。和安装互斥：两个都动内核模块，一起来只会把回执写乱。 */
@@ -576,6 +578,43 @@ public final class FeaturePage {
                     RadioSession.setTransferExclusive5g(host, opt);
                     if (exclusive5gValue != null) {
                         exclusive5gValue.setText(onOff(opt));
+                    }
+                }));
+
+        card.addView(chrome.divider(), chrome.insetDivider());
+
+        // 1b. 空闲让路 Wi-Fi：冲突 5G 下 AWDL 醒着就是 MCC 分时（实测 ~690 → 100–390 Mbps）。
+        boolean idleOn = AwdlPower.idleYieldEnabled(host);
+        LinearLayout idleTrailing = chrome.row();
+        idleTrailing.setGravity(Gravity.CENTER_VERTICAL);
+        idleYieldValue = chrome.text(onOff(idleOn), 14, false, S.textDim);
+        idleTrailing.addView(idleYieldValue);
+        LinearLayout.LayoutParams idleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        idleLp.leftMargin = chrome.dp(4);
+        idleLp.gravity = Gravity.CENTER_VERTICAL;
+        idleTrailing.addView(chrome.doubleChevron(), idleLp);
+
+        LinearLayout idleRow = chrome.featureRow(
+                IconView.NO_ICON,
+                L10n.tr("空闲让路 Wi-Fi", "閒置讓路 Wi-Fi", "Yield to Wi-Fi when idle", "アイドル時は Wi-Fi 優先", "유휴 시 Wi-Fi 우선"),
+                L10n.tr("冲突 5G 下空闲 60 秒即暂停 AWDL", "衝突 5G 下閒置 60 秒即暫停 AWDL", "Pause AWDL after 60 s idle on conflicting 5 GHz", "競合 5GHz で 60 秒アイドルなら AWDL を一時停止", "충돌 5GHz에서 60초 유휴 시 AWDL 일시 중지"),
+                idleTrailing);
+        chrome.addRow(card, idleRow, chrome.rowHeight());
+        chrome.setRowAction(idleRow, true, null, () -> showToggleOptionDropdown(
+                idleRow, idleRow, null,
+                AwdlPower.idleYieldEnabled(host),
+                true,
+                L10n.tr("接收开启时按原规则保持 AWDL，连接冲突 5G Wi-Fi 时网速可能明显下降", "接收開啟時依原規則保持 AWDL，連線衝突 5G Wi-Fi 時網速可能明顯下降", "Keep AWDL awake as before while receiving; Wi-Fi on a conflicting 5 GHz channel may slow down noticeably", "受信中は従来どおり AWDL を維持（競合 5GHz の Wi-Fi では速度が大きく落ちる場合あり）", "수신 중 기존대로 AWDL 유지(충돌 5GHz Wi-Fi에서는 속도가 크게 떨어질 수 있음)"),
+                L10n.tr("冲突 5G Wi-Fi 下 60 秒没有隔空投送请求，就让 AWDL 休眠 2 分钟恢复网速，期间附近设备最多要等 2 分钟才能看到本机；亮屏、解锁或打开本应用立即恢复（需开启 BLE 按需唤醒）",
+                        "衝突 5G Wi-Fi 下 60 秒沒有 AirDrop 請求，就讓 AWDL 休眠 2 分鐘恢復網速，期間附近裝置最多要等 2 分鐘才能看到本機；亮螢幕、解鎖或開啟本 App 立即恢復（需開啟 BLE 按需喚醒）",
+                        "On conflicting 5 GHz Wi-Fi, sleep AWDL for 2 min after 60 s without an AirDrop request to restore Wi-Fi speed; nearby devices may wait up to 2 min to see this phone. Turning the screen on, unlocking or opening the app ends it at once (needs BLE wake-on-demand)",
+                        "競合 5GHz Wi-Fi で AirDrop 要求が 60 秒ない場合、AWDL を 2 分間休止して速度を回復します。その間、近くのデバイスからは最大 2 分間見えません。画面点灯・ロック解除・アプリを開くとすぐ解除（BLE オンデマンド起動が必要）",
+                        "충돌 5GHz Wi-Fi에서 60초간 AirDrop 요청이 없으면 AWDL을 2분간 절전해 속도를 회복합니다. 그동안 근처 기기에서 최대 2분간 보이지 않을 수 있으며, 화면 켜기·잠금 해제·앱 열기로 즉시 해제됩니다(BLE 온디맨드 깨우기 필요)"),
+                opt -> {
+                    AwdlPower.setIdleYieldEnabled(host, opt);
+                    if (idleYieldValue != null) {
+                        idleYieldValue.setText(onOff(opt));
                     }
                 }));
 
