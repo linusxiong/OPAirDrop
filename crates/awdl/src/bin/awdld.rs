@@ -1116,6 +1116,9 @@ mod device {
                                                 tun_fd = new_link.tunnel().fd();
                                                 last_stats = new_link.stats();
                                                 last_status = now_us();
+                                                // The new link's first TXLOOP line must not
+                                                // average in the sleep before it.
+                                                txloop = crate::txloop::TxLoop::default();
                                                 mismatch_reported = false;
                                                 rx_wd_last_total = 0;
                                                 rx_wd_last_rx_us = 0;
