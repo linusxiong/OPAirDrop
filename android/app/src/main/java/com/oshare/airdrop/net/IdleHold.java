@@ -27,8 +27,8 @@ package com.oshare.airdrop.net;
  * <p>{@code /Ask} 可能落在已经答过 {@code /Discover} 的同一条 keep-alive 连接上，而 Java 只在整份
  * {@code /Ask} 正文读完后才知道（summary 回调）；慢一点的对端握手可以到 12 秒。截止时刻一到就睡，
  * 会把一次正在路上的发送掐断，对面紧接着又被 hold 挡在外面。所以：握手进行中、或 3 秒内有入站
- * 字节，就往后推；推迟总量每个清醒段不超过 {@link #MAX_POSTPONE_MS}，免得一条反复发
- * {@code /Discover} 的连接把链路一直撑着。
+ * 字节，就往后推；一次连续的推迟（从第一次被挡住算起）不超过 {@link #MAX_POSTPONE_MS}，免得
+ * 一条反复发 {@code /Discover} 的连接把链路一直撑着。
  */
 final class IdleHold {
 
@@ -41,7 +41,7 @@ final class IdleHold {
     static final long HOLD_MS = 120_000L;
     /** 最后一个入站字节之后要安静多久才算空闲。 */
     static final long INBOUND_QUIET_MS = 3_000L;
-    /** 入站活动最多能把让路往后推多久（每个清醒段）。 */
+    /** 入站活动最多能把让路往后推多久（从第一次推迟算起）。 */
     static final long MAX_POSTPONE_MS = 15_000L;
     /** 截止时刻之后的复查间隔：STA 不在冲突频段、或资格暂不满足时，不能每秒跑一次 evaluate。 */
     static final long TICK_MS = 15_000L;
@@ -55,17 +55,25 @@ final class IdleHold {
     private long heldUntil;
     /** 当前 hold 是何时定下的；链路真正睡下之后清零（那之后撤销已无意义）。 */
     private long decidedAt;
+    /**
+     * 这一次推迟从何时开始：第一次因为入站活动没让成路的时刻。推迟上限从这里算，而不是从截止
+     * 时刻算：第一次真正能让路的时机可能来得很晚（比如 STA 刚重连上冲突频段、开关刚打开），那时
+     * 正在路上的握手或 {@code /Ask} 照样要有 {@link #MAX_POSTPONE_MS} 的余地。0 表示没在推迟。
+     */
+    private long blockedSince;
 
     /** 一次 AirDrop 请求或用户动作：60 秒重新起算，hold 立即解除。 */
     void intent(long now) {
         lastIntentAt = now;
         heldUntil = 0L;
         decidedAt = 0L;
+        blockedSince = 0L;
     }
 
     /** 链路刚醒（唤醒成功、开机建链、对账发现链路其实在）。 */
     void awake(long now) {
         awakeAt = now;
+        blockedSince = 0L;
     }
 
     /** 状态机说醒着、链路也在，但这一段的起点没记上（漏掉的入口）：从现在算。 */
@@ -79,12 +87,14 @@ final class IdleHold {
     void asleep() {
         awakeAt = 0L;
         decidedAt = 0L;
+        blockedSince = 0L;
     }
 
     /** 开关关掉：hold 立即解除，60 秒的起算点不动。 */
     void release() {
         heldUntil = 0L;
         decidedAt = 0L;
+        blockedSince = 0L;
     }
 
     long deadline() {
@@ -108,20 +118,25 @@ final class IdleHold {
      *
      * <p>只在 {@link AwdlPower.State#AWAKE} 且链路在时成立：休眠途中、唤醒途中、已睡着时都不成立，
      * 所以不会拿一段已经结束的清醒去再判一次。
+     *
+     * <p>入站有动静时往后推，并记下这次推迟的起点；入站安静下来、能让路的那一刻清掉它。
      */
     boolean capDue(AwdlPower.State state, boolean linkUp, long now,
             int handshaking, long lastInboundAt) {
         if (state != AwdlPower.State.AWAKE || !linkUp || awakeAt == 0L || holding(now)) {
             return false;
         }
-        long deadline = deadline();
-        if (now < deadline) {
+        if (now < deadline()) {
             return false;
         }
-        if (now >= deadline + MAX_POSTPONE_MS) {
+        if (!inboundBusy(now, handshaking, lastInboundAt)) {
+            blockedSince = 0L;
             return true;
         }
-        return !inboundBusy(now, handshaking, lastInboundAt);
+        if (blockedSince == 0L) {
+            blockedSince = now;
+        }
+        return now >= blockedSince + MAX_POSTPONE_MS;
     }
 
     /** 定下 hold。调用方在同一把锁里先确认过 {@link #capDue}。 */
@@ -138,12 +153,15 @@ final class IdleHold {
         if (decidedAt == 0L || !holding(now) || awakeAt == 0L) {
             return false;
         }
-        if (now >= deadline() + MAX_POSTPONE_MS) {
+        // 推迟的起点：之前已经推过就从那次算，没推过就从这次决定算。
+        long start = blockedSince != 0L ? blockedSince : decidedAt;
+        if (now >= start + MAX_POSTPONE_MS) {
             return false;
         }
         if (handshaking > 0 || lastInboundAt > decidedAt) {
             heldUntil = 0L;
             decidedAt = 0L;
+            blockedSince = start;
             return true;
         }
         return false;
@@ -155,7 +173,7 @@ final class IdleHold {
         if (now < deadline) {
             return Math.max(MIN_TICK_MS, deadline - now) + TICK_SLACK_MS;
         }
-        long bound = deadline + MAX_POSTPONE_MS;
+        long bound = (blockedSince != 0L ? blockedSince : now) + MAX_POSTPONE_MS;
         if (now < bound && inboundBusy(now, handshaking, lastInboundAt)) {
             long quietAt = handshaking > 0 ? now + MIN_TICK_MS : lastInboundAt + INBOUND_QUIET_MS;
             return Math.max(MIN_TICK_MS, Math.min(quietAt, bound) - now) + TICK_SLACK_MS;

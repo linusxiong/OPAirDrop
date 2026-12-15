@@ -139,12 +139,35 @@ public class IdleHoldTest {
     }
 
     @Test
-    public void postponementIsBounded() {
+    public void postponementIsBoundedFromTheFirstBlock() {
         IdleHold h = awake();
+        // 60 s 起一条连接不停地来字节、一直有握手：从第一次被挡住算 15 秒，到点照判不误。
+        assertFalse(h.capDue(AWAKE, true, at(60), 1, at(60)));
         long bound = at(60) + IdleHold.MAX_POSTPONE_MS;
-        // 一条连接不停地来字节、一直有握手：到上限就照判不误。
         assertFalse(h.capDue(AWAKE, true, bound - 1, 1, bound - 2));
         assertTrue(h.capDue(AWAKE, true, bound, 1, bound - 1));
+    }
+
+    @Test
+    public void lateFirstOpportunityStillGetsTheGrace() {
+        IdleHold h = awake();
+        // 截止时刻早过了（比如 STA 刚连上冲突频段、开关刚打开），第一次能让路时正好在握手：
+        // 照样给满 15 秒，而不是因为「离截止已超过 15 秒」就直接掐断。
+        assertFalse(h.capDue(AWAKE, true, at(200), 1, at(200)));
+        assertFalse(h.capDue(AWAKE, true, at(214.9), 1, at(214.9)));
+        assertTrue(h.capDue(AWAKE, true, at(215), 1, at(215)));
+    }
+
+    @Test
+    public void aQuietMomentEndsTheBlock() {
+        IdleHold h = awake();
+        assertFalse(h.capDue(AWAKE, true, at(60), 1, at(60)));
+        // 安静下来、能让路的那一刻清掉推迟起点（那次 STA 读数说不分时，没让成）。
+        assertTrue(h.capDue(AWAKE, true, at(64), 0, at(60)));
+        // 后来又有动静：重新给 15 秒。
+        assertFalse(h.capDue(AWAKE, true, at(100), 1, at(100)));
+        assertFalse(h.capDue(AWAKE, true, at(114.9), 1, at(114.9)));
+        assertTrue(h.capDue(AWAKE, true, at(115), 1, at(115)));
     }
 
     @Test
@@ -168,7 +191,10 @@ public class IdleHoldTest {
     @Test
     public void noRevokeBeyondTheBoundOrAfterSleep() {
         IdleHold h = awake();
+        // 60 s 起被挡，75 s 到上限强行让路：之后的动静不再撤销。
+        assertFalse(h.capDue(AWAKE, true, at(60), 1, at(60)));
         long bound = at(60) + IdleHold.MAX_POSTPONE_MS;
+        assertTrue(h.capDue(AWAKE, true, bound, 1, bound));
         h.hold(bound);
         assertFalse(h.revokeIfInbound(bound + 100, 1, bound + 50));
         assertTrue(h.holding(bound + 100));
@@ -195,17 +221,74 @@ public class IdleHoldTest {
     }
 
     @Test
+    public void revokeAlsoWorksWhenTheFirstOpportunityIsLate() {
+        IdleHold h = awake();
+        // 截止时刻 3 分钟后才第一次能让路（之前 STA 不分时）：决定之后来的 /Ask 字节照样撤销。
+        assertTrue(h.capDue(AWAKE, true, at(240), 0, 0));
+        h.hold(at(240));
+        assertTrue(h.revokeIfInbound(at(240.3), 0, at(240.1)));
+        assertFalse(h.holding(at(240.3)));
+        // 撤销后的推迟从这次决定算：255 s 之前继续等安静，到 255 s 照判。
+        assertFalse(h.capDue(AWAKE, true, at(242), 0, at(241)));
+        assertTrue(h.capDue(AWAKE, true, at(255), 1, at(255)));
+    }
+
+    @Test
     public void tickFollowsTheInboundGraceUpToTheBound() {
         IdleHold h = awake();
         // 61 s 时最后一个字节在 60.5 s：等到 63.5 s 安静。
         assertEquals(2_500 + IdleHold.TICK_SLACK_MS, h.tickDelay(at(61), 0, at(60.5)));
         // 握手进行中：每秒看一眼。
         assertEquals(IdleHold.MIN_TICK_MS + IdleHold.TICK_SLACK_MS, h.tickDelay(at(61), 1, 0));
-        // 安静点超过上限：只等到上限。
+        // 安静点超过上限：只等到上限（上限从第一次被挡住算）。
+        assertFalse(h.capDue(AWAKE, true, at(60), 1, at(60)));
         long bound = at(60) + IdleHold.MAX_POSTPONE_MS;
         assertEquals(1_000 + IdleHold.TICK_SLACK_MS, h.tickDelay(bound - 1_000, 0, bound - 500));
         // 上限之后不再被入站活动挡。
         assertEquals(IdleHold.TICK_MS, h.tickDelay(bound, 1, bound));
+    }
+
+    @Test
+    public void timeSharesIgnoresWidthAndNeverMatchesChannel149() {
+        // 空闲让路只认分时：149 上任何频宽都是同信道，不分时。
+        assertFalse(StaBand.timeShares(5745));
+        assertTrue(StaBand.timeShares(5180));
+        assertTrue(StaBand.timeShares(5260));   // DFS
+        assertTrue(StaBand.timeShares(5765));   // ch153，主信道不是 149
+        assertFalse(StaBand.timeShares(2437));
+        assertFalse(StaBand.timeShares(5955));  // 6 GHz：未实测，暂不藏手机
+        assertFalse(StaBand.timeShares(0));
+        assertFalse(StaBand.timeShares(-1));
+        // 大文件独占在 149 窄频宽时照旧断网，但那不是分时。
+        assertTrue(StaBand.conflicting5g(5745, 20));
+        assertTrue(StaBand.conflicting5g(5745, 40));
+        assertFalse(StaBand.timeShares(5745));
+    }
+
+    @Test
+    public void frameworkPrecheckSkipsRootWhenItCannotTimeShare() {
+        assertFalse(StaBand.mayTimeShare(false, false, 0, false));   // Wi-Fi 关
+        assertFalse(StaBand.mayTimeShare(true, false, 5180, false)); // 没连上
+        assertFalse(StaBand.mayTimeShare(true, true, 2437, false));  // 2.4 GHz
+        assertFalse(StaBand.mayTimeShare(true, true, 5745, false));  // 单链路 149
+        assertFalse(StaBand.mayTimeShare(true, true, 6115, false));  // 6 GHz（暂按不分时）
+        assertTrue(StaBand.mayTimeShare(true, true, 5180, false));
+        // MLO 有一条 5 GHz 链路、或系统读不出频率：说不准，交给 root。
+        assertTrue(StaBand.mayTimeShare(true, true, 2437, true));
+        assertTrue(StaBand.mayTimeShare(true, true, 0, false));
+        assertTrue(StaBand.mayTimeShare(true, true, -1, false));
+    }
+
+    @Test
+    public void verdictIsReusedOnlyWhileTheFrameworkFingerprintIsUnchanged() {
+        long maxAge = 5 * 60 * S;
+        StaBand.Verdict v = new StaBand.Verdict("5180|2/36/3", at(0), 5180, 0, true);
+        assertTrue(v.usable("5180|2/36/3", at(1), maxAge));
+        assertTrue(v.usable("5180|2/36/3", at(299), maxAge));
+        assertFalse(v.usable("5180|2/36/3", at(300), maxAge));   // 太旧：重读
+        assertFalse(v.usable("5745|2/149/3", at(10), maxAge));   // 系统报的变了：重读
+        assertFalse(v.usable("5180|2/36/3", at(0) - 1, maxAge)); // 时钟倒退：不信
+        assertFalse(new StaBand.Verdict(null, at(0), 0, 0, false).usable(null, at(1), maxAge));
     }
 
     @Test

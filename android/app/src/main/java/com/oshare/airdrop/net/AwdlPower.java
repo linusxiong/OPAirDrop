@@ -123,10 +123,11 @@ public final class AwdlPower {
     /** 功能页「空闲让路 Wi-Fi」开关（默认开）。 */
     private static final String KEY_IDLE_YIELD = "power.idle_yield";
     /**
-     * 判过一次「STA 不在冲突频段」之后多久才再读一次：每读一次是两个 {@code su iw}（MLO 时），
-     * 而 STA 换频段是少见的事。截止时刻之后的复查（15 秒一拍）在这段时间里不再去读。
+     * 一次 root 读到的 STA 结论能用多久：系统报的频率/MLO 链路没变时，最多这么久才再跑一次
+     * {@code su iw}（MLO 时是两个）。系统一报变化就立即重读；系统说 Wi-Fi 没开、没连上或不在
+     * 5 GHz 时根本不读。
      */
-    private static final long STA_RECHECK_MS = 60_000L;
+    private static final long STA_RECHECK_MS = 5 * 60_000L;
 
     /** 空闲让路的状态，受 {@link #STATE_LOCK} 保护。 */
     private static final IdleHold HOLD = new IdleHold();
@@ -135,7 +136,10 @@ public final class AwdlPower {
     private static long idleTickDueAt;
     private static volatile Runnable pendingHoldEnd;
     private static final AtomicBoolean STA_PROBING = new AtomicBoolean(false);
-    private static volatile long staNoConflictAt;
+    /** 最近一次 STA 结论（见 {@link StaBand.Verdict}）；null 表示还没读过。 */
+    private static volatile StaBand.Verdict staVerdict;
+    /** 上一次写进日志的 STA 结论，结论变了才再写一行。 */
+    private static volatile String staLogged;
     /** 一次 hold 里被按下的敲门只记一行日志（敲门每 3 秒一次）。 */
     private static volatile boolean holdKnockLogged;
     /** 首页「接收文件」一行：hold 开始/结束、链路睡下/醒来时重画。 */
@@ -366,7 +370,10 @@ public final class AwdlPower {
                 .putBoolean(KEY_IDLE_YIELD, on)
                 .apply();
         Log.i(TAG, "power| idle yield switch=" + on);
-        if (!on) {
+        if (on) {
+            // 刚打开开关不能在一秒内就把链路睡掉：当作一次请求，60 秒从现在算。
+            noteIntent("idle yield switched on");
+        } else {
             boolean was;
             synchronized (STATE_LOCK) {
                 was = HOLD.holding(SystemClock.elapsedRealtime());
@@ -470,9 +477,12 @@ public final class AwdlPower {
 
     /**
      * 判定入口（{@link #evaluate} 里先于 {@link #needAwake} 跑）：AWDL 醒着、链路在、60 秒没有请求、
-     * 入站已安静、只剩被动理由（敲门窗口或空等的连接）撑着时，去读一次 STA 落点；读数在
-     * {@link #onStaProbed} 里落定，hold 也在那里、同一把锁里定下。读 STA 要 su，所以放到射频线程，
-     * 读到的结论被 hold 锁存，{@link #needAwake} 只看 hold 与时钟。
+     * 入站已安静、只剩被动理由（敲门窗口或空等的连接）撑着时，确定 STA 是否分时；结论在
+     * {@link #onStaVerdict} 里落定，hold 也在那里、同一把锁里定下。
+     *
+     * <p>STA 的结论按代价从低到高取：系统（一次 binder，不要 root）说不在 5 GHz 就到此为止；系统报的
+     * 频率/MLO 链路与上次 root 读数时一样、且不到 {@link #STA_RECHECK_MS}，复用上次的结论；否则在
+     * 射频线程上跑一次 {@code su iw}。结论被 hold 锁存，{@link #needAwake} 只看 hold 与时钟。
      */
     private static void maybeYieldToWifi(Context app, boolean bleScanActive) {
         // 没有 BLE 敲门扫描就没有「有人来找」的回路：那种模式下保持原来的常醒，不让路。
@@ -482,7 +492,14 @@ public final class AwdlPower {
         long now = SystemClock.elapsedRealtime();
         boolean due;
         synchronized (STATE_LOCK) {
-            if (state != State.AWAKE || !StackKeeper.link()) {
+            if (state != State.AWAKE) {
+                return;
+            }
+            // 截止时刻还没到就不必去枚举网卡（evaluate 很频繁）。
+            if (HOLD.awakeAt() != 0L && now < HOLD.deadline()) {
+                return;
+            }
+            if (!StackKeeper.link()) {
                 return;
             }
             HOLD.awakeIfUnknown(now);
@@ -491,19 +508,97 @@ public final class AwdlPower {
         if (!due || !holdEligible(app, bleScanActive, now)) {
             return;
         }
-        long lastNo = staNoConflictAt;
-        if (lastNo != 0L && now - lastNo < STA_RECHECK_MS) {
+        // 先问系统（不要 root）：Wi-Fi 没开、没连上、不在 5 GHz，就没有分时可言，不跑 su。
+        FrameworkSta fw = readFrameworkSta(app);
+        if (!fw.mayTimeShare) {
+            noteStaVerdict(new StaBand.Verdict(fw.fingerprint, now, fw.mhz, 0, false), "framework");
+            return;
+        }
+        // 系统报的频率/链路没变、上次 root 读数还不旧：直接用上次的结论。
+        StaBand.Verdict last = staVerdict;
+        if (last != null && last.usable(fw.fingerprint, now, STA_RECHECK_MS)) {
+            if (last.timeShares) {
+                MAIN.post(() -> onStaVerdict(app, last));
+            }
             return;
         }
         if (!STA_PROBING.compareAndSet(false, true)) {
             return;
         }
         try {
-            RadioSession.probeStaConflict(app, (mhz, width, conflicting) ->
-                    MAIN.post(() -> onStaProbed(app, mhz, width, conflicting)));
+            RadioSession.probeSta(app, (mhz, width) -> MAIN.post(() -> {
+                STA_PROBING.set(false);
+                StaBand.Verdict read = new StaBand.Verdict(fw.fingerprint,
+                        SystemClock.elapsedRealtime(), mhz, width, StaBand.timeShares(mhz));
+                onStaVerdict(app, read);
+            }));
         } catch (RuntimeException failed) {
             STA_PROBING.set(false);
             Log.w(TAG, "power| idle hold: STA probe could not start: " + failed);
+        }
+    }
+
+    /** 系统（不要 root）看到的 STA：够不够格让 root 去读，以及用来判断「变没变」的指纹。 */
+    private static final class FrameworkSta {
+        final boolean mayTimeShare;
+        final String fingerprint;
+        final int mhz;
+
+        FrameworkSta(boolean mayTimeShare, String fingerprint, int mhz) {
+            this.mayTimeShare = mayTimeShare;
+            this.fingerprint = fingerprint;
+            this.mhz = mhz;
+        }
+    }
+
+    /**
+     * 一次 binder 调用读系统的 Wi-Fi 状态。频率与 MLO 链路的频段/信道/状态不受位置权限脱敏
+     * （SSID/BSSID/MAC 才会）。读不出来时宁可让 root 去读，也不当成「不分时」。
+     */
+    private static FrameworkSta readFrameworkSta(Context app) {
+        try {
+            WifiManager wm = app.getSystemService(WifiManager.class);
+            if (wm == null) {
+                return new FrameworkSta(true, "no-wifi-manager", 0);
+            }
+            if (!wm.isWifiEnabled()) {
+                return new FrameworkSta(false, "wifi-off", 0);
+            }
+            @SuppressWarnings("deprecation")
+            WifiInfo info = wm.getConnectionInfo();
+            if (info == null || info.getSupplicantState() != android.net.wifi.SupplicantState.COMPLETED) {
+                return new FrameworkSta(false, "not-associated", 0);
+            }
+            int mhz = info.getFrequency();
+            StringBuilder fp = new StringBuilder().append(mhz);
+            boolean mlo5g = false;
+            java.util.List<android.net.wifi.MloLink> links = info.getAssociatedMloLinks();
+            if (links != null) {
+                for (android.net.wifi.MloLink link : links) {
+                    fp.append('|').append(link.getBand()).append('/').append(link.getChannel())
+                            .append('/').append(link.getState());
+                    if (link.getBand() == android.net.wifi.ScanResult.WIFI_BAND_5_GHZ) {
+                        mlo5g = true;
+                    }
+                }
+            }
+            return new FrameworkSta(StaBand.mayTimeShare(true, true, mhz, mlo5g), fp.toString(), mhz);
+        } catch (Throwable failed) {
+            return new FrameworkSta(true, "unreadable", 0);
+        }
+    }
+
+    /** 记下 STA 结论；结论（频率 + 是否分时）变了才写一行日志。 */
+    private static void noteStaVerdict(StaBand.Verdict verdict, String source) {
+        staVerdict = verdict;
+        String key = verdict.mhz + "/" + verdict.widthMhz + "/" + verdict.timeShares;
+        if (!key.equals(staLogged)) {
+            staLogged = key;
+            String sta = verdict.widthMhz > 0
+                    ? (verdict.mhz + " MHz/" + verdict.widthMhz + " MHz") : (verdict.mhz + " MHz");
+            Log.i(TAG, "power| idle hold: STA " + sta + (verdict.timeShares
+                    ? " time-shares the radio with AWDL on ch149" : " does not time-share with AWDL")
+                    + " (" + source + ")");
         }
     }
 
@@ -520,21 +615,21 @@ public final class AwdlPower {
                 bleWakeUntil);
     }
 
-    /** STA 读数回来了（主线程）。冲突就在锁里复核一遍并定下 hold；不冲突就 60 秒内不再读。 */
-    private static void onStaProbed(Context app, int mhz, int widthMhz, boolean conflicting) {
-        STA_PROBING.set(false);
+    /**
+     * 有了 STA 结论（主线程）：分时就在锁里复核一遍并定下 hold；不分时就什么都不做，结论被缓存，
+     * 系统报的 Wi-Fi 状态不变时 {@link #STA_RECHECK_MS} 内不再用 root 读。
+     *
+     * <p>只看 {@link StaBand#timeShares}：同在 149 上的窄频宽不分时，藏手机换不来网速。
+     */
+    private static void onStaVerdict(Context app, StaBand.Verdict verdict) {
         long now = SystemClock.elapsedRealtime();
-        String sta = widthMhz > 0 ? (mhz + " MHz/" + widthMhz + " MHz") : (mhz + " MHz");
-        if (!conflicting) {
-            if (staNoConflictAt == 0L) {
-                Log.i(TAG, "power| idle hold not needed: STA " + sta
-                        + " does not time-share with AWDL on ch149");
-            }
-            staNoConflictAt = now;
+        noteStaVerdict(verdict, "iw");
+        String sta = verdict.widthMhz > 0
+                ? (verdict.mhz + " MHz/" + verdict.widthMhz + " MHz") : (verdict.mhz + " MHz");
+        if (!verdict.timeShares) {
             armIdleTick(app);
             return;
         }
-        staNoConflictAt = 0L;
         boolean bleScanActive = BleWakeScanner.active();
         if (!bleScanActive || !screenOn || !idleYieldEnabled(app)
                 || !holdEligible(app, bleScanActive, now)) {
@@ -542,11 +637,13 @@ public final class AwdlPower {
             return;
         }
         boolean entered;
+        long until = 0L;
         synchronized (STATE_LOCK) {
             entered = HOLD.capDue(state, StackKeeper.link(), now,
                     Listener.handshaking(), Listener.lastInboundAt());
             if (entered) {
                 HOLD.hold(now);
+                until = HOLD.heldUntil();
             }
         }
         if (!entered) {
@@ -557,7 +654,7 @@ public final class AwdlPower {
         Log.i(TAG, "power| idle hold: no AirDrop request for " + (IdleHold.IDLE_MS / 1000L)
                 + "s while Wi-Fi (STA " + sta + ") time-shares the radio -> sleeping AWDL, knocks held for "
                 + (IdleHold.HOLD_MS / 1000L) + "s");
-        scheduleHoldEnd(app, IdleHold.HOLD_MS);
+        scheduleHoldEnd(app, until);
         evaluate(app);
         refreshSurfaces(app);
     }
@@ -587,12 +684,17 @@ public final class AwdlPower {
         });
     }
 
-    private static void scheduleHoldEnd(Context app, long delayMs) {
+    /** 在这次 hold 到期时（{@code until}，elapsedRealtime）重新裁决一次。 */
+    private static void scheduleHoldEnd(Context app, long until) {
         cancelHoldEnd();
         Runnable[] holder = new Runnable[1];
         Runnable end = () -> {
             if (pendingHoldEnd == holder[0]) {
                 pendingHoldEnd = null;
+            }
+            // 这一拍只属于定下它的那次 hold：那次已被请求解除、或之后又定了新的，就不说「结束」。
+            if (heldUntil() != until) {
+                return;
             }
             holdKnockLogged = false;
             Log.i(TAG, "power| idle hold ended; BLE knocks wake AWDL again");
@@ -601,7 +703,7 @@ public final class AwdlPower {
         };
         holder[0] = end;
         pendingHoldEnd = end;
-        MAIN.postDelayed(end, delayMs + 250L);
+        MAIN.postDelayed(end, Math.max(0L, until - SystemClock.elapsedRealtime()) + 250L);
     }
 
     private static void cancelHoldEnd() {
@@ -818,7 +920,13 @@ public final class AwdlPower {
         } else {
             PowerManager pm = app.getSystemService(PowerManager.class);
             if (pm != null) {
+                boolean was = screenOn;
                 screenOn = pm.isInteractive();
+                if (!was && screenOn) {
+                    // 某个定时器的 evaluate 先于显示回调看到了亮屏：之后的 onScreenChange(true) 会因
+                    // 「状态没变」直接返回。亮屏这次请求不能因此丢掉，否则 hold 要拖到到期或解锁。
+                    noteIntent("screen on");
+                }
             }
         }
         try {
@@ -994,9 +1102,10 @@ public final class AwdlPower {
         long now = android.os.SystemClock.elapsedRealtime();
         long cap = now + POST_TRANSFER_COOLDOWN_MS;
         synchronized (STATE_LOCK) {
-            // 链路不醒着时不开窗：那是睡下之后才断掉的空闲连接（SO_TIMEOUT 可达 60 秒），开一个
-            // 15 秒窗口只会把刚睡下的 AWDL 白白叫醒（hold 期间还会被 hold 吞掉，徒增一次裁决）。
-            if (state == State.AWAKE && (bleWakeUntil > cap || bleWakeUntil < now)) {
+            // 链路睡着（或正在睡）时不开窗：那是睡下之后才断掉的空闲连接（SO_TIMEOUT 可达 60 秒），
+            // 开一个 15 秒窗口只会把刚睡下的 AWDL 白白叫醒。醒着、正在醒时照旧。
+            if ((state == State.AWAKE || state == State.WAKING)
+                    && (bleWakeUntil > cap || bleWakeUntil < now)) {
                 bleWakeUntil = cap;
                 Runnable old = pendingBleExpire;
                 if (old != null) {

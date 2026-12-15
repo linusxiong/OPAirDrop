@@ -200,19 +200,19 @@ public final class RadioSession {
         return StaBand.conflicting5g(mhz, widthMhz);
     }
 
-    /** {@link #probeStaConflict} 的回执：读到的 STA 频率、频宽，以及按 {@link StaBand} 判出的结论。 */
+    /** {@link #probeSta} 的回执：读到的 STA 频率与频宽（未关联为 0）。判据由调用方按 {@link StaBand} 定。 */
     public interface StaProbe {
-        void done(int mhz, int widthMhz, boolean conflicting);
+        void done(int mhz, int widthMhz);
     }
 
     /**
      * 实时读一次 STA 落点，在射频线程上回调（纪律 1：本类的 su 只在那条线程上跑）。
      *
      * <p>与传输期独占用同一个读法（{@code iw dev wlan0 info}，MLO 时退到 {@code iw dev wlan0 link}，
-     * 读不到退回执）与同一个判据，一加 15T 的 MLO 关联在这条路上读到的是 5180 MHz。wlan0 被管理性
-     * 关掉时没有 STA，直接判不冲突。
+     * 读不到退回执），一加 15T 的 MLO 关联在这条路上读到的是 5180 MHz。wlan0 被管理性关掉时没有
+     * STA，报 0。
      */
-    public static void probeStaConflict(Context context, StaProbe done) {
+    public static void probeSta(Context context, StaProbe done) {
         Context app = context.getApplicationContext();
         submit(() -> {
             int mhz = 0;
@@ -226,7 +226,7 @@ public final class RadioSession {
             } catch (Throwable failed) {
                 Log.w("OPAirDrop", "读 STA 落点失败：" + failed);
             }
-            done.done(mhz, width, isConflicting5g(mhz, width));
+            done.done(mhz, width);
         });
     }
 
