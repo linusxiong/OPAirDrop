@@ -16,8 +16,12 @@
 //!   gaps, the late arrivals that fill them, numbers that never came, and repeats.
 //! * [`TcpSeq`] follows each inbound TCP flow: holes; and for a segment below the highest
 //!   sequence seen, whether it fills a hole with a timestamp no newer than the segment that
-//!   opened the hole's far side (a reordered original), with a newer one (a retransmission),
-//!   or covers only bytes already seen (a duplicate).
+//!   opened the hole — the first one that arrived past it — (a reordered original), with a
+//!   newer one (a retransmission), or covers only bytes already seen (a duplicate). The
+//!   opener is the reference, not the newest segment: a sender in fast recovery sends new
+//!   data up to the moment it retransmits, and with XNU's 1 ms timestamp clock the
+//!   retransmission usually carries the same TSval as the segment just before it, while the
+//!   hole's opener is at least a round trip older.
 //!
 //! Both are observation only: nothing here changes what is forwarded.
 
@@ -39,7 +43,9 @@ const L2_LOST_AFTER: u16 = 1024;
 const L2_FLOWS: usize = 8;
 /// Inbound TCP flows tracked; bulk receive is one or two.
 const TCP_FLOWS: usize = 4;
-/// Open holes remembered per TCP flow; the oldest is forgotten first.
+/// Open holes remembered per TCP flow; the oldest is forgotten first. Enforced after every
+/// change, splits included: the input is whatever any device in radio range sends, and the
+/// list is walked on awdld's only thread.
 const TCP_HOLES: usize = 32;
 
 /// Totals from [`L2Seq`].
@@ -85,8 +91,10 @@ pub fn l2_header(frame: &[u8]) -> Option<L2Header> {
         return None;
     }
     let fc = u16::from_le_bytes([frame[o], frame[o + 1]]);
-    // Data frames with the QoS subtype bit; anything else has no TID to follow.
-    if (fc >> 2) & 0x3 != 2 || (fc >> 4) & 0x8 == 0 {
+    // QoS data frames that carry data: the QoS bit (8) without the no-data bit (4). A QoS
+    // Null may carry any sequence number and no MSDU, and has no place in the count.
+    let subtype = (fc >> 4) & 0xf;
+    if (fc >> 2) & 0x3 != 2 || subtype & 0x8 == 0 || subtype & 0x4 != 0 {
         return None;
     }
     let sc = u16::from_le_bytes([frame[o + 22], frame[o + 23]]);
@@ -189,11 +197,12 @@ impl L2Seq {
 pub struct TcpCounts {
     /// Segments that arrived past the highest sequence seen, leaving a hole behind them.
     pub holes: u64,
-    /// Segments that filled a hole carrying a timestamp no newer than the segment at the
-    /// highest sequence: originals overtaken on the way. Also every hole-filler of a flow
+    /// Segments that filled a hole carrying a timestamp no newer than the segment that
+    /// opened the hole: originals overtaken on the way. Also every hole-filler of a flow
     /// without timestamps, where the two cannot be told apart.
     pub reordered: u64,
-    /// Segments that filled a hole carrying a newer timestamp: sent again by the peer.
+    /// Segments that filled a hole carrying a timestamp newer than the segment that opened
+    /// it: sent again by the peer.
     pub retransmitted: u64,
     /// Segments that carried only bytes already received.
     pub duplicates: u64,
@@ -270,13 +279,21 @@ fn before(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
 }
 
+/// A range `[start, end)` below the highest sequence not yet received, and the timestamp
+/// of the segment that opened it (the first to arrive past it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hole {
+    start: u32,
+    end: u32,
+    ts: Option<u32>,
+}
+
 struct TcpFlow {
     key: ([u8; 16], [u8; 16], u16, u16),
-    /// The end of the highest segment seen, and its timestamp.
+    /// The end of the highest segment seen.
     hi: u32,
-    hi_ts: Option<u32>,
-    /// Ranges `[start, end)` below `hi` not yet received, oldest first.
-    holes: VecDeque<(u32, u32)>,
+    /// Holes below `hi`, oldest first, at most [`TCP_HOLES`].
+    holes: VecDeque<Hole>,
     used: u64,
 }
 
@@ -310,7 +327,6 @@ impl TcpSeq {
             self.flows.push(TcpFlow {
                 key: v.key,
                 hi: end,
-                hi_ts: v.tsval,
                 holes: VecDeque::new(),
                 used: self.tick,
             });
@@ -322,24 +338,28 @@ impl TcpSeq {
         if !before(start, flow.hi) {
             if start != flow.hi {
                 counts.holes += 1;
-                flow.holes.push_back((flow.hi, start));
-                if flow.holes.len() > TCP_HOLES {
+                flow.holes.push_back(Hole {
+                    start: flow.hi,
+                    end: start,
+                    ts: v.tsval,
+                });
+                while flow.holes.len() > TCP_HOLES {
                     flow.holes.pop_front();
                 }
             }
             flow.hi = end;
-            flow.hi_ts = v.tsval;
             return;
         }
-        // Below the highest sequence: which holes does it fill?
-        let mut filled = false;
+        // Below the highest sequence: which holes does it fill? The first one it touches
+        // names the opener its timestamp is judged against.
+        let mut opener: Option<Option<u32>> = None;
         let mut i = 0;
         while i < flow.holes.len() {
-            let (a, b) = flow.holes[i];
-            if before(start, b) && before(a, end) {
-                filled = true;
-                let left = before(a, start).then_some((a, start));
-                let right = before(end, b).then_some((end, b));
+            let hole = flow.holes[i];
+            if before(start, hole.end) && before(hole.start, end) {
+                opener.get_or_insert(hole.ts);
+                let left = before(hole.start, start).then_some(Hole { end: start, ..hole });
+                let right = before(end, hole.end).then_some(Hole { start: end, ..hole });
                 match (left, right) {
                     (Some(l), Some(r)) => {
                         flow.holes[i] = l;
@@ -358,22 +378,25 @@ impl TcpSeq {
                 i += 1;
             }
         }
-        if filled {
-            let newer = match (v.tsval, flow.hi_ts) {
-                (Some(ts), Some(hi)) => (ts.wrapping_sub(hi) as i32) > 0,
-                _ => false,
-            };
-            if newer {
-                counts.retransmitted += 1;
-            } else {
-                counts.reordered += 1;
+        while flow.holes.len() > TCP_HOLES {
+            flow.holes.pop_front();
+        }
+        match opener {
+            Some(opener_ts) => {
+                let newer = match (v.tsval, opener_ts) {
+                    (Some(ts), Some(opened)) => (ts.wrapping_sub(opened) as i32) > 0,
+                    _ => false,
+                };
+                if newer {
+                    counts.retransmitted += 1;
+                } else {
+                    counts.reordered += 1;
+                }
             }
-        } else {
-            counts.duplicates += 1;
+            None => counts.duplicates += 1,
         }
         if before(flow.hi, end) {
             flow.hi = end;
-            flow.hi_ts = v.tsval;
         }
     }
 
@@ -462,6 +485,11 @@ mod tests {
             (mac(1), mac(2), 0xabc, 0, 0, false)
         );
         assert!(l2_header(&frame[..20]).is_none());
+        // A QoS Null (subtype 12) is not counted.
+        let mut null = frame.clone();
+        let o = crate::frame::RADIOTAP_LEN;
+        null[o] = 0xc8;
+        assert!(l2_header(&null).is_none());
     }
 
     /// A TCP/IPv6 data segment with a timestamp option.
@@ -539,6 +567,44 @@ mod tests {
         t.note(&seg(1, 500, 100, 1));
         let c = t.counts();
         assert_eq!((c.holes, c.reordered, c.duplicates), (1, 3, 1));
+    }
+
+    /// Fast recovery: new data keeps coming with the current tick's timestamp, and the
+    /// retransmission of the hole goes out in the same tick. Judged against the hole's
+    /// opener (a round trip older), it is a retransmission.
+    #[test]
+    fn a_retransmission_in_the_same_tick_as_the_newest_segment_is_a_retransmission() {
+        let mut t = TcpSeq::default();
+        let m = 100u32;
+        for k in 0..4 {
+            t.note(&seg(1, k * m, m as usize, 10));
+        }
+        // 4 lost; 5 opens the hole with TS 10; recovery data 6, 7 in tick 12.
+        t.note(&seg(1, 5 * m, m as usize, 10));
+        t.note(&seg(1, 6 * m, m as usize, 12));
+        t.note(&seg(1, 7 * m, m as usize, 12));
+        // The retransmission of 4, same tick as 7.
+        t.note(&seg(1, 4 * m, m as usize, 12));
+        let c = t.counts();
+        assert_eq!((c.holes, c.reordered, c.retransmitted), (1, 0, 1));
+        // An original overtaken by later frames keeps its own old timestamp.
+        t.note(&seg(1, 9 * m, m as usize, 13));
+        t.note(&seg(1, 8 * m, m as usize, 12));
+        let c = t.counts();
+        assert_eq!((c.holes, c.reordered, c.retransmitted), (2, 1, 1));
+    }
+
+    #[test]
+    fn splitting_a_hole_cannot_grow_the_list_past_its_cap() {
+        let mut t = TcpSeq::default();
+        t.note(&seg(1, 0, 1, 1));
+        // One huge hole, then one-byte segments at every other offset inside it.
+        t.note(&seg(1, 1_000_001, 1, 1));
+        for k in 0..5_000u32 {
+            t.note(&seg(1, 2 + 2 * k, 1, 1));
+            assert!(t.flows[0].holes.len() <= TCP_HOLES);
+        }
+        assert_eq!(t.counts().reordered, 5_000);
     }
 
     #[test]
