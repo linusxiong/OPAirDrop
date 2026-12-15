@@ -522,6 +522,25 @@ app_uid() { stat -c %u "/data/data/$APP" 2>/dev/null; }
 ctl_req() { echo "$(app_dir)/radio-share"; }
 ctl_ack() { echo "$(app_dir)/radio-state"; }
 
+# A numeric awdld knob: the environment value ($1) if set, else the digits of a
+# one-line file in the app's files dir ($2), kept only if it lies in [$3, $4].
+# The file is the switch a released build can reach without a rebuild:
+#   su -c 'echo 0 > /data/data/com.oshare.airdrop/files/rx-gro'
+# and it takes effect at the next daemon start. Anything else -- missing,
+# non-numeric, out of range -- prints nothing, so the daemon keeps its own
+# default: a stray file must never be what stops awdld from starting.
+daemon_knob() {
+    _v=$1
+    if [ -z "$_v" ] && [ -r "$(app_dir)/$2" ]; then
+        _v=$(head -c 16 "$(app_dir)/$2" 2>/dev/null | tr -cd '0-9')
+    fi
+    case "$_v" in ''|*[!0-9]*) return 0 ;; esac
+    if [ "$_v" -ge "$3" ] 2>/dev/null && [ "$_v" -le "$4" ] 2>/dev/null; then
+        echo "$_v"
+    fi
+    return 0
+}
+
 # `cmd wifi status` prints "Wifi is enabled" / "Wifi is disabled". Both of these
 # strings appear in the *other* one's prefix only in the case of "enabled" vs
 # "disabled", which do not overlap — but the disabled test has to come first
@@ -2055,6 +2074,8 @@ start_daemon() {
         if [ -n "$BOOT_NAME_ARG" ]; then set -- --name "$BOOT_NAME_ARG"; else set --; fi
         if [ "$WIDE_PROFILE" = 1 ]; then set -- "$@" --he80; fi
         if [ "${TX_ADDBA:-0}" = 1 ]; then set -- "$@" --tx-addba; fi
+        knob=$(daemon_knob "${RCVBUF_MB:-}" rcvbuf-mb 1 64)
+        if [ -n "$knob" ]; then set -- "$@" --rcvbuf-mb "$knob"; fi
         if [ -x "$BASE/wonder-ven" ]; then
             set -- "$@" --wonder-ven "$BASE/wonder-ven" --wifi-if "$AWDL_IF" \
                 --rate-wide "$RATE_WIDE" --rate-busy-bytes "$RATE_BUSY_BYTES"

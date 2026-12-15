@@ -79,6 +79,9 @@ mod cli {
         /// Optional path to `awdl-stack.sh` for in-process zero-`su` dormant sleep/wake.
         pub stack_script: Option<String>,
         pub quiet: bool,
+        /// Receive buffer of the raw socket, in MiB (1-64). Default 4, the value before the
+        /// flag existed.
+        pub rcvbuf_mb: u16,
     }
 
     impl Args {
@@ -103,6 +106,7 @@ mod cli {
                 rate_busy_bytes: 32_768,
                 stack_script: None,
                 quiet: false,
+                rcvbuf_mb: 4,
             }
         }
     }
@@ -219,6 +223,18 @@ mod cli {
                         .parse()
                         .map_err(|_| "--ack-park-tu is not a number")?;
                 }
+                "--rcvbuf-mb" => {
+                    let mb: u16 = it
+                        .next()
+                        .ok_or("--rcvbuf-mb needs a value")?
+                        .as_ref()
+                        .parse()
+                        .map_err(|_| "--rcvbuf-mb is not a number")?;
+                    if !(1..=64).contains(&mb) {
+                        return Err("--rcvbuf-mb must be 1-64".into());
+                    }
+                    args.rcvbuf_mb = mb;
+                }
                 other => return Err(format!("unknown argument {other}")),
             }
         }
@@ -315,6 +331,7 @@ mod cli {
             assert!(!args.tx_addba);
             assert!(!args.no_live);
             assert!(!args.quiet);
+            assert_eq!(args.rcvbuf_mb, 4);
         }
 
         #[test]
@@ -344,8 +361,11 @@ mod cli {
                 "/data/user/0/com.oshare.airdrop/files/kernel/awdl-stack.sh",
                 "--channel",
                 "149",
+                "--rcvbuf-mb",
+                "16",
             ];
             let args = parse_args_from(argv, "Default".into()).unwrap();
+            assert_eq!(args.rcvbuf_mb, 16);
             assert_eq!(args.uid, Some(10415));
             assert_eq!(args.name, "OnePlus 13");
             assert!(args.he80);
@@ -372,6 +392,9 @@ mod cli {
             assert!(parse_args_from(["--uid", "abc"], "H".into()).is_err());
             assert!(parse_args_from(["--burst", "999"], "H".into()).is_err());
             assert!(parse_args_from(["--stack-script"], "H".into()).is_err());
+            assert!(parse_args_from(["--rcvbuf-mb", "0"], "H".into()).is_err());
+            assert!(parse_args_from(["--rcvbuf-mb", "65"], "H".into()).is_err());
+            assert!(parse_args_from(["--rcvbuf-mb"], "H".into()).is_err());
         }
 
         #[test]
@@ -492,7 +515,7 @@ mod device {
             local.as_deref().unwrap_or("none"),
             mtu(&args.tun).unwrap_or(0)
         );
-        let radio = RawSocket::open(&args.iface)
+        let radio = RawSocket::open_with_rcvbuf(&args.iface, usize::from(args.rcvbuf_mb) << 20)
             .map_err(|err| format!("cannot open {}: {err}", args.iface))?;
         if !args.quiet {
             println!(
@@ -539,7 +562,7 @@ mod device {
             Ok(args) => args,
             Err(err) => {
                 eprintln!("awdld: {err}");
-                eprintln!("usage: awdld [--iface NAME] [--tun NAME] [--name HOST] [--channel N] [--rate N] [--uid N] [--burst N] [--ctl DIR] [--stack-script PATH] [--no-live] [--he80] [--tx-addba] [--quiet]");
+                eprintln!("usage: awdld [--iface NAME] [--tun NAME] [--name HOST] [--channel N] [--rate N] [--uid N] [--burst N] [--ctl DIR] [--stack-script PATH] [--no-live] [--he80] [--tx-addba] [--rcvbuf-mb N] [--quiet]");
                 return Err(2);
             }
         };
@@ -609,6 +632,7 @@ mod device {
             if args.he80 { "on" } else { "off" },
             if args.tx_addba { "on" } else { "off" }
         );
+        println!("RX rcvbuf={}MiB", args.rcvbuf_mb);
         let _ = io::stdout().flush();
 
         let start = now_us();
@@ -672,6 +696,10 @@ mod device {
             ))
         }
 
+        // `PACKET_STATISTICS` totals for the process: the kernel resets its counters on
+        // every read, and a wake opens a new socket.
+        let mut sock_packets: u64 = 0;
+        let mut sock_drops: u64 = 0;
         let mut rx_wd_last_total: u64 = 0;
         let mut rx_wd_last_rx_us: u64 = 0;
         let mut rx_wd_last_kick_us: u64 = 0;
@@ -881,6 +909,10 @@ mod device {
             }
             if now.saturating_sub(last_status) >= STATUS_EVERY_US {
                 last_status = now;
+                if let Ok((packets, drops)) = active_link.radio().take_stats() {
+                    sock_packets += u64::from(packets);
+                    sock_drops += u64::from(drops);
+                }
                 let stats = active_link.stats();
                 // A channel that changes under us — the STA roamed, or a coex policy
                 // moved the tap — leaves every slot in the schedule open at the wrong
@@ -904,7 +936,7 @@ mod device {
                         None => "off".to_string(),
                     };
                     println!(
-                        "STAT {} phy={} peer={} peer_age={} err={}tu elect={} slot={} next_tu={} aw={} own={} radio={} peer_map={}",
+                        "STAT {} phy={} peer={} peer_age={} err={}tu elect={} slot={} next_tu={} aw={} own={} radio={} peer_map={} sock={}/{}",
                         stats,
                         match (active_link.phy_channel(), active_link.phy_mhz()) {
                             (Some(ch), Some(mhz)) if active_link.off_channel() =>
@@ -925,7 +957,9 @@ mod device {
                         active_link.schedule().aw_counter(now),
                         active_link.schedule().describe(),
                         radio_line,
-                        active_link.schedule().describe_peer()
+                        active_link.schedule().describe_peer(),
+                        sock_packets,
+                        sock_drops
                     );
                     if !tlvs_logged {
                         if let Some(list) = active_link.peer_tlvs() {

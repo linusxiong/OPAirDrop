@@ -53,6 +53,7 @@ use std::io;
 use crate::action::{self, NodeInfo};
 use crate::frame::{self, Inbound};
 use crate::mac::Mac;
+use crate::rxseq::{self, L2Seq, TcpSeq};
 use crate::schedule::{MapVerdict, Schedule, AW_PERIOD_TU, PSF_INTERVAL_TU, SLOT_TU, TU_US};
 
 /// The radio, as this layer needs it: raw 802.11 frames in and out.
@@ -201,6 +202,29 @@ pub struct Stats {
     pub tx_wait_n: u64,
     /// Those waits, bucketed by [`WAIT_BUCKETS_US`]; the last bucket is "over the top".
     pub tx_wait_buckets: [u64; 7],
+    /// 802.11 sequence accounting of unicast QoS data addressed to this node, per sender
+    /// and TID (see [`rxseq::L2Seq`]): jumps forward, frames that filled a jump late,
+    /// numbers given up, repeats, and frames with the retry bit.
+    pub rx_l2_gaps: u64,
+    /// See [`Stats::rx_l2_gaps`].
+    pub rx_l2_late: u64,
+    /// See [`Stats::rx_l2_gaps`].
+    pub rx_l2_lost: u64,
+    /// See [`Stats::rx_l2_gaps`].
+    pub rx_l2_dups: u64,
+    /// See [`Stats::rx_l2_gaps`].
+    pub rx_l2_retries: u64,
+    /// TCP sequence accounting of inbound data (see [`rxseq::TcpSeq`]): holes opened,
+    /// and segments below the highest sequence split into reordered originals,
+    /// retransmissions and duplicates. Apart because only the last two cost the peer a
+    /// send; the first is the radio path handing frames up out of order.
+    pub rx_tcp_holes: u64,
+    /// See [`Stats::rx_tcp_holes`].
+    pub rx_tcp_reordered: u64,
+    /// See [`Stats::rx_tcp_holes`].
+    pub rx_tcp_retrans: u64,
+    /// See [`Stats::rx_tcp_holes`].
+    pub rx_tcp_dups: u64,
 }
 
 /// Outcome of one non-blocking read step on a radio or tunnel descriptor.
@@ -250,6 +274,25 @@ impl fmt::Display for Stats {
                 " park={}/{}/{}",
                 self.park_acks, self.park_reopens, self.park_mispredicts
             )?;
+        }
+        let l2 = [
+            self.rx_l2_gaps,
+            self.rx_l2_late,
+            self.rx_l2_lost,
+            self.rx_l2_dups,
+            self.rx_l2_retries,
+        ];
+        if l2.iter().any(|&n| n > 0) {
+            write!(f, " l2={}/{}/{}/{}/{}", l2[0], l2[1], l2[2], l2[3], l2[4])?;
+        }
+        let tcp = [
+            self.rx_tcp_holes,
+            self.rx_tcp_reordered,
+            self.rx_tcp_retrans,
+            self.rx_tcp_dups,
+        ];
+        if tcp.iter().any(|&n| n > 0) {
+            write!(f, " tcp={}/{}/{}/{}", tcp[0], tcp[1], tcp[2], tcp[3])?;
         }
         // Silent until something has actually been sent: a link that has never carried a
         // packet should not print a row of zeroes that reads like a measurement.
@@ -832,6 +875,9 @@ pub struct Link<R: Radio, T: Tunnel> {
     park: Option<Park>,
     /// A peer whose predicted departures proved wrong, and until when it is not parked.
     park_distrust: Option<(Mac, u64)>,
+    /// Receive-side sequence accounting; observation only (see [`crate::rxseq`]).
+    l2_seq: L2Seq,
+    tcp_seq: TcpSeq,
 }
 
 impl<R: Radio, T: Tunnel> Link<R, T> {
@@ -880,6 +926,8 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
             rx_bulk_us: 0,
             park: None,
             park_distrust: None,
+            l2_seq: L2Seq::default(),
+            tcp_seq: TcpSeq::default(),
         }
     }
 
@@ -1429,7 +1477,19 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
 
     /// The totals so far.
     pub fn stats(&self) -> Stats {
-        self.stats
+        let mut stats = self.stats;
+        let l2 = self.l2_seq.counts();
+        stats.rx_l2_gaps = l2.gaps;
+        stats.rx_l2_late = l2.late;
+        stats.rx_l2_lost = l2.lost;
+        stats.rx_l2_dups = l2.dups;
+        stats.rx_l2_retries = l2.retries;
+        let tcp = self.tcp_seq.counts();
+        stats.rx_tcp_holes = tcp.holes;
+        stats.rx_tcp_reordered = tcp.reordered;
+        stats.rx_tcp_retrans = tcp.retransmitted;
+        stats.rx_tcp_dups = tcp.duplicates;
+        stats
     }
 
     /// 时钟源那个 peer 最近一次 presence 帧的时刻（微秒，调度时钟）。
@@ -2187,6 +2247,13 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
         if let Some(mhz) = frame::phy_mhz(frame) {
             self.phy_mhz = Some(mhz);
         }
+        // Before the A-MSDU split: the sequence number belongs to the MPDU, however many
+        // packets it carries.
+        if let Some(h) = rxseq::l2_header(frame) {
+            if h.dst == self.node.addr && h.src != self.node.addr && h.frag == 0 {
+                self.l2_seq.note(h.src, h.tid, h.sn, h.retry);
+            }
+        }
         // 802.11 QoS A-MSDU data frames carry multiple AWDL IPv6 subframes behind one MAC
         // header (used by iPhone whenever our ADDBA Response advertises A-MSDU Supported).
         let mut amsdu_forwarded = false;
@@ -2213,15 +2280,8 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
                     self.rx_bulk_us = now_us;
                 }
             }
-            match self.tunnel.send(sub.packet) {
-                Ok(()) => {
-                    self.stats.rx_packets += 1;
-                    self.stats.rx_bytes += sub.packet.len() as u64;
-                    amsdu_forwarded = true;
-                }
-                Err(_) => {
-                    self.stats.rx_errors += 1;
-                }
+            if self.rx_deliver(sub.packet, sub.dst == self.node.addr) {
+                amsdu_forwarded = true;
             }
         }) {
             if !amsdu_seen {
@@ -2293,17 +2353,32 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
                         self.rx_bulk_us = now_us;
                     }
                 }
-                match self.tunnel.send(packet) {
-                    Ok(()) => {
-                        self.stats.rx_packets += 1;
-                        self.stats.rx_bytes += packet.len() as u64;
-                        Ok(Step::Forwarded)
-                    }
-                    Err(_) => {
-                        self.stats.rx_errors += 1;
-                        Ok(Step::Discarded)
-                    }
-                }
+                Ok(if self.rx_deliver(packet, dst == self.node.addr) {
+                    Step::Forwarded
+                } else {
+                    Step::Discarded
+                })
+            }
+        }
+    }
+
+    /// Hand one received IPv6 packet to the kernel, returning whether it was taken.
+    ///
+    /// `to_us` says it was addressed to this node rather than to a group, which is what
+    /// the TCP sequence accounting follows.
+    fn rx_deliver(&mut self, packet: &[u8], to_us: bool) -> bool {
+        if to_us {
+            self.tcp_seq.note(packet);
+        }
+        match self.tunnel.send(packet) {
+            Ok(()) => {
+                self.stats.rx_packets += 1;
+                self.stats.rx_bytes += packet.len() as u64;
+                true
+            }
+            Err(_) => {
+                self.stats.rx_errors += 1;
+                false
             }
         }
     }
@@ -3637,6 +3712,109 @@ mod tests {
         let mut buf = [0u8; 2048];
         assert!(!l.down(&mut buf, 2_000_000).expect("down"));
         assert!(!l.up(&mut buf, 0).expect("up"));
+    }
+
+    /// A TCP/IPv6 data segment from the peer to this node: timestamps option, ACK flag
+    /// plus `flags`, a payload pattern keyed on `seq`, and a correct checksum.
+    fn peer_seg(seq: u32, len: usize, tsval: u32, flags: u8) -> Vec<u8> {
+        let mut p = vec![0u8; 40 + 32 + len];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&((32 + len) as u16).to_be_bytes());
+        p[6] = 6;
+        p[7] = 64;
+        p[8..24].copy_from_slice(&peer().link_local());
+        p[24..40].copy_from_slice(&node().addr.link_local());
+        p[40..42].copy_from_slice(&59861u16.to_be_bytes());
+        p[42..44].copy_from_slice(&8770u16.to_be_bytes());
+        p[44..48].copy_from_slice(&seq.to_be_bytes());
+        p[48..52].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+        p[52] = 8 << 4;
+        p[53] = 0x10 | flags;
+        p[54..56].copy_from_slice(&2048u16.to_be_bytes());
+        p[60..64].copy_from_slice(&[1, 1, 8, 10]);
+        p[64..68].copy_from_slice(&tsval.to_be_bytes());
+        p[68..72].copy_from_slice(&7u32.to_be_bytes());
+        for (i, b) in p[72..].iter_mut().enumerate() {
+            *b = (seq as usize).wrapping_add(i * 7) as u8;
+        }
+        let sum = tcp_checksum(&p);
+        p[56..58].copy_from_slice(&sum.to_be_bytes());
+        p
+    }
+
+    /// An A-MSDU data frame from `src` to `dst` carrying `packets`, with 802.11 sequence
+    /// number `sn` and the retry bit when `retry`.
+    fn amsdu_frame(src: Mac, dst: Mac, sn: u16, retry: bool, packets: &[Vec<u8>]) -> Vec<u8> {
+        let mut f = frame::radiotap(36).to_vec();
+        let fc = frame::FC_QOS_DATA | if retry { 0x0800 } else { 0 };
+        f.extend_from_slice(&fc.to_le_bytes());
+        f.extend_from_slice(&[0, 0]);
+        f.extend_from_slice(dst.as_slice());
+        f.extend_from_slice(src.as_slice());
+        f.extend_from_slice(Mac::AWDL_BSSID.as_slice());
+        f.extend_from_slice(&((sn & 0x0fff) << 4).to_le_bytes());
+        f.extend_from_slice(&0x0080u16.to_le_bytes());
+        for (i, pkt) in packets.iter().enumerate() {
+            let sub_len = 16 + pkt.len();
+            f.extend_from_slice(dst.as_slice());
+            f.extend_from_slice(src.as_slice());
+            f.extend_from_slice(&(sub_len as u16).to_be_bytes());
+            f.extend_from_slice(&frame::LLC_SNAP);
+            f.extend_from_slice(&frame::DATA_HEAD.to_le_bytes());
+            f.extend_from_slice(&(i as u16).to_le_bytes());
+            f.extend_from_slice(&[0, 0]);
+            f.extend_from_slice(&frame::ETHERTYPE_IPV6.to_be_bytes());
+            f.extend_from_slice(pkt);
+            if i + 1 < packets.len() {
+                f.resize(f.len() + (4 - (14 + sub_len) % 4) % 4, 0);
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn a_retried_mpdu_handed_up_late_is_counted_as_reorder_not_loss() {
+        let mut l = link();
+        let me = node().addr;
+        let segs: Vec<Vec<u8>> = (0..12).map(|k| peer_seg(k * 100, 100, 9, 0)).collect();
+        // Three A-MSDUs of four; the middle one (sn 2, retried) arrives last.
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), me, 1, false, &segs[0..4]));
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), me, 3, false, &segs[8..12]));
+        l.radio
+            .inbound
+            .push(amsdu_frame(peer(), me, 2, true, &segs[4..8]));
+        let mut buf = [0u8; 4096];
+        for _ in 0..3 {
+            assert!(l.down(&mut buf, 2_000_000).expect("down"));
+        }
+        let s = l.stats();
+        assert_eq!(s.rx_packets, 12);
+        assert_eq!(
+            (
+                s.rx_l2_gaps,
+                s.rx_l2_late,
+                s.rx_l2_lost,
+                s.rx_l2_dups,
+                s.rx_l2_retries
+            ),
+            (1, 1, 0, 0, 1)
+        );
+        assert_eq!(
+            (
+                s.rx_tcp_holes,
+                s.rx_tcp_reordered,
+                s.rx_tcp_retrans,
+                s.rx_tcp_dups
+            ),
+            (1, 4, 0, 0)
+        );
+        let line = s.to_string();
+        assert!(line.contains(" l2=1/1/0/0/1"), "{line}");
+        assert!(line.contains(" tcp=1/4/0/0"), "{line}");
     }
 
     /// A presence frame from a node that is not this one, plus the boundary it announces.
