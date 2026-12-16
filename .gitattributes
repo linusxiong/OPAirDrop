@@ -9,6 +9,8 @@
 # 例外二：内核源码树由 Kbuild 编译、由 patch(1) 应用，两者都不容忍行尾转换。
 # 这些字节原样存放，补丁的上下文行才对得上。
 kernel/source/** -text
+# 驱动包的源码补丁同理：0004 新建的 wonder/Kbuild 在原厂树里就是 CRLF。
+kernel/packs/*/source/*.patch -text
 
 # 例外三：随包载荷、音频与图形是二进制，任何行尾转换都会改字节，哈希随之失配。
 *.ko.gz binary
