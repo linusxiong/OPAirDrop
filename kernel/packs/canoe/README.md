@@ -16,7 +16,7 @@
 
 | 文件 | APK 内文件名 | 原始字节 sha256 | 说明 |
 | --- | --- | --- | --- |
-| `qca_cld3_peach_v2.ko.gz` | `qca_cld3_peach_v2.canoe.ko` | `3aa2b1697471612423b0a1f59de8ce2029bccda22872802fa851249c804bedd2` | qcacld `5.2.1.144V` + `source/0001`，`llvm-strip --strip-debug` |
+| `qca_cld3_peach_v2.ko.gz` | `qca_cld3_peach_v2.canoe.ko` | `384c3b849a195d599d3629cbc44c6f66f06f3eda144110868fbabeb4c49cca62` | qcacld `5.2.1.144V` + `source/0001`，`llvm-strip --strip-debug` |
 | `wonder.ko.gz` | `wonder.canoe.ko` | `e1251e2a0026a3cb6618aa18dd5e889dc280ec959e85b9b1dfd382b9feb78333` | 原厂 Google Wonder + `source/0002` |
 
 gz 字节已登记在 `kernel/PAYLOAD.sha256`。
@@ -138,4 +138,22 @@ gzip -9 -n -c <out> > kernel/packs/canoe/<name>.ko.gz
 | 15T → iPhone | 20–25 MB/s，硬件 A-MPDU（`FWADDBA buf=256 he=1`） |
 
 接收速度的上限主要受对端时间表限制（7/16）。把家用 AP 的 5G 设在 149 信道，对端就能一直留在 149 上。
+
+## 实机记录（2026-12-15 晚，驱动 `384c3b84`）
+
+本版驱动 = `3aa2b169` + 以下改动，见 `source/0001`：快速路径的传输保留 TCP 活跃时间（修复槽位回退）；发送路径分布统计 `opairshare_dp_tx_hist`；可选的 `passthru_awdl_bw_account` / `passthru_awdl_keep_owner`（默认关）；TX BlockAck 自动重协商不再叠在主机刚发起或还没回结果的 ADDBA 上。
+
+| 核对项 | 结果 |
+| --- | --- |
+| vermagic | 与 `3aa2b169` 相同 |
+| qca `__versions` | 615 个导入，与 `3aa2b169` 的集合和 CRC 完全一致；与原厂共有的 602 个全部一致 |
+| wonder | 字节与上一版相同（`e1251e2a…`），未改动 |
+
+| 方向 | 结果 |
+| --- | --- |
+| Mac → 15T，Mac 没连家用 Wi-Fi | 1 GB 随机数据 15.7–17.5 秒，54–60 MB/s，中途锁屏不掉速 |
+| 15T → Mac | 1.04 GB 约 15 秒，约 68 MB/s；`passthru_awdl_ba_auto_reneg=1`，传输期间没有出现重协商 |
+| 发现 | 打开接收后 3–5 秒被 Mac 看到 |
+
+注意：实测一直没有出现 `OPAIRSHAREBARESULT` 行，说明这块固件（或当前配置）不给主机发起的 ADDBA 回完成事件；保护逻辑会在 20 秒后自动过期，不会卡死。
 
