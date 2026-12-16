@@ -432,7 +432,7 @@ matching_packs() {
         [ -f "$_pack_env" ] && pack_matches "$_pack_env" || continue
         if pack_names_model "$_pack_env"; then
             _mp_named="$_mp_named $_pack_env"
-        elif pack_driver_version_is "$_pack_env" "$FACTORY_DRV_VER"; then
+        elif [ -n "$FACTORY_DRV_VER" ] && pack_driver_version_is "$_pack_env" "$FACTORY_DRV_VER"; then
             _mp_same="$_mp_same $_pack_env"
         else
             _mp_other="$_mp_other $_pack_env"
