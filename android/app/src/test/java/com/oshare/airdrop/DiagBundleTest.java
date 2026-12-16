@@ -20,6 +20,20 @@ import java.util.zip.ZipInputStream;
 public class DiagBundleTest {
 
     @Test
+    public void crashReportsCountRootModulesInsteadOfNamingThem() {
+        String section = "平台/硬件: platform=canoe\n"
+                + "Root模块: zygisksu(active) impad_ultra_zygisk(active) owly(active)[CONFLICT:ko] RescueBrick(disabled) \n"
+                + "守护/路由: awdld_pid=1\n";
+        String out = DiagBundle.summarizeRootModules(section);
+        org.junit.Assert.assertTrue(out, out.contains("Root模块: 4 个，冲突: owly(active)[CONFLICT:ko]"));
+        org.junit.Assert.assertFalse(out, out.contains("zygisksu"));
+        org.junit.Assert.assertFalse(out, out.contains("RescueBrick"));
+        org.junit.Assert.assertTrue(out, out.startsWith("平台/硬件: platform=canoe\n"));
+        org.junit.Assert.assertTrue(out, out.endsWith("守护/路由: awdld_pid=1\n"));
+        org.junit.Assert.assertEquals("Root模块: none", DiagBundle.summarizeRootModules("Root模块: none"));
+    }
+
+    @Test
     public void sanitizeText_masksPersonalIdsButPreservesProtocolConstantsAndTimestamps() {
         String raw = "17:24:36.123 I/OPAirDrop: peer=a4:83:e7:11:22:33 bssid=00:25:00:ff:94:73 "
                 + "awdl=00:25:00:ff:94:73 zero=00:00:00:00:00:00 bcast=ff:ff:ff:ff:ff:ff\n"
@@ -131,6 +145,7 @@ public class DiagBundleTest {
         Map<String, String> daemonLogs = new LinkedHashMap<>();
         daemonLogs.put("awdld.log", "peer=aa:bb:cc:11:22:33 fe80::1234:5678%awdltun0\n");
         daemonLogs.put("guard.log", "revive ok 192.168.0.12\n");
+        daemonLogs.put("boot-module.log", "boot ok peer=aa:bb:cc:44:55:66\n");
 
         byte[] zip = DiagBundle.buildZipBytes(
                 "应用版本: 1.0.3\npeer=aa:bb:cc:dd:ee:ff\n",
@@ -158,6 +173,7 @@ public class DiagBundleTest {
         assertTrue(entries.containsKey("settings.conf"));
         assertTrue(entries.containsKey("daemon/awdld.log"));
         assertTrue(entries.containsKey("daemon/guard.log"));
+        assertTrue(entries.containsKey("daemon/boot-module.log"));
         assertTrue(entries.containsKey("logs/airdrop-2026-12-11.log"));
 
         assertTrue(entries.get("snapshot.txt").contains("aa:bb:cc:**:**:**"));
@@ -165,6 +181,7 @@ public class DiagBundleTest {
         assertTrue(entries.get("daemon/awdld.log").contains("aa:bb:cc:**:**:**"));
         assertTrue(entries.get("daemon/awdld.log").contains("fe80::****%awdltun0"));
         assertTrue(entries.get("daemon/guard.log").contains("192.168.*.*"));
+        assertTrue(entries.get("daemon/boot-module.log").contains("aa:bb:cc:**:**:**"));
         assertTrue(entries.get("settings.conf").contains("device.name=<REDACTED>"));
         assertFalse(entries.get("settings.conf").contains("AlicePhone"));
         assertTrue(entries.get("logs/airdrop-2026-12-11.log").contains("192.168.*.*"));
