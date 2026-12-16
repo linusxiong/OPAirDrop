@@ -667,7 +667,7 @@ index 6b0ee2b..844e1fd 100644
  			dp_info_rl("peer is null peer_id %u err_src %u, "
  				   "REO: push_rsn %u err_code %u, "
 diff --git a/vendor/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_tx.c b/vendor/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_tx.c
-index fcd82c2..33ec32b 100644
+index fcd82c2..3966c89 100644
 --- a/vendor/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_tx.c
 +++ b/vendor/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_tx.c
 @@ -48,6 +48,9 @@
@@ -680,7 +680,7 @@ index fcd82c2..33ec32b 100644
  #endif
  #include "cdp_txrx_cmn_reg.h"
  #ifdef CONFIG_SAWF
-@@ -9961,6 +9964,125 @@ void dp_tx_set_metadata_passthru(struct dp_vdev *vdev, qdf_nbuf_t nbuf,
+@@ -9961,6 +9964,307 @@ void dp_tx_set_metadata_passthru(struct dp_vdev *vdev, qdf_nbuf_t nbuf,
  	qdf_nbuf_pull_head(nbuf, sizeof(qdf_wonder_txd_t));
  }
  
@@ -801,12 +801,194 @@ index fcd82c2..33ec32b 100644
 +module_param_cb(opairshare_dp_tx_stats, &opairshare_dp_tx_stats_ops, NULL, 0444);
 +MODULE_PARM_DESC(opairshare_dp_tx_stats,
 +		 "Read-only PASSTHRU DP TX hardware completion and A-MPDU aggregation stats");
++
++/*
++ * opairshare_dp_tx_hist: the distributions opairshare_dp_tx_stats cannot show.
++ *
++ * The stats line keeps averages and last values over both directions, so a
++ * send's aggregation is diluted by the receive direction's ACK PPDUs (~6
++ * MSDUs each) and its rate fields show whichever frame completed last. Which
++ * regime limits a send -- aggregation lost to MPDU errors, a low MCS or NSS,
++ * drops at an off-channel boundary, or a starved firmware queue -- needs the
++ * distributions, readable as deltas between two reads.
++ *
++ * "Bulk" is a data-TID MSDU of >= 1024 bytes, i.e. our TCP segments when we
++ * send. The completion-side tables are plain counters updated inside the
++ * critical section dp_tx_comp_process_tx_status_passthru() already holds, so
++ * the hot path takes no extra lock. The descriptor-pool gauge is sampled on
++ * the enqueue path with plain reads and relaxed atomics.
++ *
++ *   ppdu     acked bulk MSDUs per PPDU (filed when the next PPDU starts):
++ *            1, 2-7, 8-31, 32-63, 64-127, 128-191, 192-255, 256, >256
++ *   fl       acked bulk MSDUs by (first_msdu << 1 | last_msdu); anything but
++ *            index 3 means the hardware built an A-MSDU
++ *   txcnt    acked bulk MSDUs by transmit_cnt: 0 (not reported), 1, 2, 3-4,
++ *            5-8, >8
++ *   drop_st  data-TID completions that were not acked, by HAL release reason
++ *   drop_src the same by release source; drop_bulk = how many were bulk
++ *   mcs, nss, bw, pt, sgi
++ *            valid rate reports of bulk MSDUs (mcs 15 = 15 or above)
++ *   pool     descriptors in use (handed to firmware, completion not yet
++ *            reaped) at the LAST ENQUEUE / high-water / pool size -- not a
++ *            live value: at idle it shows the depth when the last frame was
++ *            sent -- and pool_hist = in use at each enqueue: <64, <128,
++ *            <256, <512, <1024, <2048, <3072, more
++ */
++#define OPAIRSHARE_H_PPDU_BINS	9
++#define OPAIRSHARE_H_POOL_BINS	8
++struct opairshare_dp_hist {
++	uint64_t ppdu[OPAIRSHARE_H_PPDU_BINS];
++	uint64_t fl[4];
++	uint64_t txcnt[6];
++	uint64_t drop_st[16];
++	uint64_t drop_src[8];
++	uint64_t drop_bulk;
++	uint64_t mcs[16];
++	uint64_t nss[8];
++	uint64_t bw[8];
++	uint64_t pt[16];
++	uint64_t sgi[4];
++	uint64_t valid;
++	uint64_t bulk_acked;
++};
++/* Under opairshare_dp_tx_stat_lock. */
++static struct opairshare_dp_hist opairshare_dp_h;
++static bool opairshare_dp_h_cur_bulk;
++/* Enqueue side, lock-free. */
++static atomic64_t opairshare_dp_h_pool[OPAIRSHARE_H_POOL_BINS];
++static uint32_t opairshare_dp_h_pool_now;
++static uint32_t opairshare_dp_h_pool_max;
++static uint32_t opairshare_dp_h_pool_size;
++
++static inline unsigned int opairshare_h_ppdu_bin(uint32_t n)
++{
++	if (n <= 1)
++		return 0;
++	if (n < 8)
++		return 1;
++	if (n < 32)
++		return 2;
++	if (n < 64)
++		return 3;
++	if (n < 128)
++		return 4;
++	if (n < 192)
++		return 5;
++	if (n < 256)
++		return 6;
++	return n == 256 ? 7 : 8;
++}
++
++static inline unsigned int opairshare_h_txcnt_bin(uint32_t c)
++{
++	if (c <= 2)
++		return c;
++	if (c <= 4)
++		return 3;
++	return c <= 8 ? 4 : 5;
++}
++
++static inline unsigned int opairshare_h_pool_bin(uint32_t used)
++{
++	static const uint16_t edge[OPAIRSHARE_H_POOL_BINS - 1] = {
++		64, 128, 256, 512, 1024, 2048, 3072
++	};
++	unsigned int i;
++
++	for (i = 0; i < QDF_ARRAY_SIZE(edge); i++)
++		if (used < edge[i])
++			break;
++	return i;
++}
++
++static void opairshare_dp_tx_pool_sample(struct dp_soc *soc, uint8_t pool_id)
++{
++	struct dp_tx_desc_pool_s *pool;
++	uint32_t size, avail, used;
++
++	if (pool_id >= MAX_TXDESC_POOLS)
++		return;
++	pool = dp_get_tx_desc_pool(soc, pool_id);
++	if (!pool)
++		return;
++#ifdef QCA_LL_TX_FLOW_CONTROL_V2
++	size = READ_ONCE(pool->pool_size);
++	avail = READ_ONCE(pool->avail_desc);
++#else
++	size = READ_ONCE(pool->elem_count);
++	avail = READ_ONCE(pool->num_free);
++#endif
++	used = size > avail ? size - avail : 0;
++	WRITE_ONCE(opairshare_dp_h_pool_now, used);
++	WRITE_ONCE(opairshare_dp_h_pool_size, size);
++	if (used > READ_ONCE(opairshare_dp_h_pool_max))
++		WRITE_ONCE(opairshare_dp_h_pool_max, used);
++	atomic64_inc(&opairshare_dp_h_pool[opairshare_h_pool_bin(used)]);
++}
++
++static int opairshare_h_print(char *buf, int n, const char *name,
++			      const uint64_t *v, unsigned int cnt)
++{
++	unsigned int i;
++
++	n += scnprintf(buf + n, PAGE_SIZE - n, "%s=", name);
++	for (i = 0; i < cnt; i++)
++		n += scnprintf(buf + n, PAGE_SIZE - n, "%s%llu", i ? "," : "",
++			       (unsigned long long)v[i]);
++	n += scnprintf(buf + n, PAGE_SIZE - n, " ");
++	return n;
++}
++
++static int opairshare_dp_tx_hist_get(char *buf, const struct kernel_param *kp)
++{
++	struct opairshare_dp_hist h;
++	uint64_t pool[OPAIRSHARE_H_POOL_BINS];
++	unsigned long flags;
++	unsigned int i;
++	int n = 0;
++
++	(void)kp;
++	spin_lock_irqsave(&opairshare_dp_tx_stat_lock, flags);
++	h = opairshare_dp_h;
++	spin_unlock_irqrestore(&opairshare_dp_tx_stat_lock, flags);
++	for (i = 0; i < OPAIRSHARE_H_POOL_BINS; i++)
++		pool[i] = (uint64_t)atomic64_read(&opairshare_dp_h_pool[i]);
++
++	n = opairshare_h_print(buf, n, "ppdu", h.ppdu, OPAIRSHARE_H_PPDU_BINS);
++	n = opairshare_h_print(buf, n, "fl", h.fl, 4);
++	n = opairshare_h_print(buf, n, "txcnt", h.txcnt, 6);
++	n = opairshare_h_print(buf, n, "drop_st", h.drop_st, 16);
++	n = opairshare_h_print(buf, n, "drop_src", h.drop_src, 8);
++	n = opairshare_h_print(buf, n, "mcs", h.mcs, 16);
++	n = opairshare_h_print(buf, n, "nss", h.nss, 8);
++	n = opairshare_h_print(buf, n, "bw", h.bw, 8);
++	n = opairshare_h_print(buf, n, "pt", h.pt, 16);
++	n = opairshare_h_print(buf, n, "sgi", h.sgi, 4);
++	n += scnprintf(buf + n, PAGE_SIZE - n,
++		       "drop_bulk=%llu valid=%llu bulk_acked=%llu pool=%u/%u/%u ",
++		       (unsigned long long)h.drop_bulk,
++		       (unsigned long long)h.valid,
++		       (unsigned long long)h.bulk_acked,
++		       READ_ONCE(opairshare_dp_h_pool_now),
++		       READ_ONCE(opairshare_dp_h_pool_max),
++		       READ_ONCE(opairshare_dp_h_pool_size));
++	n = opairshare_h_print(buf, n, "pool_hist", pool, OPAIRSHARE_H_POOL_BINS);
++	n += scnprintf(buf + n, PAGE_SIZE - n, "\n");
++	return n;
++}
++
++static const struct kernel_param_ops opairshare_dp_tx_hist_ops = {
++	.get = opairshare_dp_tx_hist_get,
++};
++module_param_cb(opairshare_dp_tx_hist, &opairshare_dp_tx_hist_ops, NULL, 0444);
++MODULE_PARM_DESC(opairshare_dp_tx_hist,
++		 "Read-only PASSTHRU DP TX distributions: PPDU size, retries, drops, rate, descriptor pool");
 +#endif
 +
  qdf_nbuf_t dp_tx_send_passthru(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
  			       qdf_nbuf_t nbuf)
  {
-@@ -9968,6 +10090,7 @@ qdf_nbuf_t dp_tx_send_passthru(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
+@@ -9968,6 +10272,7 @@ qdf_nbuf_t dp_tx_send_passthru(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
  	uint16_t peer_id = HTT_INVALID_PEER;
  	struct dp_tx_msdu_info_s msdu_info = {0};
  	struct dp_vdev *vdev = NULL;
@@ -814,7 +996,7 @@ index fcd82c2..33ec32b 100644
  
  	if (qdf_unlikely(vdev_id >= MAX_VDEV_CNT))
  		return nbuf;
-@@ -9983,7 +10106,49 @@ qdf_nbuf_t dp_tx_send_passthru(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
+@@ -9983,7 +10288,49 @@ qdf_nbuf_t dp_tx_send_passthru(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
  	if (qdf_unlikely(!vdev))
  		return nbuf;
  
@@ -865,7 +1047,7 @@ index fcd82c2..33ec32b 100644
  	dp_tx_get_queue(vdev, nbuf, &msdu_info.tx_queue);
  
  	/* Update protocol stats */
-@@ -9996,9 +10161,59 @@ qdf_nbuf_t dp_tx_send_passthru(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
+@@ -9996,9 +10343,61 @@ qdf_nbuf_t dp_tx_send_passthru(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
  	/*
  	 * Pull the radiotap header before enqueueing the frame to TCL.
  	 */
@@ -919,14 +1101,16 @@ index fcd82c2..33ec32b 100644
 +	}
  
  	nbuf = dp_tx_send_msdu_single(vdev, nbuf, &msdu_info, peer_id, NULL);
-+	if (nbuf)
++	if (nbuf) {
 +		atomic64_inc(&opairshare_dp_tx_enq_fail);
-+	else
++	} else {
 +		atomic64_inc(&opairshare_dp_tx_enq);
++		opairshare_dp_tx_pool_sample(soc, msdu_info.tx_queue.desc_pool_id);
++	}
  
  	return nbuf;
  }
-@@ -10027,6 +10242,15 @@ dp_tx_comp_process_desc_passthru(struct dp_soc *soc,
+@@ -10027,6 +10426,15 @@ dp_tx_comp_process_desc_passthru(struct dp_soc *soc,
  	desc->flags |= DP_TX_DESC_FLAG_COMPLETED_TX;
  }
  
@@ -942,7 +1126,7 @@ index fcd82c2..33ec32b 100644
  void dp_tx_comp_process_tx_status_passthru(struct dp_soc *soc,
  					   struct dp_tx_desc_s *tx_desc,
  					   struct hal_tx_completion_status *ts,
-@@ -10040,6 +10264,116 @@ void dp_tx_comp_process_tx_status_passthru(struct dp_soc *soc,
+@@ -10040,6 +10448,146 @@ void dp_tx_comp_process_tx_status_passthru(struct dp_soc *soc,
  	uint8_t link_id = 0;
  	enum QDF_OPMODE op_mode = QDF_MAX_NO_OF_MODE;
  
@@ -992,15 +1176,45 @@ index fcd82c2..33ec32b 100644
 +		}
 +		opairshare_dp_last_tx_cnt = ts->transmit_cnt;
 +		if (ts->tid != 16) {
++			uint32_t h_len = nbuf ? dp_tx_get_pkt_len(tx_desc) : 0;
++			bool h_bulk = h_len >= 1024;
++
 +			opairshare_dp_u_comp++;
-+			if (ts->status == HAL_TX_TQM_RR_FRAME_ACKED)
++			if (ts->status == HAL_TX_TQM_RR_FRAME_ACKED) {
 +				opairshare_dp_u_ack++;
-+			else
++				if (h_bulk) {
++					opairshare_dp_h.bulk_acked++;
++					opairshare_dp_h.fl[(ts->first_msdu << 1) |
++							   ts->last_msdu]++;
++					opairshare_dp_h.txcnt[opairshare_h_txcnt_bin(ts->transmit_cnt)]++;
++				}
++			} else {
 +				opairshare_dp_u_drop++;
++				opairshare_dp_h.drop_st[ts->status & 15]++;
++				opairshare_dp_h.drop_src[ts->release_src & 7]++;
++				if (h_bulk)
++					opairshare_dp_h.drop_bulk++;
++			}
++			if (ts->valid && h_bulk) {
++				opairshare_dp_h.valid++;
++				opairshare_dp_h.mcs[min_t(uint32_t, ts->mcs, 15)]++;
++#ifdef TX_NSS_STATS_SUPPORT
++				opairshare_dp_h.nss[ts->tx_nss & 7]++;
++#endif
++				opairshare_dp_h.bw[ts->bw & 7]++;
++				opairshare_dp_h.pt[ts->pkt_type & 15]++;
++				opairshare_dp_h.sgi[ts->sgi & 3]++;
++			}
 +			if (ts->status == HAL_TX_TQM_RR_FRAME_ACKED && ts->ppdu_id != 0) {
 +				if (ts->ppdu_id != opairshare_dp_u_last_ppdu_id ||
 +				    !opairshare_dp_u_cur_ppdu_mpdus) {
-+					uint32_t tx_len = nbuf ? dp_tx_get_pkt_len(tx_desc) : 0;
++					uint32_t tx_len = h_len;
++
++					/* File the PPDU that just ended, if it was bulk. */
++					if (opairshare_dp_u_cur_ppdu_mpdus && opairshare_dp_h_cur_bulk)
++						opairshare_dp_h.ppdu[opairshare_h_ppdu_bin(
++							opairshare_dp_u_cur_ppdu_mpdus)]++;
++					opairshare_dp_h_cur_bulk = h_bulk;
 +
 +					/* Only count bulk data frames (>=1024B) toward
 +					 * unaggregated BA-reneg streaks; sparse TCP ACKs
@@ -2676,11 +2890,61 @@ index 82c040d..dc4cfcb 100644
  	if (!*len) {
  		policymgr_nofl_debug("Total PCL Chan %d", *len);
  		return QDF_STATUS_SUCCESS;
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/core/inc/wlan_dp_txrx.h b/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/core/inc/wlan_dp_txrx.h
+index 52f06cb..8fa6da1 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/core/inc/wlan_dp_txrx.h
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/core/inc/wlan_dp_txrx.h
+@@ -229,6 +229,16 @@ dp_start_xmit(struct wlan_dp_link *dp_link, qdf_nbuf_t nbuf);
+ QDF_STATUS dp_start_xmit_passthru(struct wlan_dp_link *dp_link,
+ 				  qdf_nbuf_t nbuf);
+ 
++/**
++ * dp_passthru_tx_account() - Count a passthrough frame that reached DP
++ *  without dp_start_xmit_passthru()
++ * @dp_link: DP link handle
++ * @len: frame length in bytes
++ *
++ * Return: None
++ */
++void dp_passthru_tx_account(struct wlan_dp_link *dp_link, uint32_t len);
++
+ /**
+  * dp_rx_packet_cbk_passthru() - Receive packet handler
+  * @dp_link_context: pointer to DP link context
+@@ -264,6 +274,11 @@ QDF_STATUS dp_start_xmit_passthru(struct wlan_dp_link *dp_link,
+ 	return QDF_STATUS_E_NOSUPPORT;
+ }
+ 
++static inline
++void dp_passthru_tx_account(struct wlan_dp_link *dp_link, uint32_t len)
++{
++}
++
+ static inline
+ QDF_STATUS dp_rx_packet_cbk_passthru(void *dp_link_context, qdf_nbuf_t rx_buf)
+ {
 diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/core/src/wlan_dp_txrx.c b/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/core/src/wlan_dp_txrx.c
-index f26d5a7..cadadfd 100644
+index f26d5a7..6a6743a 100644
 --- a/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/core/src/wlan_dp_txrx.c
 +++ b/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/core/src/wlan_dp_txrx.c
-@@ -2167,11 +2167,13 @@ QDF_STATUS dp_rx_packet_cbk_passthru(void *dp_link_context, qdf_nbuf_t rx_nbuf)
+@@ -853,6 +853,16 @@ drop_pkt:
+ 
+ 	return QDF_STATUS_E_FAILURE;
+ }
++
++void dp_passthru_tx_account(struct wlan_dp_link *dp_link, uint32_t len)
++{
++	struct wlan_dp_intf *dp_intf = dp_link->dp_intf;
++
++	/* The same three counters dp_start_xmit_passthru() keeps. */
++	qdf_net_stats_add_tx_bytes(&dp_intf->stats, len);
++	qdf_net_stats_add_tx_pkts(&dp_intf->stats, 1);
++	dp_intf->dp_ctx->no_tx_offload_pkt_cnt++;
++}
+ #endif /* DRIVER_PASSTHRU_MODE */
+ 
+ void dp_tx_timeout(struct wlan_dp_intf *dp_intf)
+@@ -2167,11 +2177,13 @@ QDF_STATUS dp_rx_packet_cbk_passthru(void *dp_link_context, qdf_nbuf_t rx_nbuf)
  		qdf_net_stats_add_rx_bytes(&dp_intf->stats,
  					   qdf_nbuf_len(nbuf));
  
@@ -2699,6 +2963,48 @@ index f26d5a7..cadadfd 100644
  
  		/* Remove SKB from internal tracking table before submitting
  		 * it to stack
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/dispatcher/inc/wlan_dp_ucfg_api.h b/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/dispatcher/inc/wlan_dp_ucfg_api.h
+index 2d18131..94594b8 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/dispatcher/inc/wlan_dp_ucfg_api.h
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/dispatcher/inc/wlan_dp_ucfg_api.h
+@@ -355,6 +355,17 @@ QDF_STATUS ucfg_dp_rx_ol_init(struct wlan_objmgr_psoc *psoc,
+ QDF_STATUS
+ ucfg_dp_start_xmit(qdf_nbuf_t nbuf, struct wlan_objmgr_vdev *vdev);
+ 
++/**
++ * ucfg_dp_passthru_tx_account() - Count a passthrough frame the OPAirDrop
++ *  bridge handed to DP itself, in the interface stats the bus-bandwidth
++ *  policy reads
++ * @vdev: passthrough vdev
++ * @len: frame length in bytes
++ *
++ * Return: None
++ */
++void ucfg_dp_passthru_tx_account(struct wlan_objmgr_vdev *vdev, uint32_t len);
++
+ /**
+  * ucfg_dp_rx_packet_cbk() - Receive packet on STA interface
+  * @nbuf: n/w buffer to be received
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/dispatcher/src/wlan_dp_ucfg_api.c b/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/dispatcher/src/wlan_dp_ucfg_api.c
+index 2426791..f54086b 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/dispatcher/src/wlan_dp_ucfg_api.c
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/components/dp/dispatcher/src/wlan_dp_ucfg_api.c
+@@ -1549,6 +1549,15 @@ QDF_STATUS ucfg_dp_start_xmit(qdf_nbuf_t nbuf, struct wlan_objmgr_vdev *vdev)
+ 	return status;
+ }
+ 
++void ucfg_dp_passthru_tx_account(struct wlan_objmgr_vdev *vdev, uint32_t len)
++{
++	struct wlan_dp_link *dp_link = dp_get_vdev_priv_obj(vdev);
++
++	if (unlikely(!dp_link))
++		return;
++	dp_passthru_tx_account(dp_link, len);
++}
++
+ QDF_STATUS ucfg_dp_rx_packet_cbk(struct wlan_objmgr_vdev *vdev, qdf_nbuf_t nbuf)
+ {
+ 	struct wlan_dp_intf *dp_intf;
 diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c b/vendor/qcom/opensource/wlan/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
 index 53705e8..39d629b 100644
 --- a/vendor/qcom/opensource/wlan/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
@@ -3966,7 +4272,7 @@ index 33ec1f0..06a0c1c 100644
  
  	scan_info = &adapter->scan_info;
 diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
-index 6535282..4bab610 100644
+index 6535282..1d5131c 100644
 --- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
 +++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
 @@ -27,6 +27,7 @@
@@ -3977,10 +4283,28 @@ index 6535282..4bab610 100644
  #include <wlan_hdd_softap_tx_rx.h>
  #include <wlan_hdd_napi.h>
  #include <linux/netdevice.h>
-@@ -709,18 +710,26 @@ netdev_tx_t hdd_hard_start_xmit(struct sk_buff *skb, struct net_device *net_dev)
+@@ -709,18 +710,45 @@ netdev_tx_t hdd_hard_start_xmit(struct sk_buff *skb, struct net_device *net_dev)
  }
  
  #if defined(DRIVER_PASSTHRU_MODE)
++#include <linux/moduleparam.h>
++
++/*
++ * Data the OPAirDrop bridge consumes (bridge_result == 1) reaches DP through
++ * dp_tx_send_passthru() from the bridge worker, never through
++ * dp_start_xmit_passthru(), so it is missing from dp_intf->stats. The
++ * bus-bandwidth timer rates the interface from those stats every 100 ms and
++ * from that sets the PCIe/DDR vote, PM QoS and the NAPI/IRQ policy: a send
++ * was rated by the peer's TCP ACKs alone (receive is counted in full). 1 =
++ * count consumed frames as dp_start_xmit_passthru() would. Frames that fall
++ * through to ucfg_dp_start_xmit() are counted there, so nothing is counted
++ * twice. Side effect when 1: the stock TX throughput indication may also
++ * retune tcp_limit_output_bytes system-wide while a send runs.
++ */
++static bool passthru_awdl_bw_account;
++module_param(passthru_awdl_bw_account, bool, 0644);
++MODULE_PARM_DESC(passthru_awdl_bw_account,
++		 "Count bridge-dispatched passthru TX in the DP interface stats used for bus-bandwidth voting (default 0)");
 +
 +/* Native PAS/NDI management TX lifecycle; opt-in, disabled by default. */
 +int opairshare_pas_mgmt_xmit(struct sk_buff *skb, struct wlan_objmgr_vdev *vdev, struct net_device *dev);
@@ -3995,6 +4319,7 @@ index 6535282..4bab610 100644
  	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
  	QDF_STATUS status;
 +	int bridge_result;
++	unsigned int len = skb->len;	/* the bridge may free skb */
  
  	if (adapter->device_mode != QDF_PASSTHRU_MODE) {
  		hdd_err("Unsupported Device Mode %d", adapter->device_mode);
@@ -4005,7 +4330,7 @@ index 6535282..4bab610 100644
  
  	/*
  	 * vdev in link_info is directly dereferenced because this is per
-@@ -729,6 +738,15 @@ netdev_tx_t hdd_hard_start_xmit_passthru(struct sk_buff *skb,
+@@ -729,6 +757,20 @@ netdev_tx_t hdd_hard_start_xmit_passthru(struct sk_buff *skb,
  	 * Expectation here is vdev will be present during TX/RX processing
  	 * and also DP internally maintaining vdev ref count
  	 */
@@ -4013,6 +4338,11 @@ index 6535282..4bab610 100644
 +	if (bridge_result == 2)
 +		return NETDEV_TX_BUSY;
 +	if (bridge_result == 1) {
++		/* The bridge also consumes (drops) frames when vdev is NULL;
++		 * dp_get_vdev_priv_obj() would log that per frame.
++		 */
++		if (READ_ONCE(passthru_awdl_bw_account) && adapter->deflink->vdev)
++			ucfg_dp_passthru_tx_account(adapter->deflink->vdev, len);
 +		netif_trans_update(dev);
 +		return NETDEV_TX_OK;
 +	}
@@ -4021,7 +4351,7 @@ index 6535282..4bab610 100644
  	status = ucfg_dp_start_xmit((qdf_nbuf_t)skb, adapter->deflink->vdev);
  	if (QDF_IS_STATUS_SUCCESS(status)) {
  		netif_trans_update(dev);
-@@ -989,9 +1007,10 @@ hdd_txq_trans_update(struct net_device *dev, struct netdev_queue *txq)
+@@ -989,9 +1031,10 @@ hdd_txq_trans_update(struct net_device *dev, struct netdev_queue *txq)
  static void wlan_hdd_update_txq_timestamp(struct net_device *dev)
  {
  	struct netdev_queue *txq;
@@ -4033,7 +4363,7 @@ index 6535282..4bab610 100644
  		txq = netdev_get_tx_queue(dev, i);
  
  		/*
-@@ -1235,6 +1254,25 @@ void wlan_hdd_ndp_reset_subq_map_n_stats(struct hdd_adapter *adapter)
+@@ -1235,6 +1278,25 @@ void wlan_hdd_ndp_reset_subq_map_n_stats(struct hdd_adapter *adapter)
  }
  #endif
  
@@ -4059,7 +4389,7 @@ index 6535282..4bab610 100644
  /**
   * wlan_hdd_stop_non_priority_queue() - stop non priority queues
   * @adapter: adapter handle
-@@ -1253,7 +1291,8 @@ static inline void wlan_hdd_stop_non_priority_queue(struct hdd_adapter *adapter)
+@@ -1253,7 +1315,8 @@ static inline void wlan_hdd_stop_non_priority_queue(struct hdd_adapter *adapter)
  					     &num_queues_for_ac);
  
  		for (i = 0; i < num_queues_for_ac; i++)
@@ -4069,7 +4399,7 @@ index 6535282..4bab610 100644
  	}
  }
  
-@@ -1275,7 +1314,8 @@ static inline void wlan_hdd_wake_non_priority_queue(struct hdd_adapter *adapter)
+@@ -1275,7 +1338,8 @@ static inline void wlan_hdd_wake_non_priority_queue(struct hdd_adapter *adapter)
  					     &num_queues_for_ac);
  
  		for (i = 0; i < num_queues_for_ac; i++)
@@ -4079,7 +4409,7 @@ index 6535282..4bab610 100644
  	}
  }
  
-@@ -1290,7 +1330,7 @@ void hdd_wake_queues_for_ac(struct net_device *dev, enum hdd_wmm_linuxac ac)
+@@ -1290,7 +1354,7 @@ void hdd_wake_queues_for_ac(struct net_device *dev, enum hdd_wmm_linuxac ac)
  				     &ac_txq_idx, &num_queues_for_ac);
  
  	for (i = 0; i < num_queues_for_ac; i++)
@@ -4088,7 +4418,7 @@ index 6535282..4bab610 100644
  }
  
  static inline
-@@ -1304,7 +1344,7 @@ void hdd_stop_queues_for_ac(struct net_device *dev, enum hdd_wmm_linuxac ac)
+@@ -1304,7 +1368,7 @@ void hdd_stop_queues_for_ac(struct net_device *dev, enum hdd_wmm_linuxac ac)
  				     &ac_txq_idx, &num_queues_for_ac);
  
  	for (i = 0; i < num_queues_for_ac; i++)
@@ -4097,7 +4427,7 @@ index 6535282..4bab610 100644
  }
  
  /**
-@@ -1319,6 +1359,99 @@ void hdd_stop_queues_for_ac(struct net_device *dev, enum hdd_wmm_linuxac ac)
+@@ -1319,6 +1383,99 @@ void hdd_stop_queues_for_ac(struct net_device *dev, enum hdd_wmm_linuxac ac)
   *
   * Return: None
   */
@@ -4197,7 +4527,7 @@ index 6535282..4bab610 100644
  void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
  	enum netif_action_type action, enum netif_reason_type reason)
  {
-@@ -1383,7 +1516,7 @@ void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
+@@ -1383,7 +1540,7 @@ void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
  		}
  		if (!adapter->pause_map) {
  			netif_wake_subqueue(adapter->dev,
@@ -4206,7 +4536,7 @@ index 6535282..4bab610 100644
  		}
  		spin_unlock_bh(&adapter->pause_map_lock);
  		break;
-@@ -1392,7 +1525,7 @@ void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
+@@ -1392,7 +1549,7 @@ void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
  		spin_lock_bh(&adapter->pause_map_lock);
  		if (!adapter->pause_map) {
  			netif_stop_subqueue(adapter->dev,
@@ -6223,10 +6553,10 @@ index 0000000..6de4ac5
 +}
 diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_awdl_target.h b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_awdl_target.h
 new file mode 100644
-index 0000000..77bc587
+index 0000000..cbba663
 --- /dev/null
 +++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_awdl_target.h
-@@ -0,0 +1,1478 @@
+@@ -0,0 +1,1658 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Create runs in the ordered bridge worker; stop drains it before delete. */
 +#include <linux/etherdevice.h>
@@ -6352,6 +6682,14 @@ index 0000000..77bc587
 +     * from unicast mDNS (discovery) that never carried TCP. */
 +    unsigned long last_tcp_jiffies;
 +    bool tcp_seen;
++    /* Host-initiated TX ADDBAs still waiting for WMI_TX_ADDBA_COMPLETE, one
++     * bit per TID, the source of the latest one and when it was sent (see
++     * opairshare_ba_note_host_addba()). */
++    u8 ba_wait_tids;
++    u8 ba_wait_src;
++    unsigned long ba_wait_jiffies;
++    /* Consecutive host ADDBAs that completed with a non-zero status. */
++    u8 ba_fails;
 +};
 +static struct opairshare_target_peer opairshare_targets[OPAIRSHARE_TARGET_SLOTS];
 +
@@ -6529,12 +6867,29 @@ index 0000000..77bc587
 +	return match;
 +}
 +
-+static bool opairshare_awdl_target_dp_ready(u8 id, const u8 *mac)
++/*
++ * @tcp_stale (may be NULL) is set when the peer is ready but its slot has no
++ * TCP time from the last second: never marked TCP, or last marked > 1 s ago.
++ *
++ * A ready peer's frames go straight to DP and never reach
++ * opairshare_target_learn(), the only other place a slot's TCP time is kept.
++ * A peer is normally mapped from unicast mDNS before its first SYN, so the
++ * slot of an active transfer peer stayed "never TCP" for its whole transfer,
++ * in both directions (our data or our ACKs). opairshare_target_reserve()
++ * evicts never-TCP slots first and needs no grace period for them, so a
++ * second nearby device asking for a TCP slot could take the slot of the
++ * transfer in progress. The caller uses the hint to peek the frame and call
++ * opairshare_target_note_tcp(), at most about once a second per TCP peer;
++ * the steady state costs one compare under the lock already held here.
++ */
++static bool opairshare_awdl_target_dp_ready(u8 id, const u8 *mac, bool *tcp_stale)
 +{
 +	unsigned long flags;
 +	struct opairshare_target_peer *t;
 +	bool ready = false;
 +
++	if (tcp_stale)
++		*tcp_stale = false;
 +	spin_lock_irqsave(&opairshare_target_lock, flags);
 +	if (opairshare_target_armed && !opairshare_target_fault &&
 +	    id == opairshare_target_id) {
@@ -6543,6 +6898,9 @@ index 0000000..77bc587
 +		    t->auth_error == 0) {
 +			if (time_after(jiffies, t->last_used_jiffies + HZ))
 +				t->last_used_jiffies = jiffies;
++			if (tcp_stale)
++				*tcp_stale = !t->tcp_seen ||
++					time_after(jiffies, t->last_tcp_jiffies + HZ);
 +			ready = true;
 +		}
 +	}
@@ -6694,6 +7052,108 @@ index 0000000..77bc587
 +	}
 +	spin_unlock_irqrestore(&opairshare_target_lock, flags);
 +	return t != NULL;
++}
++
++/*
++ * TX BlockAck renegotiation guard.
++ *
++ * Measured 2026-12-15, 15T -> Mac, 1 GB: awdld's transfer-start trigger
++ * (fw_addba_trigger all:0) sent DELBA + ADDBA to every slot, and 0.3 s later
++ * the auto-reneg -- whose 64-PPDU streak had filled with the unaggregated
++ * frames sent while that very ADDBA was in flight -- sent a second DELBA +
++ * ADDBA for the same TID. Aggregation never came back: 1.9 MB/s, every MSDU
++ * in its own PPDU, another DELBA + ADDBA every 10 s. With the auto-reneg off
++ * the next send ran at 80.6 MB/s with ~190 MSDUs per aggregated PPDU.
++ *
++ * So every host-initiated ADDBA (peer assoc, fw_addba_trigger, the reneg
++ * itself) arms the slot's reneg cooldown and marks its TID as waiting for the
++ * completion event, and the auto-reneg leaves a TID alone while either
++ * holds. The completion clears the wait whatever its status; one that never
++ * arrives stops holding after OPAIRSHARE_BA_WAIT_MS. A session that is
++ * really lost is still renegotiated, once, 10-20 s after the last attempt.
++ */
++#define OPAIRSHARE_BA_RENEG_COOLDOWN_MS	10000
++#define OPAIRSHARE_BA_WAIT_MS		20000
++/* After a completion with a non-zero status nothing is in flight any more,
++ * so the next attempt need not wait out the whole cooldown: 2 s, then 4 s,
++ * 8 s, and the full 10 s from the fourth failure in a row on. A success
++ * resets the count. The doubling keeps a peer that keeps refusing from
++ * drawing a DELBA + ADDBA every 2 s.
++ */
++#define OPAIRSHARE_BA_RETRY_MS		2000
++enum {
++	OPAIRSHARE_BA_SRC_ASSOC,
++	OPAIRSHARE_BA_SRC_TRIGGER,
++	OPAIRSHARE_BA_SRC_RENEG,
++};
++static const char *const opairshare_ba_src_name[] = { "assoc", "trigger", "reneg" };
++
++/* After a host ADDBA for @tid to @mac was handed to WMI. No lock held. */
++static void opairshare_ba_note_host_addba(u8 id, const u8 *mac, u8 tid, u8 src)
++{
++	unsigned long flags;
++	struct opairshare_target_peer *t;
++
++	if (tid > 7)
++		return;
++	spin_lock_irqsave(&opairshare_target_lock, flags);
++	if (opairshare_target_armed && id == opairshare_target_id) {
++		t = opairshare_target_find(mac);
++		if (t) {
++			t->last_ba_reneg_jiffies = jiffies;
++			t->ba_wait_tids |= BIT(tid);
++			t->ba_wait_src = src;
++			t->ba_wait_jiffies = jiffies;
++		}
++	}
++	spin_unlock_irqrestore(&opairshare_target_lock, flags);
++}
++
++/* WMI_TX_ADDBA_COMPLETE for a peer, from the wma_utils.c event handler.
++ * Prints the outcome the OPAIRSHAREBARENEG / OPAIRSHAREFWADDBA lines cannot
++ * show: their status fields only say the WMI command was queued.
++ */
++void opairshare_awdl_tx_addba_complete(u8 vdev_id, const u8 *mac, u8 tid, u32 status);
++void opairshare_awdl_tx_addba_complete(u8 vdev_id, const u8 *mac, u8 tid, u32 status)
++{
++	unsigned long flags;
++	struct opairshare_target_peer *t;
++	int slot = -1;
++	bool waited = false;
++	u8 src = 0;
++	unsigned int ms = 0, retry_ms = 0;
++
++	spin_lock_irqsave(&opairshare_target_lock, flags);
++	if (opairshare_target_armed && vdev_id == opairshare_target_id && tid <= 7) {
++		t = opairshare_target_find(mac);
++		if (t) {
++			slot = (int)(t - opairshare_targets);
++			if (t->ba_wait_tids & BIT(tid)) {
++				waited = true;
++				src = t->ba_wait_src;
++				ms = jiffies_to_msecs(jiffies - t->ba_wait_jiffies);
++				t->ba_wait_tids &= ~BIT(tid);
++				if (!status) {
++					t->ba_fails = 0;
++				} else {
++					if (t->ba_fails < 4)
++						t->ba_fails++;
++					retry_ms = min_t(unsigned int,
++							 OPAIRSHARE_BA_RETRY_MS << (t->ba_fails - 1),
++							 OPAIRSHARE_BA_RENEG_COOLDOWN_MS);
++					/* Cooldown now ends retry_ms from here. */
++					t->last_ba_reneg_jiffies = jiffies -
++						msecs_to_jiffies(OPAIRSHARE_BA_RENEG_COOLDOWN_MS -
++								 retry_ms);
++				}
++			}
++		}
++	}
++	spin_unlock_irqrestore(&opairshare_target_lock, flags);
++	if (slot >= 0)
++		pr_info("OPAIRSHAREBARESULT: vdev=%u slot=%d mac=%pM tid=%u src=%s status=%u after_ms=%u retry_ms=%u\n",
++			vdev_id, slot, mac, tid,
++			waited ? opairshare_ba_src_name[src] : "fw", status, ms, retry_ms);
 +}
 +
 +static int opairshare_target_stop_peer(tp_wma_handle wma, u8 id,
@@ -6870,6 +7330,21 @@ index 0000000..77bc587
 +static bool opairshare_target_frame_is_tcp(const u8 *b)
 +{
 +	return opairshare_target_frame_is_awdl_v6(b) && b[22] == 6;
++}
++
++/* The DP fast-path half of opairshare_target_learn()'s TCP bookkeeping, for
++ * a peer opairshare_awdl_target_dp_ready() reported as @tcp_stale.  @offset is
++ * where the frame's LLC starts (radiotap + 26-byte QoS header).  Same
++ * predicate as target_learn, so the two paths cannot disagree on "TCP".
++ */
++static void opairshare_target_note_dp_tcp(u8 id, const u8 *mac,
++					  const struct sk_buff *skb, unsigned int offset)
++{
++	u8 b[24];
++
++	if (!skb_copy_bits(skb, offset, b, sizeof(b)) &&
++	    opairshare_target_frame_is_tcp(b))
++		opairshare_target_note_tcp(id, mac);
 +}
 +
 +static bool opairshare_target_frame_is_mdns_udp(const u8 *b)
@@ -7119,6 +7594,9 @@ index 0000000..77bc587
 +				wma->wmi_handle, t->mac, &addba);
 +			pr_info("OPAIRSHAREFWADDBA: vdev=%u mac=%pM tid=%u buf=%u he=%u status=%u\n",
 +				id, t->mac, addba_tids[ti], ba_win, t->he_active, ba_st);
++			if (QDF_IS_STATUS_SUCCESS(ba_st))
++				opairshare_ba_note_host_addba(id, t->mac, addba_tids[ti],
++							      OPAIRSHARE_BA_SRC_ASSOC);
 +		}
 +	}
 +}
@@ -7344,10 +7822,21 @@ index 0000000..77bc587
 +			    opairshare_targets[s].created &&
 +			    opairshare_targets[s].mapped &&
 +			    !opairshare_targets[s].deleting) {
-+				ether_addr_copy(macs[count], opairshare_targets[s].mac);
++				struct opairshare_target_peer *t = &opairshare_targets[s];
++
++				ether_addr_copy(macs[count], t->mac);
 +				slots[count] = s;
-+				he_flags[count] = opairshare_targets[s].he_active;
++				he_flags[count] = t->he_active;
 +				count++;
++				/* Armed here, before the DELBA, not only after the
++				 * ADDBA: the TID is torn down for the ~12 ms between
++				 * them, and the auto-reneg must not land in that gap.
++				 * The note after the ADDBA restarts the clocks.
++				 */
++				t->last_ba_reneg_jiffies = jiffies;
++				t->ba_wait_tids |= BIT(tid);
++				t->ba_wait_src = OPAIRSHARE_BA_SRC_TRIGGER;
++				t->ba_wait_jiffies = jiffies;
 +			}
 +		}
 +	}
@@ -7375,6 +7864,9 @@ index 0000000..77bc587
 +		st = wmi_unified_addba_send_cmd_send(wma->wmi_handle, macs[i], &addba);
 +		pr_info("OPAIRSHAREFWADDBA: vdev=%u slot=%u mac=%pM tid=%u buf=%u he=%u status=%u\n",
 +			id, slots[i], macs[i], tid, ba_win, he_flags[i], st);
++		if (QDF_IS_STATUS_SUCCESS(st))
++			opairshare_ba_note_host_addba(id, macs[i], tid,
++						      OPAIRSHARE_BA_SRC_TRIGGER);
 +	}
 +	return QDF_IS_STATUS_ERROR(st) ? -EIO : 0;
 +}
@@ -7613,7 +8105,12 @@ index 0000000..77bc587
 +		add_st = wmi_unified_addba_send_cmd_send(
 +			wma->wmi_handle, mac, &addba);
 +		atomic64_inc(&opairshare_ba_auto_reneg_count);
-+		pr_info("OPAIRSHAREBARENEG: vdev=%u slot=%u mac=%pM tid=%u buf=%u he=%u delba=%u addba=%u\n",
++		if (QDF_IS_STATUS_SUCCESS(add_st))
++			opairshare_ba_note_host_addba(id, mac, tid, OPAIRSHARE_BA_SRC_RENEG);
++		/* wmi_* only says "queued to firmware"; the outcome follows as
++		 * OPAIRSHAREBARESULT src=reneg when the completion event arrives.
++		 */
++		pr_info("OPAIRSHAREBARENEG: vdev=%u slot=%u mac=%pM tid=%u buf=%u he=%u wmi_delba=%u wmi_addba=%u result=pending\n",
 +			id, slot, mac, tid, ba_win, he_active, del_st, add_st);
 +	}
 +}
@@ -7638,9 +8135,22 @@ index 0000000..77bc587
 +				continue;
 +			if (t->last_ba_reneg_jiffies &&
 +			    time_before(now, t->last_ba_reneg_jiffies +
-+					msecs_to_jiffies(10000)))
++					msecs_to_jiffies(OPAIRSHARE_BA_RENEG_COOLDOWN_MS)))
++				break;
++			/* An ADDBA of ours for this TID is still in flight: the
++			 * single-MSDU streak is the gap before it completes.
++			 */
++			if ((t->ba_wait_tids & BIT(tid)) &&
++			    time_before(now, t->ba_wait_jiffies +
++					msecs_to_jiffies(OPAIRSHARE_BA_WAIT_MS)))
 +				break;
 +			t->last_ba_reneg_jiffies = now;
++			/* Set before the work runs, so a completion that beats the
++			 * note in the work still finds its bit and clears it.
++			 */
++			t->ba_wait_tids |= BIT(tid);
++			t->ba_wait_src = OPAIRSHARE_BA_SRC_RENEG;
++			t->ba_wait_jiffies = now;
 +			opairshare_ba_reneg_vdev = opairshare_target_id;
 +			opairshare_ba_reneg_tid = tid;
 +			opairshare_ba_reneg_slot = i;
@@ -8576,10 +9086,10 @@ index 0000000..4eb2ca4
 +module_param_cb(opairshare_native_rx_stats, &opairshare_native_rx_ops, NULL, 0444);
 diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_pas_mgmt.h b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_pas_mgmt.h
 new file mode 100644
-index 0000000..69cedab
+index 0000000..ed3b6ca
 --- /dev/null
 +++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_pas_mgmt.h
-@@ -0,0 +1,2225 @@
+@@ -0,0 +1,2255 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Included only by wma_data.c, after the native wma_tx_packet definition. */
 +#ifdef DRIVER_PASSTHRU_MODE
@@ -9082,6 +9592,16 @@ index 0000000..69cedab
 +static unsigned int passthru_awdl_lowmark = 16;
 +module_param(passthru_awdl_lowmark, uint, 0644);
 +MODULE_PARM_DESC(passthru_awdl_lowmark, "Pending level at or below which a paused queue is woken");
++/* Diagnostic, for a queue-cap experiment without another build: 1 = do not
++ * skb_orphan() a frame the DP fast path dispatches in place, so it stays
++ * charged to the sending socket until its TX completion frees it and the
++ * socket's SO_SNDBUF bounds the frames in firmware (dp_tx=1 already hands
++ * DP un-orphaned skbs). 0 = orphan at dispatch, as this path always did.
++ */
++static bool passthru_awdl_keep_owner;
++module_param(passthru_awdl_keep_owner, bool, 0644);
++MODULE_PARM_DESC(passthru_awdl_keep_owner,
++	"Diagnostic: keep DP-dispatched frames charged to the sending socket until TX completion (default 0)");
 +static atomic64_t opairshare_bridge_retried = ATOMIC64_INIT(0);
 +static atomic64_t opairshare_bridge_retry_gaveup = ATOMIC64_INIT(0);
 +module_param_cb(opairshare_bridge_retried, &opairshare_bridge_count_ops, &opairshare_bridge_retried, 0444);
@@ -9997,8 +10517,16 @@ index 0000000..69cedab
 +
 +				if (!skb_copy_bits(item->skb, item->radiotap_len, hdr26, sizeof(hdr26)) &&
 +				    hdr26[0] == 0x88 && hdr26[1] == 0 && !(hdr26[4] & 1)) {
-+					bool dp_ready = opairshare_awdl_target_dp_ready(id, hdr26 + 4);
++					bool tcp_stale;
++					bool dp_ready = opairshare_awdl_target_dp_ready(id, hdr26 + 4,
++											&tcp_stale);
 +
++					/* Ready peers skip target_learn below; keep their
++					 * slot's TCP time here (see dp_ready).
++					 */
++					if (unlikely(tcp_stale))
++						opairshare_target_note_dp_tcp(id, hdr26 + 4, item->skb,
++									      item->radiotap_len + 26);
 +					if (unlikely(!dp_ready)) {
 +						if (bh_off) {
 +							local_bh_enable();
@@ -10007,7 +10535,8 @@ index 0000000..69cedab
 +						opairshare_target_learn(wma, item, id, hdr26 + 4);
 +						if (opairshare_target_ensure(wma, item->vdev, id, hdr26 + 4))
 +							goto drop;
-+						dp_ready = opairshare_awdl_target_dp_ready(id, hdr26 + 4);
++						dp_ready = opairshare_awdl_target_dp_ready(id, hdr26 + 4,
++											   NULL);
 +						if (!dp_ready)
 +							opairshare_awdl_target_touch(id, hdr26 + 4);
 +					}
@@ -10037,7 +10566,8 @@ index 0000000..69cedab
 +							if (READ_ONCE(passthru_awdl_ack_policy))
 +								mac[24] = (mac[24] & 0x9f) |
 +									((READ_ONCE(passthru_awdl_ack_policy) & 0x3) << 5);
-+							skb_orphan(skb);
++							if (!READ_ONCE(passthru_awdl_keep_owner))
++								skb_orphan(skb);
 +							memset(skb->cb, 0, sizeof(skb->cb));
 +							item->skb = NULL;
 +							if (!bh_off) {
@@ -10181,7 +10711,7 @@ index 0000000..69cedab
 +		}
 +		if (READ_ONCE(passthru_awdl_dp_tx) == 2 &&
 +		    data[0] == 0x88 && data[1] == 0 && !(data[4] & 1) &&
-+		    opairshare_awdl_target_dp_ready(id, data + 4)) {
++		    opairshare_awdl_target_dp_ready(id, data + 4, NULL)) {
 +			extern qdf_nbuf_t dp_tx_send_passthru(
 +				struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
 +				qdf_nbuf_t nbuf);
@@ -10452,10 +10982,20 @@ index 0000000..69cedab
 +		 * Management frames, multicast, and the initial peer-learning
 +		 * frame stay on the WMI bridge.
 +		 */
-+		if (READ_ONCE(passthru_awdl_dp_tx) == 1 && trace_eligible && vdev &&
-+		    opairshare_awdl_target_dp_ready(wlan_vdev_get_id(vdev),
-+						    seqhdr + 4))
-+			return false;
++		if (READ_ONCE(passthru_awdl_dp_tx) == 1 && trace_eligible && vdev) {
++			u8 vid = wlan_vdev_get_id(vdev);
++			bool tcp_stale;
++
++			if (opairshare_awdl_target_dp_ready(vid, seqhdr + 4, &tcp_stale)) {
++				/* Mode 1 hands the frame to native DP and never
++				 * reaches target_learn either (see dp_ready).
++				 */
++				if (unlikely(tcp_stale))
++					opairshare_target_note_dp_tcp(vid, seqhdr + 4, skb,
++								      rtlen + 26);
++				return false;
++			}
++		}
 +	}
 +	memset(&nm, 0, sizeof(nm));
 +	if (have_hdr && (READ_ONCE(passthru_awdl_amsdu) || READ_ONCE(passthru_awdl_ackfilter)))
@@ -10823,7 +11363,7 @@ index 63e0464..0d53a4e 100644
  		wma_remove_beacon_filter(wma, &intr->beacon_filter);
  	if (wma_is_vdev_in_ap_mode(wma, vdev_id)) {
 diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_utils.c b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_utils.c
-index e130792..3611624 100644
+index e130792..061a57f 100644
 --- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_utils.c
 +++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_utils.c
 @@ -74,6 +74,8 @@
@@ -10835,10 +11375,16 @@ index e130792..3611624 100644
  
  /* MCS Based rate table */
  /* HT MCS parameters with Nss = 1 */
-@@ -2792,6 +2794,26 @@ static inline int wma_peer_ps_evt_handler(void *handle, u_int8_t *event,
+@@ -2792,6 +2794,38 @@ static inline int wma_peer_ps_evt_handler(void *handle, u_int8_t *event,
   *
   * Return: none
   */
++#ifdef DRIVER_PASSTHRU_MODE
++/* Defined in wma_opairshare_awdl_target.h, which only exists in this mode. */
++void opairshare_awdl_tx_addba_complete(uint8_t vdev_id, const uint8_t *mac,
++				       uint8_t tid, uint32_t status);
++#endif
++
 +static int opairshare_tx_addba_complete_event_handler(void *handle,
 +						      uint8_t *event,
 +						      uint32_t len)
@@ -10856,13 +11402,19 @@ index e130792..3611624 100644
 +	WMI_MAC_ADDR_TO_CHAR_ARRAY(&ev->peer_macaddr, mac);
 +	pr_info("OPAIRSHARETXADDBACOMP: vdev=%u mac=%pM tid=%u status=%u\n",
 +		ev->vdev_id, mac, ev->tid, ev->status);
++#ifdef DRIVER_PASSTHRU_MODE
++	/* Clears the auto-reneg's in-flight hold for this TID (target.h). */
++	if (ev->tid <= 7 && ev->vdev_id <= 0xff)
++		opairshare_awdl_tx_addba_complete((uint8_t)ev->vdev_id, mac,
++						  (uint8_t)ev->tid, ev->status);
++#endif
 +	return 0;
 +}
 +
  void wma_register_ll_stats_event_handler(tp_wma_handle wma_handle)
  {
  	if (wma_validate_handle(wma_handle))
-@@ -2821,6 +2843,10 @@ void wma_register_ll_stats_event_handler(tp_wma_handle wma_handle)
+@@ -2821,6 +2855,10 @@ void wma_register_ll_stats_event_handler(tp_wma_handle wma_handle)
  					   wmi_report_stats_event_id,
  					   wma_ll_stats_evt_handler,
  					   WMA_RX_WORK_CTX);
@@ -10873,7 +11425,7 @@ index e130792..3611624 100644
  
  }
  
-@@ -4951,6 +4977,160 @@ QDF_STATUS wma_mon_mlme_vdev_start_continue(struct vdev_mlme_obj *vdev_mlme,
+@@ -4951,6 +4989,160 @@ QDF_STATUS wma_mon_mlme_vdev_start_continue(struct vdev_mlme_obj *vdev_mlme,
  }
  #endif /* QCA_SUPPORT_CP_STATS */
  
@@ -11034,7 +11586,7 @@ index e130792..3611624 100644
  QDF_STATUS wma_mon_mlme_vdev_up_send(struct vdev_mlme_obj *vdev_mlme,
  				     uint16_t data_len, void *data)
  {
-@@ -4958,17 +5138,72 @@ QDF_STATUS wma_mon_mlme_vdev_up_send(struct vdev_mlme_obj *vdev_mlme,
+@@ -4958,17 +5150,72 @@ QDF_STATUS wma_mon_mlme_vdev_up_send(struct vdev_mlme_obj *vdev_mlme,
  	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
  	QDF_STATUS status;
  	struct wma_txrx_node *iface;
@@ -11109,7 +11661,7 @@ index e130792..3611624 100644
  
  	return status;
  }
-@@ -5015,6 +5250,18 @@ QDF_STATUS wma_mon_mlme_vdev_down_send(struct vdev_mlme_obj *vdev_mlme,
+@@ -5015,6 +5262,18 @@ QDF_STATUS wma_mon_mlme_vdev_down_send(struct vdev_mlme_obj *vdev_mlme,
  	if (QDF_IS_STATUS_ERROR(status))
  		wma_err("Failed to send vdev down cmd: vdev %d", vdev_id);
  
