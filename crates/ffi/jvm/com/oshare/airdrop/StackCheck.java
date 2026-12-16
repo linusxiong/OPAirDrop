@@ -406,6 +406,47 @@ public final class StackCheck {
         check("an interface mismatch notice", abi.notice().contains("驱动接口对不上"), abi.notice());
         check("a KMI change is a kernel mismatch", "kernel-mismatch".equals(kmi.unsupportedKind()),
                 kmi.unsupportedKind());
+        check("an interface mismatch never says the phone is not SM8850",
+                !abi.subtitle().contains("SM8850") && !abi.notice().contains("SM8850"), abi.subtitle());
+
+        // Only packs built for another model, and none could be confirmed: not a mismatch,
+        // not an unsupported SoC.
+        StackState.State unverified = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=21 stage=preflight detail=driver interface unverified:"
+                        + " op15-kmi6: no factory module to compare with; op15-kmi6a17: no awdld to check it",
+                "a1b2c3d4");
+        check("an unverified compat pack is its own kind", "interface-unverified".equals(unverified.unsupportedKind()),
+                unverified.unsupportedKind());
+        check("unverified says nothing was installed and Wi-Fi untouched",
+                unverified.subtitle().contains("没有安装") && unverified.subtitle().contains("Wi-Fi 没有被改动"),
+                unverified.subtitle());
+        check("unverified never says the phone is not SM8850", !unverified.subtitle().contains("SM8850"),
+                unverified.subtitle());
+
+        // The Find X9 Ultra / ColorOS 17 15T reports of 2026-12-16: an SM8850 phone whose kernel
+        // generation has no pack is told so, not that it is not SM8850.
+        StackState.State noPack = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=22 stage=preflight detail=no driver pack for this phone:"
+                        + " board=canoe soc=SM8850 model=PLZ110"
+                        + " kernel=6.12.69-android16-6-g5fd39602326e-ab16372235-4k (packs: canoe op15-kmi5 )",
+                "a1b2c3d4");
+        check("an SM8850 phone without a pack hears about its kernel",
+                noPack.subtitle().contains("6.12-android16-6") && noPack.subtitle().contains("还没有适配"),
+                noPack.subtitle());
+        check("an SM8850 phone without a pack is not told it is unsupported hardware",
+                !noPack.subtitle().contains("目前仅支持"), noPack.subtitle());
+        check("its notice names the kernel too", noPack.notice().contains("6.12-android16-6"), noPack.notice());
+        StackState.State otherSoc = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=22 stage=preflight detail=no driver pack for this phone:"
+                        + " board=sun soc=SM8750 model=PJZ110 kernel=6.6.66-android15-8-gabc-4k (packs: canoe )",
+                "a1b2c3d4");
+        check("another SoC still hears that only SM8850 is supported",
+                otherSoc.subtitle().contains("SM8850"), otherSoc.subtitle());
+        StackState.State wcn7750 = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=22 stage=preflight detail=unsupported Wi-Fi driver loaded"
+                        + " (expected qca_cld3_peach_v2; loaded=qca_cld3_wcn7750)",
+                "a1b2c3d4");
+        check("a WCN7750 phone is told its chip", wcn7750.notice().contains("WCN7750"), wcn7750.notice());
 
         StackState.State conflict = StackState.parse(
                 "stack failed boot=a1b2c3d4 rc=24 stage=preflight"

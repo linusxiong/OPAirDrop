@@ -96,6 +96,14 @@ public final class BootDriverJob extends JobService {
                 Log.i(TAG, "boot-driver| boot_id unchanged but awdltun0 absent (soft reboot or dead daemon); running fast recovery");
             }
 
+            // 只有为别的机型编的兼容包、又还没在当前内核与系统版本上手动装成功过：开机什么都不做
+            // （开机模块的守卫同样如此），等人手动装一次。
+            if (!KernelPayload.autoloadAllowedForDevice(app)) {
+                Log.i(TAG, "boot-driver| skipped: no driver pack for this model, and no compat pack"
+                        + " installed by hand on this kernel and system build yet");
+                return;
+            }
+
             // 加急任务会立即拉起；若开机尚不足 60 秒，先短暂让出 3 秒避开解锁初期原厂 Wi-Fi 初始化竞态。
             if (android.os.SystemClock.elapsedRealtime() < 60_000L) {
                 try {
@@ -113,7 +121,7 @@ public final class BootDriverJob extends JobService {
             String name = readPeerName(app);
             Log.i(TAG, "boot-driver| starting DriverSetup.boot name="
                     + (name.isEmpty() ? "<system>" : name));
-            DriverSetup.Result result = DriverSetup.boot(app, name);
+            DriverSetup.Result result = DriverSetup.bootAutoload(app, name);
             Log.i(TAG, "boot-driver| finished code=" + result.code()
                     + " subtitle=" + result.subtitle());
             if (result.code() == 0 && result.state().up()) {

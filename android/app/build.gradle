@@ -267,7 +267,7 @@ def stageKernelAssets = tasks.register('stageKernelAssets') {
                     "see docs/DRIVER-PACKS.md for the layout")
         }
         Set<String> seenIds = []
-        List<String> index = ['# id\tboards\tsoc_models\tkernel_glob\tfactory_wonder\tqca\twonder\tprovider\tmac80211\tqca_params\ttitle\tmodels']
+        List<String> index = ['# id\tboards\tsoc_models\tkernel_glob\tfactory_wonder\tqca\twonder\tprovider\tmac80211\tqca_params\ttitle\tmodels\tdriver_version']
         packs.each { pack ->
             def json = pack.json
             String id = pack.id
@@ -316,17 +316,23 @@ def stageKernelAssets = tasks.register('stageKernelAssets') {
             String boards = (json.match?.board ?: []).join(' ')
             String socs = (json.match?.soc_model ?: []).join(' ')
             String kernelGlob = (json.match?.kernel ?: '') as String
-            // Optional: exact `ro.product.model` values. The 15 and 15T share board, SoC and
-            // chip but not their vendor Wi-Fi modules, so a pack built for one must not be
-            // tried on the other.
+            // Optional: the `ro.product.model` values the pack was built for. A preference,
+            // not a gate: a pack is still a ("compat") candidate on another model of the same
+            // board and kernel, after the phone's own modules confirm it (docs/DRIVER-PACKS.md).
             String models = (json.match?.model ?: []).join(' ')
+            // Optional: the qcacld version the pack's qca was built from (`5.2.1.144V`). Among
+            // compat packs, one with the factory driver's version is tried first.
+            String driverVersion = (json.driver_version ?: '') as String
+            if (driverVersion && !(driverVersion ==~ /[0-9][0-9A-Za-z._-]*/)) {
+                throw new GradleException("pack ${id}: driver_version '${driverVersion}' must look like 5.2.1.144V")
+            }
             String factoryWonder = (json.factory_wonder ?: 'none') as String
             String qcaParams = (json.qca_params ?: '') as String
             String title = (json.title ?: id) as String
             if (!(factoryWonder in ['none', 'replace', 'auto'])) {
                 throw new GradleException("pack ${id}: factory_wonder must be 'none', 'replace' or 'auto'")
             }
-            [boards, socs, kernelGlob, models, qcaParams, title].each { String v ->
+            [boards, socs, kernelGlob, models, qcaParams, title, driverVersion].each { String v ->
                 if (v.contains("'") || v.contains('\t') || v.contains('\n')) {
                     throw new GradleException("pack ${id}: quotes, tabs and newlines are not allowed in pack fields")
                 }
@@ -344,9 +350,11 @@ def stageKernelAssets = tasks.register('stageKernelAssets') {
                     "PACK_KO_MAC='${staged.mac80211 ?: ''}'",
                     "PACK_FACTORY_WONDER='${factoryWonder}'",
                     "PACK_QCA_PARAMS='${qcaParams}'",
+                    "PACK_DRIVER_VERSION='${driverVersion}'",
             ].join('\n') + '\n'
             index << [id, boards, socs, kernelGlob, factoryWonder, staged.qca, staged.wonder,
-                      staged.provider ?: '', staged.mac80211 ?: '', qcaParams, title, models].join('\t')
+                      staged.provider ?: '', staged.mac80211 ?: '', qcaParams, title, models,
+                      driverVersion].join('\t')
             logger.lifecycle("driver pack ${id}: ${staged.values().join(', ')}")
         }
         new File(dir, 'packs.tsv').text = index.join('\n') + '\n'

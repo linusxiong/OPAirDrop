@@ -255,6 +255,20 @@ public final class DriverSetup {
      * for the phone. Only one runs at a time; see {@link #RUNNING}.
      */
     public static Result boot(Context context, String name) {
+        return boot(context, name, false);
+    }
+
+    /**
+     * {@link #boot} for the boot autoload (the job after {@code BOOT_COMPLETED}), not a person
+     * pressing install: the script then takes a pack built for another model only if it has
+     * already been installed by hand on this kernel and system build ({@code BOOT_AUTOLOAD=1},
+     * see {@code compat_verified} in {@code awdl-stack.sh}).
+     */
+    public static Result bootAutoload(Context context, String name) {
+        return boot(context, name, true);
+    }
+
+    private static Result boot(Context context, String name, boolean autoload) {
         if (!RUNNING.compareAndSet(false, true)) {
             return new Result(-1, new ArrayList<>(), StackState.read(context.getFilesDir()),
                     L10n.tr("正在装驱动，这一次要先跑完", "正在安裝驅動，請等待目前作業完成", "Driver installation is already running; please wait", "ドライバをインストール中です。完了までお待ちください", "드라이버 설치가 진행 중입니다. 완료될 때까지 기다려 주세요"));
@@ -276,7 +290,10 @@ public final class DriverSetup {
                 return new Result(-1, new ArrayList<>(), StackState.read(context.getFilesDir()),
                         L10n.fmt("解包失败：%s", "解壓失敗：%s", "Unpack failed: %s", "展開に失敗しました：%s", "압축 해제 실패: %s", detail));
             }
-            Result result = run("boot " + quote(name), context);
+            Result result = autoload
+                    ? exec(commandWithEnv(dir(context).getAbsolutePath(), "boot " + quote(name), "BOOT_AUTOLOAD=1 "),
+                            context, "driver")
+                    : run("boot " + quote(name), context);
             answered = result.code() != STILL_RUNNING;
             if (result.code() == 0) {
                 AwdlPower.onBooted();
@@ -640,12 +657,18 @@ public final class DriverSetup {
     }
 
     public static String command(String payload, String arguments) {
+        return commandWithEnv(payload, arguments, "");
+    }
+
+    /** {@code env} is a prefix of {@code NAME=value } assignments for the script, or empty. */
+    static String commandWithEnv(String payload, String arguments, String env) {
         StringBuilder sb = new StringBuilder();
         sb.append("D=").append(quote(payload)).append("\n");
         sb.append("mkdir -p \"$D\" || exit 90\n");
         sb.append(legacyMigrateSnippet(true));
         sb.append("chmod 755 \"$D/awdl-stack.sh\" \"$D/wonder-ven\" \"$D/awdld\" || exit 92\n");
-        sb.append("BASE=\"$D\" exec sh \"$D/awdl-stack.sh\" ").append(arguments).append("\n");
+        sb.append("BASE=\"$D\" ").append(env).append("exec sh \"$D/awdl-stack.sh\" ")
+                .append(arguments).append("\n");
         return sb.toString();
     }
 

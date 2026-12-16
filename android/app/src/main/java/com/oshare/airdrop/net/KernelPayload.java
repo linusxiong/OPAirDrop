@@ -24,9 +24,11 @@ import java.util.regex.Pattern;
  * <p>每个包对应仓库里的 {@code kernel/packs/<id>/pack.json}，构建时由 {@code stageKernelAssets}
  * 生成两份描述：给 {@code awdl-stack.sh} 的 {@code assets/kernel/pack-<id>.env}，和给这里的
  * {@code assets/kernel/packs.tsv}（每包一行）。两边读的是同一份 JSON，挑包规则也相同：
- * 平台名（{@code ro.board.platform}）或 SoC 型号（{@code ro.soc.model}）命中其一，内核版本
- * 匹配包里的 glob，包里写了机型（{@code ro.product.model}）时机型也要在列，取按 id 排序后的
- * 第一个。详见 {@code docs/DRIVER-PACKS.md}。
+ * 平台名（{@code ro.board.platform}）或 SoC 型号（{@code ro.soc.model}）命中其一、内核版本
+ * 匹配包里的 glob，就是候选。机型（{@code ro.product.model}）只决定先后：写了本机机型的包
+ * （{@link Tier#NAMED}）在前，其余（{@link Tier#COMPAT}，为别的机型编的）在后；兼容包里与原厂
+ * 驱动同一 qcacld 版本的在前，其余按 id。兼容包要脚本预检时 {@code awdld modcheck} 明确说合用
+ * 才装，开机自动加载还要求同一内核、同一系统版本上手动装成功过。详见 {@code docs/DRIVER-PACKS.md}。
  *
  * <p>新机型只需加一个包目录，不改这里的代码。
  */
@@ -37,6 +39,14 @@ public final class KernelPayload {
     private static volatile List<Pack> bundled;
 
     private KernelPayload() {}
+
+    /** 包与本机机型的关系。 */
+    public enum Tier {
+        /** 包里写了本机机型：为这台机器编的。 */
+        NAMED,
+        /** 平台与内核对得上，却是为别的机型编的：要原厂模块逐个接口比对通过才装。 */
+        COMPAT
+    }
 
     /** {@code packs.tsv} 的一行。 */
     public static final class Pack {
@@ -54,8 +64,10 @@ public final class KernelPayload {
         public final String provider;
         public final String mac80211;
         public final String title;
-        /** 限定的机型（{@code ro.product.model}）；空表示不限。 */
+        /** 为哪些机型（{@code ro.product.model}）编的；只决定先后，不拦人。 */
         public final List<String> models;
+        /** 包里 qca 的 qcacld 版本（如 {@code 5.2.1.144V}）；可选，空表示没写。 */
+        public final String driverVersion;
 
         Pack(String id, List<String> boards, List<String> socModels, String kernelGlob,
                 String factoryWonder, String qca, String wonder, String provider,
@@ -67,6 +79,13 @@ public final class KernelPayload {
         Pack(String id, List<String> boards, List<String> socModels, String kernelGlob,
                 String factoryWonder, String qca, String wonder, String provider,
                 String mac80211, String title, List<String> models) {
+            this(id, boards, socModels, kernelGlob, factoryWonder, qca, wonder, provider,
+                    mac80211, title, models, "");
+        }
+
+        Pack(String id, List<String> boards, List<String> socModels, String kernelGlob,
+                String factoryWonder, String qca, String wonder, String provider,
+                String mac80211, String title, List<String> models, String driverVersion) {
             this.id = id;
             this.boards = boards;
             this.socModels = socModels;
@@ -78,6 +97,7 @@ public final class KernelPayload {
             this.mac80211 = mac80211;
             this.title = title;
             this.models = models;
+            this.driverVersion = driverVersion == null ? "" : driverVersion;
         }
 
         /** 本包要解到手机上的模块文件名。 */
@@ -120,20 +140,31 @@ public final class KernelPayload {
         }
 
         /**
-         * 机型是否在包的名单里（不分大小写）；包没写机型则不限。15 和 15T 平台、芯片都一样，
-         * 原厂 Wi-Fi 模块却不同，为一台编的驱动不能拿去另一台试。
+         * 包是否写了这个机型（不分大小写，整串相等）。没写机型的包对谁都不算写了。
+         * 15 和 15T 平台、芯片都一样，原厂 Wi-Fi 模块却不同：没写本机的包只能当兼容包试。
          */
-        public boolean modelMatches(String model) {
-            if (models.isEmpty()) {
-                return true;
-            }
+        public boolean namesModel(String model) {
             String m = norm(model);
-            for (String allowed : models) {
-                if (!m.isEmpty() && norm(allowed).equals(m)) {
+            if (m.isEmpty()) {
+                return false;
+            }
+            for (String named : models) {
+                if (norm(named).equals(m)) {
                     return true;
                 }
             }
             return false;
+        }
+
+        /** 本包对这个机型是哪一档。 */
+        public Tier tierFor(String model) {
+            return namesModel(model) ? Tier.NAMED : Tier.COMPAT;
+        }
+
+        /** 包的 qcacld 版本是否就是 {@code version}（不分大小写）；任一方未知则否。 */
+        boolean driverVersionIs(String version) {
+            String v = norm(version);
+            return !v.isEmpty() && norm(driverVersion).equals(v);
         }
 
         /** 给用户看的平台描述，例如 {@code SM8850 / canoe}。 */
@@ -161,60 +192,230 @@ public final class KernelPayload {
             out.add(new Pack(f[0], words(f[1]), words(f[2]), f[3].trim(),
                     f[4].trim().isEmpty() ? "none" : f[4].trim(), f[5].trim(), f[6].trim(),
                     f[7].trim(), f[8].trim(), f[10].trim(),
-                    f.length > 11 ? words(f[11]) : Collections.emptyList()));
+                    f.length > 11 ? words(f[11]) : Collections.emptyList(),
+                    f.length > 12 ? f[12].trim() : ""));
         }
         return out;
     }
 
-    /** 第一个平台、机型与内核都匹配的包；没有则 {@code null}。 */
+    /** 第一个候选（见 {@link #candidates}）；没有则 {@code null}。 */
     static Pack select(List<Pack> packs, String platform, String socName, String socModel,
             String model, String uname) {
-        for (Pack p : packs) {
-            if (p.platformMatches(platform, socName, socModel) && p.modelMatches(model)
-                    && p.kernelMatches(uname)) {
-                return p;
-            }
-        }
-        return null;
+        List<Pack> all = candidates(packs, platform, socName, socModel, model, uname);
+        return all.isEmpty() ? null : all.get(0);
     }
 
-    /**
-     * 平台、机型与内核都匹配的全部包，按 id 顺序。同一机型、同一 KMI 代数也可能有几个包
-     * （一加 15 的 16.0.10.601 与 ColorOS 17 在一个 cfg80211 CRC 上不同），哪个合用要由
-     * {@code awdl-stack.sh} 预检时比对手机上已加载的原厂模块才知道，所以几个都要解到手机上。
-     */
-    static List<Pack> candidates(List<Pack> packs, String platform, String socName, String socModel,
-            String model, String uname) {
-        List<Pack> out = new ArrayList<>();
-        for (Pack p : packs) {
-            if (p.platformMatches(platform, socName, socModel) && p.modelMatches(model)
-                    && p.kernelMatches(uname)) {
-                out.add(p);
-            }
-        }
-        return out;
-    }
-
-    /** 不知道机型时：只有没限定机型的包能命中。 */
+    /** 不知道机型时：所有候选都是兼容包。 */
     static Pack select(List<Pack> packs, String platform, String socName, String socModel, String uname) {
         return select(packs, platform, socName, socModel, "", uname);
     }
 
-    /** 平台与机型匹配的包（不看内核），用于区分“平台不支持”与“平台支持但内核不对”。 */
+    /** 同下，不知道原厂驱动版本（App 读不到 /vendor_dlkm），兼容包按 id。 */
+    static List<Pack> candidates(List<Pack> packs, String platform, String socName, String socModel,
+            String model, String uname) {
+        return candidates(packs, platform, socName, socModel, model, uname, "");
+    }
+
+    /**
+     * 平台与内核都匹配的全部包，按脚本 {@code matching_packs} 的顺序：写了本机机型的在前；
+     * 其余兼容包里，qcacld 版本与原厂驱动（{@code factoryDriverVersion}，未知时传空串）相同的
+     * 在前；同档内按 id。同一机型、同一 KMI 代数也可能有几个包（一加 15 的 16.0.10.601 与
+     * ColorOS 17 在一个 cfg80211 CRC 上不同），哪个合用要由 {@code awdl-stack.sh} 预检时比对
+     * 手机上已加载的原厂模块才知道，所以几个都要解到手机上。
+     */
+    static List<Pack> candidates(List<Pack> packs, String platform, String socName, String socModel,
+            String model, String uname, String factoryDriverVersion) {
+        List<Pack> named = new ArrayList<>();
+        List<Pack> sameVersion = new ArrayList<>();
+        List<Pack> others = new ArrayList<>();
+        for (Pack p : sortedById(packs)) {
+            if (!p.platformMatches(platform, socName, socModel) || !p.kernelMatches(uname)) {
+                continue;
+            }
+            if (p.namesModel(model)) {
+                named.add(p);
+            } else if (p.driverVersionIs(factoryDriverVersion)) {
+                sameVersion.add(p);
+            } else {
+                others.add(p);
+            }
+        }
+        named.addAll(sameVersion);
+        named.addAll(others);
+        return named;
+    }
+
+    /** 平台匹配的包（不看内核与机型），用于区分“平台不支持”与“平台支持但内核没有包”。 */
     static List<Pack> platformCandidates(List<Pack> packs, String platform, String socName,
-            String socModel, String model) {
+            String socModel) {
         List<Pack> out = new ArrayList<>();
-        for (Pack p : packs) {
-            if (p.platformMatches(platform, socName, socModel) && p.modelMatches(model)) {
+        for (Pack p : sortedById(packs)) {
+            if (p.platformMatches(platform, socName, socModel)) {
                 out.add(p);
             }
         }
         return out;
     }
 
-    /** 不知道机型时：只有没限定机型的包算候选。 */
-    static List<Pack> platformCandidates(List<Pack> packs, String platform, String socName, String socModel) {
-        return platformCandidates(packs, platform, socName, socModel, "");
+    private static List<Pack> sortedById(List<Pack> packs) {
+        List<Pack> out = new ArrayList<>(packs);
+        out.sort((a, b) -> a.id.compareTo(b.id));
+        return out;
+    }
+
+    /** 本 APK 对这台机器的态度，首页「芯片」那一行据此说话。 */
+    public enum Support {
+        /** 没有哪个包是这个平台的：本版只适用于 SM8850。 */
+        OTHER_PLATFORM,
+        /** 平台对，这一代内核还没有包。 */
+        NO_PACK_FOR_KERNEL,
+        /** 有为本机机型编的包。 */
+        SUPPORTED,
+        /** 只有为别的机型编的包：可以试，安装前先和系统比对。 */
+        COMPAT
+    }
+
+    static Support support(List<Pack> packs, String platform, String socName, String socModel,
+            String model, String uname) {
+        if (platformCandidates(packs, platform, socName, socModel).isEmpty()) {
+            return Support.OTHER_PLATFORM;
+        }
+        List<Pack> all = candidates(packs, platform, socName, socModel, model, uname);
+        if (all.isEmpty()) {
+            return Support.NO_PACK_FOR_KERNEL;
+        }
+        return all.get(0).namesModel(model) ? Support.SUPPORTED : Support.COMPAT;
+    }
+
+    /** 本机的 {@link Support}；不调用 {@code su}。 */
+    public static Support supportForDevice(Context context) {
+        return support(bundled(context), systemProperty("ro.board.platform"),
+                systemProperty("ro.vendor.qti.soc_name"), Build.SOC_MODEL, Build.MODEL,
+                System.getProperty("os.version", ""));
+    }
+
+    /** 首页「芯片」那一行：胶囊文字、副标题，以及胶囊该用的颜色档。 */
+    public static final class ChipStatus {
+        /** 胶囊颜色档：{@code ok} 绿、{@code warn} 橙、{@code bad} 红。 */
+        public final String tone;
+        public final String pill;
+        public final String subtitle;
+
+        ChipStatus(String tone, String pill, String subtitle) {
+            this.tone = tone;
+            this.pill = pill;
+            this.subtitle = subtitle;
+        }
+    }
+
+    /**
+     * 四种情形各一句，五种语言（{@code L10n}）：不是 SM8850；是 SM8850 但这一代内核还没有包
+     * （报出内核）；有本机机型的包；只有兼容包（可以试，装前先比对）。{@code soc} 是
+     * {@link #socLabel()}，{@code uname} 是 {@code uname -r}。纯函数，单测直接覆盖。
+     */
+    public static ChipStatus chipStatus(Support support, String soc, String uname) {
+        String shown = soc == null || soc.isEmpty()
+                ? com.oshare.airdrop.L10n.tr("未知芯片", "未知晶片", "Unknown chip", "不明なチップ", "알 수 없는 칩")
+                : soc;
+        switch (support) {
+            case SUPPORTED:
+                return new ChipStatus("ok",
+                        com.oshare.airdrop.L10n.tr("支持", "支援", "Supported", "対応", "지원"),
+                        com.oshare.airdrop.L10n.fmt("%s · 随包驱动适用", "%s · 隨附驅動適用",
+                                "%s · bundled driver fits", "%s · 同梱ドライバ対応",
+                                "%s · 내장 드라이버 지원", shown));
+            case COMPAT:
+                return new ChipStatus("warn",
+                        com.oshare.airdrop.L10n.tr("可尝试", "可嘗試", "Can try", "試用可", "시도 가능"),
+                        com.oshare.airdrop.L10n.fmt(
+                                "%s · 本机型未实测，安装前会先和系统逐项比对",
+                                "%s · 本機型未實測，安裝前會先與系統逐項比對",
+                                "%s · untested on this model; checked against the system before installing",
+                                "%s · この機種は未検証。導入前にシステムと照合します",
+                                "%s · 이 기종은 미검증, 설치 전에 시스템과 대조합니다", shown));
+            case NO_PACK_FOR_KERNEL:
+                return new ChipStatus("bad",
+                        com.oshare.airdrop.L10n.tr("暂不支持", "暫不支援", "Not yet", "未対応", "아직 미지원"),
+                        com.oshare.airdrop.L10n.fmt(
+                                "%s · 内核 %s 暂未适配",
+                                "%s · 核心 %s 尚未適配",
+                                "%s · kernel %s is not supported yet",
+                                "%s · カーネル %s は未対応です",
+                                "%s · 커널 %s 은(는) 아직 지원되지 않습니다",
+                                shown, kernelLabel(uname)));
+            case OTHER_PLATFORM:
+            default:
+                return new ChipStatus("bad",
+                        com.oshare.airdrop.L10n.tr("不支持", "不支援", "Unsupported", "非対応", "미지원"),
+                        com.oshare.airdrop.L10n.fmt("%s · 本版只适用于 SM8850", "%s · 本版只適用於 SM8850",
+                                "%s · this build is for SM8850 only", "%s · 本ビルドは SM8850 専用",
+                                "%s · 이 빌드는 SM8850 전용", shown));
+        }
+    }
+
+    /**
+     * 内核的短写法，只留决定能不能装的部分：{@code 6.12.69-android16-6-g5fd…-4k} →
+     * {@code 6.12-android16-6}。认不出时原样返回。
+     */
+    static String kernelLabel(String uname) {
+        String u = uname == null ? "" : uname.trim();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^(\\d+\\.\\d+)\\.\\d+-(android\\d+-\\d+)\\b.*").matcher(u);
+        return m.matches() ? m.group(1) + "-" + m.group(2) : (u.isEmpty() ? "?" : u);
+    }
+
+    /**
+     * 兼容包是否已在这台机器的当前内核与系统版本上手动装成功过（脚本的
+     * {@code compat_mark_verified} 写的 {@code files/compat-verified}，一行
+     * {@code pack=<id> kernel=<uname -r> build=<ro.build.fingerprint>}）。开机自动加载据此决定
+     * 兼容包能不能在开机时装。
+     */
+    static boolean compatVerified(String markerLine, String packId, String uname, String build) {
+        if (markerLine == null || packId == null || packId.isEmpty()) {
+            return false;
+        }
+        return markerLine.trim().equals(compatLine(packId, uname, build));
+    }
+
+    /**
+     * 开机自动加载能不能动手：候选里有写了本机机型的包，或者有一个兼容包已经手动装成功过
+     * （{@link #compatVerified}）。都没有时开机什么也不做，等人手动装一次。
+     */
+    static boolean autoloadAllowed(List<Pack> candidates, String model, String markerLine,
+            String uname, String build) {
+        for (Pack p : candidates) {
+            if (p.namesModel(model) || compatVerified(markerLine, p.id, uname, build)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 本机的 {@link #autoloadAllowed}；读 App 私有目录里脚本留的 {@code compat-verified}，不调用 {@code su}。 */
+    public static boolean autoloadAllowedForDevice(Context context) {
+        String marker = "";
+        java.io.File f = new java.io.File(context.getFilesDir(), "compat-verified");
+        if (f.isFile()) {
+            try (InputStream in = new java.io.FileInputStream(f)) {
+                marker = readAll(in).trim();
+            } catch (IOException ignored) {
+                marker = "";
+            }
+        }
+        return autoloadAllowed(candidatesForDevice(context), Build.MODEL, marker,
+                System.getProperty("os.version", ""), buildId());
+    }
+
+    /** 与脚本 {@code compat_line}、开机模块守卫同一写法。 */
+    static String compatLine(String packId, String uname, String build) {
+        return "pack=" + packId + " kernel=" + (uname == null ? "" : uname.trim())
+                + " build=" + (build == null ? "" : build.trim());
+    }
+
+    /** 本机的系统版本标识，与脚本相同：{@code ro.build.fingerprint}，取不到时 {@code ro.build.display.id}。 */
+    public static String buildId() {
+        String fp = systemProperty("ro.build.fingerprint").trim();
+        return fp.isEmpty() ? systemProperty("ro.build.display.id").trim() : fp;
     }
 
     /**
@@ -255,7 +456,7 @@ public final class KernelPayload {
         return packs;
     }
 
-    /** 本机该用的包；没有则 {@code null}。不调用 {@code su}。 */
+    /** 本机排第一的候选包；没有则 {@code null}。不调用 {@code su}。 */
     public static Pack forDevice(Context context) {
         return select(bundled(context), systemProperty("ro.board.platform"),
                 systemProperty("ro.vendor.qti.soc_name"), Build.SOC_MODEL, Build.MODEL,

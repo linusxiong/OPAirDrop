@@ -133,6 +133,17 @@ BASE=${BASE:-$SCRIPT_DIR}
 STATE=$BASE/state
 AWDL_IF=wonder0
 
+# Where the kernel's module list and symbol table are, and where the factory modules
+# live. Fixed on a phone; only a test that sources this file for its functions
+# (AWDL_STACK_LIB=1) may point them at fixtures.
+if [ "${AWDL_STACK_LIB:-}" != 1 ]; then
+    PROC_MODULES= PROC_KALLSYMS= STOCK_KO_DIRS= MODCHECK_REF_DIRS=
+fi
+PROC_MODULES=${PROC_MODULES:-/proc/modules}
+PROC_KALLSYMS=${PROC_KALLSYMS:-/proc/kallsyms}
+STOCK_KO_DIRS=${STOCK_KO_DIRS:-/vendor/lib/modules /vendor_dlkm/lib/modules /system/lib/modules /odm/lib/modules}
+MODCHECK_REF_DIRS=${MODCHECK_REF_DIRS:-/vendor_dlkm/lib/modules /vendor/lib/modules /system_dlkm/lib/modules /odm/lib/modules}
+
 # PHY class for the AWDL data frames.
 #
 # `passthru_awdl_phy` is not a diagnostic knob: it becomes
@@ -327,18 +338,23 @@ PCI=/sys/class/net
 # Which driver pack this phone takes (docs/DRIVER-PACKS.md).
 #
 # The app stages one `pack-<id>.env` per pack it carries, generated at build time from
-# `kernel/packs/<id>/pack.json`, next to that pack's modules. The first pack whose board
-# or SoC model, model list (when it has one) and kernel glob all match this phone wins;
-# `PACK=<id>` forces one.
+# `kernel/packs/<id>/pack.json`, next to that pack's modules. Every pack whose board or SoC
+# model and kernel glob match this phone is a candidate; `PACK=<id>` forces one.
 #
-#   sun   (SM8750: OnePlus 13 and siblings, kernel 6.6-android15): the factory image has
-#         no Wonder stack, so all four modules are ours -- provider, qca, a mac80211
-#         with minstrel compiled in, and wonder.
-#   canoe (SM8850: OnePlus 15T, kernel 6.12-android16): the factory image already ships
-#         Google's Wonder stack -- `wonder.ko` is loaded at boot, cnss2 creates the
-#         provider device from DT and mac80211 has minstrel. Only qca and wonder are
-#         swapped, and the factory `wonder` has to leave first (it owns the `wonder`
-#         wiphy and binds to the same provider): `PACK_FACTORY_WONDER=replace`.
+# The model list (`ro.product.model`) is a preference, not a gate. Packs that name this
+# phone's model come first ("named"); the others ("compat") follow -- within them, one
+# built from the same qcacld version as the factory driver first -- and id order decides
+# the rest. A compat pack was built for another phone (the 15 and 15T share board, SoC
+# and chip but not their factory Wi-Fi modules), so it is only taken after `awdld
+# modcheck` says yes and the factory driver is the WCN7851's (see `compat_refusal`), and
+# the boot autoload takes it only once it has been installed by hand on this kernel and
+# system build (`compat_verified`).
+#
+#   canoe and the op15-* packs (SM8850, kernel 6.12-android16): the factory image
+#         already ships Google's Wonder stack -- `wonder.ko` is loaded at boot, cnss2
+#         creates the provider device from DT and mac80211 has minstrel. Only qca and
+#         wonder are swapped, and the factory `wonder` has to leave first (it owns the
+#         `wonder` wiphy and binds to the same provider): `PACK_FACTORY_WONDER=replace`.
 #
 # With no pack env at all (modules pushed by hand next to this script) the SM8750 file
 # names are assumed, as before packs existed. `insmod` takes the module name from
@@ -353,37 +369,69 @@ pack_matches() {
         for _b in $PACK_BOARD; do [ "$_b" = "$PACK_HOST_BOARD" ] && _hit=1; done
         for _s in $PACK_SOC; do [ "$_s" = "$PACK_HOST_SOC" ] && _hit=1; done
         [ "$_hit" = 1 ] || exit 1
-        # A pack may name the models it was built for (`ro.product.model`): the 15 and
-        # 15T share board, SoC and chip but not their factory Wi-Fi modules.
-        if [ -n "${PACK_MODEL:-}" ]; then
-            _hit=0
-            _want=$(printf '%s' "$PACK_HOST_MODEL" | tr 'A-Z' 'a-z')
-            for _m in $PACK_MODEL; do
-                [ "$(printf '%s' "$_m" | tr 'A-Z' 'a-z')" = "$_want" ] && _hit=1
-            done
-            [ "$_hit" = 1 ] || exit 1
-        fi
         [ -n "$PACK_KERNEL" ] || exit 0
         # shellcheck disable=SC2254  # the glob comes from pack.json on purpose
         case "$PACK_HOST_KERNEL" in $PACK_KERNEL) exit 0 ;; esac
         exit 1
     )
 }
+# Whether a pack names this phone's model (case-insensitive, whole string). A pack forced
+# with `PACK=<id>` counts as named: whoever forces one has decided it fits.
+pack_names_model() {
+    (
+        PACK_MODEL=
+        # shellcheck disable=SC1090
+        . "$1" || exit 1
+        [ -z "${PACK:-}" ] || exit 0
+        _want=$(printf '%s' "$PACK_HOST_MODEL" | tr 'A-Z' 'a-z')
+        [ -n "$_want" ] || exit 1
+        for _m in $PACK_MODEL; do
+            [ "$(printf '%s' "$_m" | tr 'A-Z' 'a-z')" = "$_want" ] && exit 0
+        done
+        exit 1
+    )
+}
+# Whether a pack was built from qcacld version $2 (`driver_version` in pack.json).
+pack_driver_version_is() {
+    (
+        PACK_DRIVER_VERSION=
+        # shellcheck disable=SC1090
+        . "$1" || exit 1
+        [ -n "$PACK_DRIVER_VERSION" ] && [ -n "$2" ] || exit 1
+        [ "$(printf '%s' "$PACK_DRIVER_VERSION" | tr 'a-z' 'A-Z')" = "$(printf '%s' "$2" | tr 'a-z' 'A-Z')" ]
+    )
+}
 PACK_HOST_BOARD=$(getprop ro.board.platform 2>/dev/null || true)
 PACK_HOST_SOC=$(getprop ro.soc.model 2>/dev/null || true)
 PACK_HOST_MODEL=$(getprop ro.product.model 2>/dev/null || true)
 PACK_HOST_KERNEL=$(uname -r 2>/dev/null || true)
-# Every pack that matches this phone, in id order. Several can: the same model and
-# KMI generation can still differ in a vendor module's interface (the OnePlus 15's
-# 16.0.10.601 and its ColorOS 17 builds disagree on one cfg80211 CRC), and only
-# `select_pack_by_abi` can tell which build fits.
+# The factory qcacld version, once preflight has read it (`factory_driver_version`).
+# Empty means unknown, and then compat packs keep id order.
+FACTORY_DRV_VER=${FACTORY_DRV_VER:-}
+# Every pack that matches this phone: named ones first, then compat ones (those built
+# from the factory's qcacld version first), id order within each. Several can match:
+# the same model and KMI generation can still differ in a vendor module's interface (the
+# OnePlus 15's 16.0.10.601 and its ColorOS 17 builds disagree on one cfg80211 CRC), and
+# only `select_pack_by_abi` can tell which build fits.
 matching_packs() {
+    _mp_named= _mp_same= _mp_other=
     for _pack_env in "$BASE"/pack-*.env; do
-        [ -f "$_pack_env" ] && pack_matches "$_pack_env" && printf '%s\n' "$_pack_env"
+        [ -f "$_pack_env" ] && pack_matches "$_pack_env" || continue
+        if pack_names_model "$_pack_env"; then
+            _mp_named="$_mp_named $_pack_env"
+        elif pack_driver_version_is "$_pack_env" "$FACTORY_DRV_VER"; then
+            _mp_same="$_mp_same $_pack_env"
+        else
+            _mp_other="$_mp_other $_pack_env"
+        fi
+    done
+    for _pack_env in $_mp_named $_mp_same $_mp_other; do
+        printf '%s\n' "$_pack_env"
     done
 }
 use_pack() {
     PACK_MODEL=
+    PACK_DRIVER_VERSION=
     # shellcheck disable=SC1090
     . "$1"
     KO_QCA=$PACK_KO_QCA
@@ -442,8 +490,8 @@ replaces_factory_wonder() {
 # Wonder, hence the hook.
 provider_needed() {
     if [ -z "${PROVIDER_NEEDED:-}" ]; then
-        if head -n 1 /proc/kallsyms >/dev/null 2>&1; then
-            if grep -qw cnss_set_vendor_wonder_priv_data /proc/kallsyms 2>/dev/null; then
+        if head -n 1 "$PROC_KALLSYMS" >/dev/null 2>&1; then
+            if grep -qw cnss_set_vendor_wonder_priv_data "$PROC_KALLSYMS" 2>/dev/null; then
                 PROVIDER_NEEDED=0
             else
                 PROVIDER_NEEDED=1
@@ -463,7 +511,7 @@ boot_id() { cat /proc/sys/kernel/random/boot_id; }
 # was on": `files/stack-state` survives a reboot, so without a boot name a cold
 # phone shows the previous run's `daemon=` and calls itself ready.
 boot_short() { boot_id 2>/dev/null | cut -d- -f1 | grep . || echo unknown; }
-loaded() { grep -q "^$1 " /proc/modules; }
+loaded() { grep -q "^$1 " "$PROC_MODULES"; }
 # Ours vs the factory one: both are called `wonder`, only ours has `virtual_name`.
 # On sun there is no factory wonder, so this is the same as `loaded wonder`.
 our_wonder_loaded() { loaded wonder && [ -e /sys/module/wonder/parameters/virtual_name ]; }
@@ -791,7 +839,7 @@ find_stock_ko() {
             return 0
         fi
     fi
-    for _d in /vendor/lib/modules /vendor_dlkm/lib/modules /system/lib/modules /odm/lib/modules; do
+    for _d in $STOCK_KO_DIRS; do
         if [ -r "$_d/$_name" ]; then
             echo "$_d/$_name"
             return 0
@@ -894,7 +942,7 @@ preflight_check() {
         esac
     done
     if [ "$_pci_match" = 0 ]; then
-        _loaded_qca=$(awk '$1 ~ /^qca_cld3_/ {print $1}' /proc/modules 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+        _loaded_qca=$(awk '$1 ~ /^qca_cld3_/ {print $1}' "$PROC_MODULES" 2>/dev/null | tr '\n' ',' | sed 's/,$//')
         _stock_qca=
         for _sf in /vendor_dlkm/lib/modules/qca_cld3*.ko /vendor/lib/modules/qca_cld3*.ko; do
             [ -e "$_sf" ] || continue
@@ -1002,7 +1050,8 @@ wifi_back_after_refusal() {
 # and must exist (kallsyms, the factory modules, or the pack itself). This is
 # what the kernel checks at insmod -- after the factory driver is gone and Wi-Fi
 # has dropped -- asked beforehand from files alone. Prints awdld's MODCHECK
-# lines; returns 0 fits, 1 does not, 2 no verdict (no awdld, a missing module).
+# lines; returns 0 fits, 1 does not, 2 broken (no awdld, a missing module), 3 no
+# verdict (no factory module to compare with).
 pack_modcheck() {
     (
         # shellcheck disable=SC1090
@@ -1014,45 +1063,178 @@ pack_modcheck() {
             _mods="$_mods $BASE/$_ko"
             _prov="$_prov --provides $BASE/$_ko"
         done
-        _refs=
-        for _d in /vendor_dlkm/lib/modules /vendor/lib/modules /system_dlkm/lib/modules /odm/lib/modules; do
-            [ -d "$_d" ] && _refs="$_refs --ref-dir $_d"
-        done
         # shellcheck disable=SC2086  # one argument per word; no path here has spaces
-        "$BASE/awdld" modcheck --loaded /proc/modules --kallsyms /proc/kallsyms $_refs $_prov -- $_mods
+        "$BASE/awdld" modcheck --loaded "$PROC_MODULES" --kallsyms "$PROC_KALLSYMS" \
+            $(modcheck_ref_args) $_prov -- $_mods
     )
 }
+modcheck_ref_args() {
+    for _d in $MODCHECK_REF_DIRS; do
+        [ -d "$_d" ] && printf ' --ref-dir %s' "$_d"
+    done
+}
 
-# Among the packs that match this phone, take the first whose modules fit the
-# running system (`pack_modcheck`). A pack that does not fit, or whose own modules are
-# missing or unreadable (exit 1 or 2), is out. A "cannot judge" answer (exit 3: no
-# factory module to compare with) only counts when no pack fits; then the first such
-# pack is taken, as before this check existed -- and so is the first match when there
-# is no awdld at all. None left: rc=21 before anything is touched, naming the first
-# mismatched symbol of each.
-select_pack_by_abi() {
-    _sel_fail= _sel_nov=
-    if [ ! -x "$BASE/awdld" ]; then
-        say 'PACK_ABI no awdld; the first matching pack goes unchecked'
-        return 0
+# The qcacld version the factory driver was built from (`5.2.1.144V`): a constant string
+# in the module's .rodata, the only one of that shape in the file. Read from the file,
+# once per run; empty when there is no factory module or no such string, and then compat
+# packs keep id order.
+factory_driver_version() {
+    [ -z "${FACTORY_DRV_VER_READ:-}" ] || return 0
+    FACTORY_DRV_VER_READ=1
+    _fdv_ko=$(find_stock_ko qca_cld3_peach_v2.ko 2>/dev/null || true)
+    [ -n "$_fdv_ko" ] && FACTORY_DRV_VER=$(driver_version_of "$_fdv_ko")
+    return 0
+}
+driver_version_of() {
+    LC_ALL=C grep -aoE '[0-9]\.[0-9]\.[0-9]{1,2}\.[0-9]{1,4}[A-Z]' "$1" 2>/dev/null \
+        | sort | uniq -c | sort -rn | awk 'NR == 1 { print $2 }'
+}
+
+# The factory Wi-Fi driver this boot loaded: qca_cld3_peach_v2 (WCN7851), another
+# qca_cld3 variant (kiwi_v2, wcn7750: other chips), or nothing.
+loaded_qca_variant() {
+    _lq=$(awk '$1 ~ /^qca_cld3_/ { print $1 }' "$PROC_MODULES" 2>/dev/null | sort)
+    # shellcheck disable=SC2086  # flattened on purpose: one module name per word
+    case " $(echo $_lq) " in
+        *' qca_cld3_peach_v2 '*) echo qca_cld3_peach_v2 ;;
+        *) printf '%s\n' "$_lq" | head -n 1 ;;
+    esac
+}
+
+# The boot autoload (the boot module's service.sh, or the app's job after BOOT_COMPLETED)
+# rather than a person pressing install.
+boot_autoload() {
+    [ "${BOOT_AUTOLOAD:-}" = 1 ] || [ "$STATE" = "/data/adb/modules/$BOOT_MODULE_ID/payload/state" ]
+}
+
+# The system a compat pack was installed on by hand: `pack=<id> kernel=<uname -r>
+# build=<ro.build.fingerprint>`. The boot autoload takes a compat pack only when this
+# line matches the running system exactly, so after an OTA a compat pack waits for the
+# next manual install. The boot module's guard builds the same line (BootModuleManager).
+compat_line() {
+    _cl_build=$(getprop ro.build.fingerprint 2>/dev/null)
+    [ -n "$_cl_build" ] || _cl_build=$(getprop ro.build.display.id 2>/dev/null)
+    printf 'pack=%s kernel=%s build=%s' "$1" "$PACK_HOST_KERNEL" "$_cl_build"
+}
+compat_verified() {
+    [ -r "$STATE/compat-verified" ] \
+        && [ "$(cat "$STATE/compat-verified" 2>/dev/null)" = "$(compat_line "$1")" ]
+}
+# After a manual install of a compat pack put a working link up. Written three times: in
+# this run's state, in the boot module's payload (its service.sh reads it before the phone
+# is unlocked; the app also copies it there when it deploys the module), and in the app's
+# files for the app to read (the job fallback asks it before loading at boot).
+compat_mark_verified() {
+    _cm_line=$(compat_line "$PACK_ID")
+    printf '%s\n' "$_cm_line" > "$STATE/compat-verified" 2>/dev/null || true
+    _cm_mod="/data/adb/modules/$BOOT_MODULE_ID/payload"
+    if [ "$STATE" != "$_cm_mod/state" ] && [ -d "$_cm_mod" ]; then
+        mkdir -p "$_cm_mod/state" 2>/dev/null \
+            && printf '%s\n' "$_cm_line" > "$_cm_mod/state/compat-verified" 2>/dev/null || true
     fi
+    _cm_dir=$(app_dir)
+    if [ -d "$_cm_dir" ] && printf '%s\n' "$_cm_line" > "$_cm_dir/compat-verified.new" 2>/dev/null; then
+        _cm_uid=$(app_uid)
+        [ -n "$_cm_uid" ] && chown "$_cm_uid" "$_cm_dir/compat-verified.new" 2>/dev/null
+        chmod 0644 "$_cm_dir/compat-verified.new" 2>/dev/null
+        mv -f "$_cm_dir/compat-verified.new" "$_cm_dir/compat-verified" 2>/dev/null \
+            || rm -f "$_cm_dir/compat-verified.new" 2>/dev/null
+    fi
+    say "COMPAT_VERIFIED $PACK_ID kernel=$PACK_HOST_KERNEL"
+}
+
+# Why a compat pack ($1 = env) may not be tried here, or nothing. Asked before modcheck:
+# a pack built for another model is only for the same chip, whose factory driver must be
+# loaded so there is something to compare with, and the boot autoload only takes one a
+# person has already installed on this system.
+compat_refusal() {
+    _cr_q=$(loaded_qca_variant)
+    case "$_cr_q" in
+        qca_cld3_peach_v2) ;;
+        '')
+            echo 'factory Wi-Fi driver qca_cld3_peach_v2 not loaded; nothing to compare with'
+            return 0 ;;
+        *)
+            echo "chip: the factory Wi-Fi driver is $_cr_q, not qca_cld3_peach_v2 (WCN7851)"
+            return 0 ;;
+    esac
+    _cr_id=$(basename "$1" .env); _cr_id=${_cr_id#pack-}
+    if boot_autoload && ! compat_verified "$_cr_id"; then
+        echo 'boot autoload: not yet installed by hand on this kernel and system build'
+    fi
+    return 0
+}
+
+choose_pack() {
+    use_pack "$1"
+    PACK_TIER=$2
+    printf '%s %s\n' "$(boot_short)" "$PACK_ID" > "$STATE/pack-chosen" 2>/dev/null || true
+    say "PACK_SELECTED $PACK_ID tier=$PACK_TIER${3:+ $3}"
+}
+
+# Among the packs that match this phone, in `matching_packs` order, take the first whose
+# modules fit the running system (`pack_modcheck`).
+#
+# A named pack (built for this model) that does not fit, or whose own modules are missing
+# or unreadable (exit 1 or 2), is out. A "cannot judge" answer (exit 3: no factory module
+# to compare with) only counts when no pack fits; then the first such named pack is taken,
+# as before this check existed -- and so is the first named pack when there is no awdld.
+#
+# A compat pack (built for another model) needs a yes: no awdld, a missing module or
+# "cannot judge" refuses it, and so does anything `compat_refusal` says.
+#
+# Nothing left: rc=21 before anything is touched, naming the first mismatched symbol of
+# each pack (`driver interface mismatch:`), or why none could be checked (`driver
+# interface unverified:`); rc=22 when the factory driver is another chip's.
+select_pack_by_abi() {
+    _sel_fail= _sel_unv= _sel_nov= _sel_chip=
+    PACK_TIER=
+    factory_driver_version
+    [ -n "$FACTORY_DRV_VER" ] && say "PACK_ABI factory driver version $FACTORY_DRV_VER"
     for _env in $(matching_packs); do
+        _id=$(basename "$_env" .env); _id=${_id#pack-}
+        _tier=compat
+        pack_names_model "$_env" && _tier=named
+        if [ "$_tier" = compat ]; then
+            _why=$(compat_refusal "$_env")
+            if [ -n "$_why" ]; then
+                say "PACK_ABI $_id compat refused: $_why"
+                case "$_why" in chip:*) _sel_chip=${_why#chip: } ;; esac
+                _sel_unv="${_sel_unv:+$_sel_unv; }$_id: ${_why#chip: }"
+                continue
+            fi
+        fi
+        if [ ! -x "$BASE/awdld" ]; then
+            if [ "$_tier" = named ]; then
+                say 'PACK_ABI no awdld; the first named pack goes unchecked'
+                choose_pack "$_env" named
+                return 0
+            fi
+            say "PACK_ABI $_id compat refused: no awdld to check it"
+            _sel_unv="${_sel_unv:+$_sel_unv; }$_id: no awdld to check it"
+            continue
+        fi
         _out=$(pack_modcheck "$_env" 2>/dev/null)
         _rc=$?
-        _id=$(basename "$_env" .env); _id=${_id#pack-}
         printf '%s\n' "$_out" | while IFS= read -r _l; do [ -n "$_l" ] && say "PACK_ABI $_id $_l"; done
         case "$_rc" in
             0)
-                use_pack "$_env"
-                printf '%s %s\n' "$(boot_short)" "$PACK_ID" > "$STATE/pack-chosen" 2>/dev/null || true
-                say "PACK_SELECTED $PACK_ID"
+                choose_pack "$_env" "$_tier"
                 return 0 ;;
             3)
-                [ -n "$_sel_nov" ] || _sel_nov=$_env ;;
+                if [ "$_tier" = named ]; then
+                    [ -n "$_sel_nov" ] || _sel_nov=$_env
+                else
+                    _sel_unv="${_sel_unv:+$_sel_unv; }$_id: no factory module to compare with"
+                fi ;;
             *)
                 _why=$(printf '%s\n' "$_out" | sed -n 's/^MODCHECK \([^ ]*\) fail .*\(first_differ=[^ ]*\).*/\1 \2/p; s/^MODCHECK \([^ ]*\) fail .*\(first_missing=[^ ]*\).*/\1 \2/p' | head -n 1)
                 [ -n "$_why" ] || _why=$(printf '%s\n' "$_out" | sed -n 's/^MODCHECK error //p' | head -n 1)
-                _sel_fail="${_sel_fail:+$_sel_fail; }$_id: ${_why:-mismatch}" ;;
+                if [ "$_rc" = 1 ] || [ "$_tier" = named ]; then
+                    _sel_fail="${_sel_fail:+$_sel_fail; }$_id: ${_why:-mismatch}"
+                else
+                    _sel_unv="${_sel_unv:+$_sel_unv; }$_id: ${_why:-cannot check}"
+                fi ;;
         esac
     done
     if [ -n "$_sel_nov" ]; then
@@ -1065,19 +1247,30 @@ select_pack_by_abi() {
                 return 20
             fi
         done
-        say "PACK_SELECTED $PACK_ID (no factory module to compare with)"
+        choose_pack "$_sel_nov" named '(no factory module to compare with)'
         return 0
     fi
-    [ -n "$_sel_fail" ] || return 0
-    PREFLIGHT_RC=21
-    PREFLIGHT_DETAIL="driver interface mismatch: $_sel_fail"
-    # No factory Wonder and nothing fits even with the provider: an old build whose
-    # other interfaces moved too. Updating the system is the answer, so say that.
-    if [ "${PACK_FACTORY_WONDER:-none}" != none ] && [ -z "$(find_stock_ko wonder.ko 2>/dev/null)" ]; then
-        PREFLIGHT_DETAIL="system too old: no factory wonder.ko and no bundled driver fits ($_sel_fail)"
+    if [ -n "$_sel_fail" ]; then
+        PREFLIGHT_RC=21
+        PREFLIGHT_DETAIL="driver interface mismatch: $_sel_fail${_sel_unv:+; $_sel_unv}"
+        # No factory Wonder and nothing fits even with the provider: an old build whose
+        # other interfaces moved too. Updating the system is the answer, so say that.
+        if [ "${PACK_FACTORY_WONDER:-none}" != none ] && [ -z "$(find_stock_ko wonder.ko 2>/dev/null)" ]; then
+            PREFLIGHT_DETAIL="system too old: no factory wonder.ko and no bundled driver fits ($_sel_fail)"
+        fi
+    elif [ -n "$_sel_chip" ]; then
+        # Every candidate was a compat pack and this phone's Wi-Fi is another chip: the same
+        # sentence as the chip check in preflight, which the app already turns into words.
+        PREFLIGHT_RC=22
+        PREFLIGHT_DETAIL="unsupported Wi-Fi driver loaded (expected qca_cld3_peach_v2; loaded=$(loaded_qca_variant))"
+    elif [ -n "$_sel_unv" ]; then
+        PREFLIGHT_RC=21
+        PREFLIGHT_DETAIL="driver interface unverified: $_sel_unv"
+    else
+        return 0
     fi
-    say "PREFLIGHT_FAILED rc=21 $PREFLIGHT_DETAIL"
-    return 21
+    say "PREFLIGHT_FAILED rc=$PREFLIGHT_RC $PREFLIGHT_DETAIL"
+    return "$PREFLIGHT_RC"
 }
 
 # Put the factory build back. Only called while the swap is half done or from
@@ -3130,6 +3323,11 @@ cmd_boot() {
     rm -f "$STATE/boot-running"
     publish_ko_fp || true
     dump_radio_snapshot || true
+    # A compat pack a person installed, with the link up: it is now known to load on this
+    # kernel and system build, and the boot autoload may take it (`compat_verified`).
+    if [ "${PACK_TIER:-}" = compat ] && ! boot_autoload && [ -e "$PCI/$AWDL_IF" ]; then
+        compat_mark_verified
+    fi
     boot_receipt 0
 }
 
@@ -3700,6 +3898,9 @@ cmd_heal_5g() {
 # 会动驱动栈的入口都包在 `locked` 里（见文件开头「驱动栈互斥锁」）。换驱动的入口最多等
 # 30 秒，等的多半是一次唤醒或休眠；休眠/唤醒只等 3 秒，撞上的若是装/卸驱动，它跑完自然
 # 会把链路摆好，等下去没有意义。只读的 status，以及自己是循环的 guard/watch 不加锁。
+# A test sources this file for its functions (AWDL_STACK_LIB=1) and stops here.
+[ "${AWDL_STACK_LIB:-}" = 1 ] && return 0
+
 case "${1:-status}" in
     start) locked 30 cmd_start ;;
     # The arguments are passed on: `cmd_boot` reads `$2` as the name the app wants

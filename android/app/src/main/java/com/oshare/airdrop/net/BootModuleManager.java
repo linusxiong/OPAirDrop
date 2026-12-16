@@ -115,6 +115,11 @@ public final class BootModuleManager {
         public final boolean wifiChipOk;
         /** 匹配到的驱动包 id（见 {@link KernelPayload}）；未匹配为空串。 */
         public final String packId;
+        /**
+         * 候选全是为别的机型编的兼容包：开机自动加载要等它在当前内核与系统版本上手动装成功过
+         * 一次才会动手（见 {@link #packGuard}）。
+         */
+        public final boolean compatOnly;
         /** 本 APK 带的驱动包支持的平台，给失败提示用。 */
         final String wantedPlatforms;
         /** 平台匹配的驱动包要求的内核版本，给失败提示用。 */
@@ -125,14 +130,14 @@ public final class BootModuleManager {
                            String wifiChipDetail, boolean platformOk, boolean kernelOk,
                            boolean wifiChipOk) {
             this(rootGranted, mode, rootManagerHint, platform, socModel, kernelRelease,
-                    wifiChipDetail, platformOk, kernelOk, wifiChipOk, "", "-", "-");
+                    wifiChipDetail, platformOk, kernelOk, wifiChipOk, "", "-", "-", false);
         }
 
         CheckResult(boolean rootGranted, Mode mode, String rootManagerHint,
                     String platform, String socModel, String kernelRelease,
                     String wifiChipDetail, boolean platformOk, boolean kernelOk,
                     boolean wifiChipOk, String packId, String wantedPlatforms,
-                    String wantedKernels) {
+                    String wantedKernels, boolean compatOnly) {
             this.rootGranted = rootGranted;
             this.mode = mode;
             this.rootManagerHint = rootManagerHint;
@@ -146,6 +151,7 @@ public final class BootModuleManager {
             this.packId = packId;
             this.wantedPlatforms = wantedPlatforms;
             this.wantedKernels = wantedKernels;
+            this.compatOnly = compatOnly;
         }
 
         public boolean eligible() {
@@ -336,17 +342,20 @@ public final class BootModuleManager {
         if (!root) {
             return new CheckResult(false, Mode.NO_ROOT, "", platform, socModel, uname, wifiDesc, false, false, false);
         }
+        String model = android.os.Build.MODEL;
+        List<KernelPayload.Pack> onPlatform =
+                KernelPayload.platformCandidates(packs, platform, socName, socModel);
         List<KernelPayload.Pack> candidates =
-                KernelPayload.platformCandidates(packs, platform, socName, socModel, android.os.Build.MODEL);
-        KernelPayload.Pack pack = KernelPayload.select(packs, platform, socName, socModel,
-                android.os.Build.MODEL, uname);
-        boolean platformOk = !candidates.isEmpty();
+                KernelPayload.candidates(packs, platform, socName, socModel, model, uname);
+        KernelPayload.Pack pack = candidates.isEmpty() ? null : candidates.get(0);
+        boolean platformOk = !onPlatform.isEmpty();
         boolean kernelOk = pack != null;
+        boolean compatOnly = pack != null && !pack.namesModel(model);
         boolean wifiOk = isSupportedWifiChip(pciWcn7851, cnssPeach, stockPeachV2);
         Mode mode = rootMgr.isEmpty() ? Mode.JOB_FALLBACK : Mode.MODULE;
         return new CheckResult(true, mode, rootMgr, platform, socModel, uname, wifiDesc, platformOk,
                 kernelOk, wifiOk, pack == null ? "" : pack.id, KernelPayload.describePlatforms(packs),
-                KernelPayload.describeKernels(candidates.isEmpty() ? packs : candidates));
+                KernelPayload.describeKernels(onPlatform.isEmpty() ? packs : onPlatform), compatOnly);
     }
 
     /**
@@ -386,7 +395,8 @@ public final class BootModuleManager {
                     "已部署零掛載開機模組，下次重啟將自動校驗並靜默載入驅動",
                     "Zero-mount boot module installed; driver will auto-verify and load on reboot",
                     "ゼロマウント起動モジュールを配置しました。次回再起動時に自動検証・読込されます",
-                    "제로 마운트 부팅 모듈이 배포되었습니다. 다음 재부팅 시 자동 검증 및 로드됩니다"));
+                    "제로 마운트 부팅 모듈이 배포되었습니다. 다음 재부팅 시 자동 검증 및 로드됩니다")
+                    + compatNote(check));
         }
         // 无标准 /data/adb/modules 管理器（如临时 Root 或非标准 Root）：启用应用广播兜底并清理可能残留的旧模块。
         removeModule();
@@ -397,7 +407,21 @@ public final class BootModuleManager {
                 "未偵測到持久化 Root 模組管理器，已啟用解鎖後背景靜默載入模式",
                 "No persistent Root module manager found; enabled post-unlock background boot mode",
                 "永続 Root モジュールマネージャが見つからないため、ロック解除後のバックグラウンド読込を有効にしました",
-                "영구 Root 모듈 관리자가 없어 잠금 해제 후 백그라운드 로드 모드를 활성화했습니다"));
+                "영구 Root 모듈 관리자가 없어 잠금 해제 후 백그라운드 로드 모드를 활성화했습니다")
+                + compatNote(check));
+    }
+
+    /** 只有兼容包时补一句：开机自动加载要等手动装成功一次。 */
+    static String compatNote(CheckResult check) {
+        if (!check.compatOnly) {
+            return "";
+        }
+        return L10n.tr(
+                "\n本机型用的是兼容驱动包：先在当前系统上手动安装成功一次，开机自动加载才会生效；系统更新后同样要先手动装一次",
+                "\n本機型使用相容驅動包：先在目前系統上手動安裝成功一次，開機自動載入才會生效；系統更新後同樣要先手動安裝一次",
+                "\nThis model uses a compatible driver pack: boot auto-load starts working only after one successful manual install on the current system build, and again after each system update",
+                "\nこの機種は互換ドライバパックを使います。現在のシステムで一度手動インストールに成功するまで、起動時自動読込は動作しません（システム更新後も同様）",
+                "\n이 기종은 호환 드라이버 팩을 사용합니다. 현재 시스템에서 수동 설치에 한 번 성공해야 부팅 자동 로드가 작동하며, 시스템 업데이트 후에도 마찬가지입니다");
     }
 
     /** 关闭「开机自动加载驱动」并清理模块目录。必须在后台线程调用。 */
@@ -561,9 +585,10 @@ public final class BootModuleManager {
                 + "if [ -f \"$MOD/payload/state/boot-running\" ]; then echo BUSY=1; exit 0; fi\n"
                 + "if [ -f \"$MOD/boot.log\" ]; then\n"
                 // Every way this service.sh ends: ` done`, ` already up`, ` payload missing` at the
-                // end of a line; `guard mismatch …; disabling module`, `cmd wifi unavailable …`,
-                // `app uninstalled; …` and a failed `boot rc=N` (no ` done` follows) anywhere.
-                + "  if grep -qE ' (done|already up|payload missing)$| (guard mismatch|cmd wifi unavailable|app uninstalled)| boot rc=[1-9]' \"$MOD/boot.log\" 2>/dev/null; then\n"
+                // end of a line; `guard mismatch …; disabling module`, `compat pending …`,
+                // `cmd wifi unavailable …`, `app uninstalled; …` and a failed `boot rc=N` (no
+                // ` done` follows) anywhere.
+                + "  if grep -qE ' (done|already up|payload missing)$| (guard mismatch|compat pending|cmd wifi unavailable|app uninstalled)| boot rc=[1-9]' \"$MOD/boot.log\" 2>/dev/null; then\n"
                 + "    echo BUSY=0; exit 0\n"
                 + "  fi\n"
                 + "  echo BUSY=1; exit 0\n"
@@ -706,6 +731,11 @@ public final class BootModuleManager {
                 + "  chmod 0755 \"$PAY/awdl-stack.sh\" \"$PAY/awdld\" \"$PAY/wonder-ven\" 2>/dev/null || true\n"
                 + "  chmod 0644 \"$PAY\"/*.ko \"$PAY/SHA256SUMS\" 2>/dev/null || true\n"
                 + "fi\n"
+                // 兼容包手动装成功过的记号（脚本 compat_mark_verified 写在 App 的 state 里）：
+                // 模块是后来才开的、或关掉又开（模块目录整个删过）时，从这里带过去。
+                + "if [ -f \"$SRC/state/compat-verified\" ]; then\n"
+                + "  mkdir -p \"$PAY/state\" && cp -f \"$SRC/state/compat-verified\" \"$PAY/state/compat-verified\" || true\n"
+                + "fi\n"
                 + "echo MODULE_OK\n";
         Su.Result r = Su.sh(cmd, 25_000L);
         if (!r.ok() || !r.output.contains("MODULE_OK")) {
@@ -773,15 +803,24 @@ public final class BootModuleManager {
                 + "version=v" + BuildConfig.VERSION_NAME + "\n"
                 + "versionCode=" + BuildConfig.VERSION_CODE + "\n"
                 + "author=いいの\n"
-                + "description=Zero-mount early boot driver loader for OPAirDrop (strict driver-pack guard: board/SoC + kernel + WCN7851; auto-disables on mismatch or app uninstall).";
+                + "description=Zero-mount early boot driver loader for OPAirDrop (strict driver-pack guard: board/SoC + kernel + WCN7851; a pack built for another model only after a manual install on this build; auto-disables on mismatch or app uninstall).";
     }
 
     /**
-     * 开机守卫：本机平台与内核必须命中 APK 所带的某个驱动包（与 {@link KernelPayload#select}、
+     * 开机守卫：本机平台与内核必须命中 APK 所带的某个驱动包（与 {@link KernelPayload#candidates}、
      * {@code awdl-stack.sh} 的挑包规则相同），否则自禁，防止 OTA 换内核后破坏原厂 Wi-Fi。
+     *
+     * <p>命中的包没写本机机型（兼容包）时，还要它在当前内核与系统版本上被手动装成功过：
+     * {@code $PAY/state/compat-verified} 那一行（脚本 {@code compat_mark_verified} 写，
+     * {@link KernelPayload#compatLine} 同一写法）必须与本机此刻一字不差。对不上只记
+     * {@code COMPAT_WAIT}，由 service.sh 什么都不做地退出，不自禁：人手动装成功后，下次开机就能加载。
+     *
+     * <p>需要 service.sh 先给出 {@code PLAT SOC MODEL UNAME BUILD PAY}。
      */
     static String packGuard(List<KernelPayload.Pack> packs) {
-        StringBuilder sb = new StringBuilder("PACK_OK=0\nPACK_HIT=\n");
+        StringBuilder sb = new StringBuilder("PACK_OK=0\nPACK_HIT=\nCOMPAT_WAIT=\n")
+                .append("MODEL_LC=$(printf '%s' \"$MODEL\" | tr 'A-Z' 'a-z')\n")
+                .append("VERIFIED=$(cat \"$PAY/state/compat-verified\" 2>/dev/null)\n");
         for (KernelPayload.Pack p : packs) {
             List<String> conds = new ArrayList<>();
             for (String b : p.boards) {
@@ -795,19 +834,25 @@ public final class BootModuleManager {
                 continue;
             }
             String kernel = p.kernelGlob.isEmpty() ? "*" : p.kernelGlob;
-            // 包限定了机型时机型也要在列（15 与 15T 平台相同、原厂 Wi-Fi 模块不同）。
-            String modelCond = "";
+            String id = shellWord(p.id);
+            // 写了本机机型的包直接放行；其余是兼容包，要手动装成功过的记号。
+            String named = "false";
             if (!p.models.isEmpty()) {
                 List<String> alts = new ArrayList<>();
                 for (String m : p.models) {
-                    alts.add(shellWord(m) + "|" + shellWord(m.toLowerCase(Locale.US)));
+                    alts.add(shellWord(m.toLowerCase(Locale.US)));
                 }
-                modelCond = " && case \"$MODEL\" in " + String.join("|", alts) + ") true ;; *) false ;; esac";
+                named = "case \"$MODEL_LC\" in " + String.join("|", alts) + ") true ;; *) false ;; esac";
             }
-            sb.append("if [ \"$PACK_OK\" = 0 ] && { ").append(String.join(" || ", conds)).append("; }")
-                    .append(modelCond).append("; then\n")
-                    .append("  case \"$UNAME\" in ").append(kernel.replaceAll("[^A-Za-z0-9._*?-]", "")).append(") PACK_OK=1; PACK_HIT=")
-                    .append(shellWord(p.id)).append(" ;; esac\n")
+            sb.append("if [ \"$PACK_OK\" = 0 ] && { ").append(String.join(" || ", conds)).append("; }; then\n")
+                    .append("  case \"$UNAME\" in ").append(kernel.replaceAll("[^A-Za-z0-9._*?-]", "")).append(")\n")
+                    .append("    if ").append(named)
+                    .append(" || [ \"$VERIFIED\" = \"pack=").append(id).append(" kernel=$UNAME build=$BUILD\" ]; then\n")
+                    .append("      PACK_OK=1; PACK_HIT=").append(id).append("\n")
+                    .append("    else\n")
+                    .append("      COMPAT_WAIT=\"$COMPAT_WAIT ").append(id).append("\"\n")
+                    .append("    fi ;;\n")
+                    .append("  esac\n")
                     .append("fi\n");
         }
         return sb.toString();
@@ -851,6 +896,8 @@ public final class BootModuleManager {
                 + "SOC=$(getprop ro.soc.model)\n"
                 + "MODEL=$(getprop ro.product.model)\n"
                 + "UNAME=$(uname -r)\n"
+                + "BUILD=$(getprop ro.build.fingerprint)\n"
+                + "[ -n \"$BUILD\" ] || BUILD=$(getprop ro.build.display.id)\n"
                 + packGuard(packs)
                 + "WIFI_OK=0\n"
                 + "for p in /sys/bus/pci/devices/*; do\n"
@@ -863,6 +910,11 @@ public final class BootModuleManager {
                 + "  if [ -f /vendor_dlkm/lib/modules/qca_cld3_peach_v2.ko ] || [ -f /vendor/lib/modules/qca_cld3_peach_v2.ko ]; then\n"
                 + "    WIFI_OK=1\n"
                 + "  fi\n"
+                + "fi\n"
+                + "# 只有没手动装成功过的兼容包：什么都不做，也不自禁（人手动装成功后下次开机就能加载）。\n"
+                + "if [ \"$PACK_OK\" != 1 ] && [ -n \"$COMPAT_WAIT\" ] && [ \"$WIFI_OK\" = 1 ]; then\n"
+                + "  log \"compat pending:$COMPAT_WAIT not yet installed by hand on this kernel and system build; nothing loaded\"\n"
+                + "  exit 0\n"
                 + "fi\n"
                 + "if [ \"$PACK_OK\" != 1 ] || [ \"$WIFI_OK\" != 1 ]; then\n"
                 + "  log \"guard mismatch plat=$PLAT/$SOC uname=$UNAME pack=${PACK_HIT:-none} wifi=$WIFI_OK; disabling module\"\n"
@@ -900,7 +952,7 @@ public final class BootModuleManager {
                 + "chmod 0755 \"$PAY/awdl-stack.sh\" \"$PAY/awdld\" \"$PAY/wonder-ven\" 2>/dev/null || true\n"
                 + "# 1) 必须显式用 /system/bin/sh（Android mksh）脱离 APatch/KSU BusyBox ASH_STANDALONE，避免 BusyBox `svc` 遮蔽 `/system/bin/svc`。\n"
                 + "# 2) 必须通过匿名管道捕获输出再写 $LOG：若直接 `>> $LOG`，Binder 会把 `adb_data_file` FD 传给 system_server，被 SELinux 拒绝导致 `cmd wifi` 报 Failed transaction (2147483646)。\n"
-                + "BOOT_OUT=$(BASE=\"$PAY\" /system/bin/sh \"$PAY/awdl-stack.sh\" boot \"\" </dev/null 2>&1)\n"
+                + "BOOT_OUT=$(BASE=\"$PAY\" BOOT_AUTOLOAD=1 /system/bin/sh \"$PAY/awdl-stack.sh\" boot \"\" </dev/null 2>&1)\n"
                 + "RC=$?\n"
                 + "printf '%s\\n' \"$BOOT_OUT\" >> \"$LOG\"\n"
                 + "log \"boot rc=$RC\"\n"

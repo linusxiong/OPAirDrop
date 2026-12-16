@@ -255,9 +255,27 @@ public final class StackState {
             return rc() == 21 && detail.startsWith("driver interface mismatch");
         }
 
+        /**
+         * A preflight that could not confirm any candidate fits: only packs built for another
+         * model were left, and none got a positive {@code awdld modcheck} (no awdld, no factory
+         * module to compare with, or the factory driver is not loaded). Nothing was touched.
+         */
+        public boolean interfaceUnverified() {
+            return rc() == 21 && detail.startsWith("driver interface unverified");
+        }
+
+        /**
+         * An rc=22 whose reason is that no bundled pack matches this phone's platform and kernel
+         * ({@code no driver pack for this phone: board=… soc=… model=… kernel=…}).
+         */
+        public boolean noPackForPhone() {
+            return rc() == 22 && detail.startsWith("no driver pack for this phone");
+        }
+
         /** Which kind of rc=21 this is, as one word for reports. */
         public String unsupportedKind() {
-            return systemTooOld() ? "system-too-old" : interfaceMismatch() ? "interface-mismatch" : "kernel-mismatch";
+            return systemTooOld() ? "system-too-old" : interfaceMismatch() ? "interface-mismatch"
+                    : interfaceUnverified() ? "interface-unverified" : "kernel-mismatch";
         }
 
         /** The {@code androidNN-G} KMI in the {@code device=} or {@code module=} word of a kernel mismatch, or empty. */
@@ -518,6 +536,14 @@ public final class StackState {
                                 "システムが古すぎます：純正の Wonder コンポーネントがありません。先にシステムを更新してください（PLZ110_16.0.10.500 で動作確認済み）",
                                 "시스템 버전이 너무 오래되었습니다: 기본 Wonder 구성 요소가 없습니다. 먼저 시스템을 업데이트하세요(PLZ110_16.0.10.500에서 확인됨)");
                     }
+                    if (interfaceUnverified()) {
+                        return L10n.tr(
+                                "没能确认随包驱动适配这个系统版本（为别的机型编的驱动要先和原厂驱动逐个接口比对通过才装），这次没有安装，Wi-Fi 没有被改动",
+                                "未能確認隨附驅動適配此系統版本（為其他機型編譯的驅動須先與原廠驅動逐一比對介面通過才安裝），這次沒有安裝，Wi-Fi 未被更動",
+                                "Could not confirm that a bundled driver fits this system build (a driver built for another model is installed only after every interface checks out against the factory driver); nothing was installed and Wi-Fi was left untouched",
+                                "同梱ドライバがこのシステムビルドに合うか確認できませんでした（他機種向けのドライバは純正ドライバとインターフェースをすべて照合できた場合のみ導入します）。導入せず、Wi-Fi も変更していません",
+                                "포함된 드라이버가 이 시스템 빌드에 맞는지 확인하지 못했습니다(다른 기종용 드라이버는 기본 드라이버와 인터페이스가 모두 일치할 때만 설치). 설치하지 않았고 Wi-Fi는 변경하지 않았습니다");
+                    }
                     if (interfaceMismatch()) {
                         return L10n.tr(
                                 "这个系统版本的原厂 Wi-Fi 驱动接口和随包驱动对不上（多半是系统比已适配的版本新），暂不支持，Wi-Fi 没有被改动",
@@ -547,6 +573,16 @@ public final class StackState {
                             "현재 커널 버전은 지원되지 않습니다(KMI 불일치)");
                 }
                 case 22:
+                    if (noPackForPhone() && sm8850Detail(detail())) {
+                        // The right SoC; it is this kernel generation that has no pack yet.
+                        return L10n.fmt(
+                                "这台骁龙 8 至尊版 Gen 5（SM8850）手机的内核（%s）还没有适配的驱动，暂不支持，Wi-Fi 没有被改动",
+                                "這台 Snapdragon 8 Elite Gen 5（SM8850）手機的核心（%s）尚無適配的驅動，暫不支援，Wi-Fi 未被更動",
+                                "No driver for this SM8850 phone's kernel (%s) yet; Wi-Fi was left untouched",
+                                "この SM8850 端末のカーネル（%s）に対応するドライバはまだありません。Wi-Fi は変更していません",
+                                "이 SM8850 휴대폰의 커널(%s)용 드라이버가 아직 없습니다. Wi-Fi는 변경하지 않았습니다",
+                                kernelInDetail(detail()));
+                    }
                     return L10n.fmt(
                             "%s，目前仅支持骁龙 8 至尊版 Gen 5（SM8850）+ WCN7851",
                             "%s，目前僅支援 Snapdragon 8 Elite Gen 5（SM8850）+ WCN7851",
@@ -579,6 +615,14 @@ public final class StackState {
                             "ドライバファイルが見つかりません。アプリを再インストールしてください",
                             "드라이버 파일이 없습니다. 앱을 다시 설치해 주세요");
                 case 21:
+                    if (interfaceUnverified()) {
+                        return L10n.tr(
+                                "没能确认驱动适配这个系统版本，未安装",
+                                "未能確認驅動適配此系統版本，未安裝",
+                                "Could not confirm the driver fits this system build; not installed",
+                                "ドライバがこのシステムに合うか確認できず、導入していません",
+                                "드라이버가 이 시스템에 맞는지 확인하지 못해 설치하지 않았습니다");
+                    }
                     if (interfaceMismatch()) {
                         return L10n.tr(
                                 "这个系统版本暂不支持（驱动接口对不上）",
@@ -625,7 +669,31 @@ public final class StackState {
             }
         }
 
+        /** Whether an rc=22 detail names an SM8850 / canoe phone ({@code board=canoe}, {@code soc=SM8850…}). */
+        private static boolean sm8850Detail(String detail) {
+            String board = extractDetailField(detail, "board").toLowerCase(java.util.Locale.ROOT);
+            String soc = extractDetailField(detail, "soc").toUpperCase(java.util.Locale.ROOT);
+            return "canoe".equals(board) || soc.startsWith("SM8850");
+        }
+
+        /** The {@code kernel=} of a no-pack detail, short: {@code 6.12-android16-6}, else as written. */
+        private static String kernelInDetail(String detail) {
+            String k = extractDetailField(detail, "kernel");
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("^(\\d+\\.\\d+)\\.\\d+-(android\\d+-\\d+)\\b.*").matcher(k);
+            return m.matches() ? m.group(1) + "-" + m.group(2) : (k.isEmpty() ? "?" : k);
+        }
+
         private static String unsupportedHardwareNotice(String detail) {
+            if (detail != null && detail.startsWith("no driver pack for this phone") && sm8850Detail(detail)) {
+                return L10n.fmt(
+                        "这个系统的内核（%s）还没有适配的驱动",
+                        "此系統的核心（%s）尚無適配的驅動",
+                        "No driver for this system's kernel (%s) yet",
+                        "このシステムのカーネル（%s）に対応するドライバはまだありません",
+                        "이 시스템 커널(%s)용 드라이버가 아직 없습니다",
+                        kernelInDetail(detail));
+            }
             if (detail == null || detail.isEmpty()) {
                 return L10n.tr(
                         "暂不支持当前设备平台或 Wi-Fi 芯片",
@@ -778,6 +846,9 @@ public final class StackState {
             if (loaded.equals("qca_cld3_peach") || loaded.contains("qca_cld3_peach,")
                     || loaded.endsWith(",qca_cld3_peach")) {
                 return qcom + " WCN7851 (v1)";
+            }
+            if (loaded.contains("qca_cld3_wcn7750")) {
+                return qcom + " WCN7750";
             }
             if (loaded.contains("qca_cld3_qca6490") || loaded.contains("qca_cld3_hsp")) {
                 return qcom + " WCN6855";
