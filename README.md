@@ -139,6 +139,7 @@
 - [docs/DRIVER-PACKS.md](docs/DRIVER-PACKS.md)：驱动包是怎么组织的
 - [kernel/packs/canoe/README.md](kernel/packs/canoe/README.md)：SM8850 驱动改了什么、怎么编译、实测记录
 - [kernel/packs/op15-kmi6/README.md](kernel/packs/op15-kmi6/README.md)：一加 15 的三个驱动包从哪份源码编、补丁怎么移植、改的那个 CRC
+- [docs/UPSTREAM-SM8850-DRIVER.md](docs/UPSTREAM-SM8850-DRIVER.md)：上游 SM8850 驱动改动对我们速度的意义、移植方向和验证方法
 - [CHANGELOG.md](CHANGELOG.md)：每个版本改了什么
 
 ## 致谢与许可
