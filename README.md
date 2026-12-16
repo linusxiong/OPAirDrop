@@ -21,17 +21,21 @@
 
 ## 我的手机能用吗？
 
-| 条件 | 要求 |
-| --- | --- |
-| 处理器 | 骁龙 8 至尊版 Gen 5（`SM8850`，代号 `canoe`） |
-| Wi-Fi 芯片 | 高通 WCN7851 |
-| 系统内核 | `6.12.x-android16` |
-| 已实测 | **一加 15T（PLZ110）**，ColorOS 16 |
-| 理论可用 | 同样是 SM8850 + WCN7851 + 6.12 内核的手机，未实测 |
-| Root | 必须有（KernelSU / APatch / Magisk 都行） |
-| LSPosed | 必须有，用来管通知、保活这些系统细节 |
+| 手机 | 系统版本 | 内核 | 状态 |
+| --- | --- | --- | --- |
+| **一加 15T（PLZ110）** | ColorOS 16.0.8.300 起，实测 16.0.10.500 | `6.12.38-android16-5` | ✅ 实测可用 |
+| 一加 15（国行 PLK110） | 16.0.7.207 ～ 16.0.10.502 | `6.12.23-android16-5` | 🧪 按官方源码编译，未实测 |
+| 一加 15（海外 CPH2745 / 2747 / 2749） | 16.0.7.201 ～ 16.0.9.400 | `6.12.23-android16-5` | 🧪 同上 |
+| 一加 15（海外） | 16.0.10.601 | `6.12.58-android16-6` | 🧪 同上 |
+| 一加 15 | ColorOS 17（例如 `6.12.69-android16-6`） | `6.12.*-android16-6` | 🧪 照上游的做法适配，未实测 |
+| 一加 15 / 15T | 16.0.5.701 及更早 | 同上表第 5 代内核 | 🧪 原厂还没有 Wonder，照上游用 provider 补上，未实测；装不上会提示先升级系统 |
 
-不符合条件也不用担心：App 装驱动前会先检查，不对就拒绝安装，不会把 Wi-Fi 弄坏。
+另外都需要：
+
+- **Root**：KernelSU / APatch / Magisk 都行；
+- **LSPosed**：用来管通知、保活这些系统细节。
+
+不在表里、或者系统比表里新也不用担心：App 装驱动前会把驱动要用的每个接口和手机上的原厂驱动逐个比对，对不上就停下并告诉你原因，不会动 Wi-Fi。一加 15 用户装上后，欢迎到 [Issues](https://github.com/linusxiong/OPAirDrop/issues) 反馈能不能用。
 
 ## 怎么装？
 
@@ -134,6 +138,7 @@
 
 - [docs/DRIVER-PACKS.md](docs/DRIVER-PACKS.md)：驱动包是怎么组织的
 - [kernel/packs/canoe/README.md](kernel/packs/canoe/README.md)：SM8850 驱动改了什么、怎么编译、实测记录
+- [kernel/packs/op15-kmi6/README.md](kernel/packs/op15-kmi6/README.md)：一加 15 的三个驱动包从哪份源码编、补丁怎么移植、改的那个 CRC
 - [CHANGELOG.md](CHANGELOG.md)：每个版本改了什么
 
 ## 致谢与许可
