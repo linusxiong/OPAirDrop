@@ -318,7 +318,8 @@ public final class CrashReporter {
                             + "iface=" + state.iface() + " tunnel=" + (state.tunnelUp() ? "up" : "absent")
                             + " daemon=" + (state.daemonPid() > 0 ? "running" : "none"),
                     "receipt: " + state.line() + "\n---\n" + tail);
-        } else if (code > 0 && (state == null || !state.present() || state.stale())) {
+        } else if (code > 0 && code != DriverSetup.AUTOLOAD_SKIPPED_RC
+                && (state == null || !state.present() || state.stale())) {
             severe("driver-no-receipt", "driver script exited rc=" + code + " without a receipt",
                     tail, String.valueOf(code));
         }

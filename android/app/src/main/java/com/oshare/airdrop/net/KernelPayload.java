@@ -28,7 +28,8 @@ import java.util.regex.Pattern;
  * 匹配包里的 glob，就是候选。机型（{@code ro.product.model}）只决定先后：写了本机机型的包
  * （{@link Tier#NAMED}）在前，其余（{@link Tier#COMPAT}，为别的机型编的）在后；兼容包里与原厂
  * 驱动同一 qcacld 版本的在前，其余按 id。兼容包要脚本预检时 {@code awdld modcheck} 明确说合用
- * 才装，开机自动加载还要求同一内核、同一系统版本上手动装成功过。详见 {@code docs/DRIVER-PACKS.md}。
+ * 才装。开机自动加载只直接加载在本机型上实测过（{@code devices.verified}）的包，别的包（不论
+ * 本机包还是兼容包）都要先在同一内核、同一系统版本上手动装成功过。详见 {@code docs/DRIVER-PACKS.md}。
  *
  * <p>新机型只需加一个包目录，不改这里的代码。
  */
@@ -68,6 +69,8 @@ public final class KernelPayload {
         public final List<String> models;
         /** 包里 qca 的 qcacld 版本（如 {@code 5.2.1.144V}）；可选，空表示没写。 */
         public final String driverVersion;
+        /** 在哪些机型上实测过（{@code devices.verified}）；只对这个包、这个包的内核算数。 */
+        public final List<String> verified;
 
         Pack(String id, List<String> boards, List<String> socModels, String kernelGlob,
                 String factoryWonder, String qca, String wonder, String provider,
@@ -80,12 +83,13 @@ public final class KernelPayload {
                 String factoryWonder, String qca, String wonder, String provider,
                 String mac80211, String title, List<String> models) {
             this(id, boards, socModels, kernelGlob, factoryWonder, qca, wonder, provider,
-                    mac80211, title, models, "");
+                    mac80211, title, models, "", Collections.emptyList());
         }
 
         Pack(String id, List<String> boards, List<String> socModels, String kernelGlob,
                 String factoryWonder, String qca, String wonder, String provider,
-                String mac80211, String title, List<String> models, String driverVersion) {
+                String mac80211, String title, List<String> models, String driverVersion,
+                List<String> verified) {
             this.id = id;
             this.boards = boards;
             this.socModels = socModels;
@@ -98,6 +102,7 @@ public final class KernelPayload {
             this.title = title;
             this.models = models;
             this.driverVersion = driverVersion == null ? "" : driverVersion;
+            this.verified = verified == null ? Collections.<String>emptyList() : verified;
         }
 
         /** 本包要解到手机上的模块文件名。 */
@@ -156,6 +161,23 @@ public final class KernelPayload {
             return false;
         }
 
+        /**
+         * 这个机型是否在本包的 {@code devices.verified} 里：在真机上用这个包测过。只对本包算数
+         * ——15T 在 {@code canoe} 里测过，不等于它在别的包（别的内核）上也测过。
+         */
+        public boolean verifiedFor(String model) {
+            String m = norm(model);
+            if (m.isEmpty()) {
+                return false;
+            }
+            for (String v : verified) {
+                if (norm(v).equals(m)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /** 本包对这个机型是哪一档。 */
         public Tier tierFor(String model) {
             return namesModel(model) ? Tier.NAMED : Tier.COMPAT;
@@ -193,7 +215,8 @@ public final class KernelPayload {
                     f[4].trim().isEmpty() ? "none" : f[4].trim(), f[5].trim(), f[6].trim(),
                     f[7].trim(), f[8].trim(), f[10].trim(),
                     f.length > 11 ? words(f[11]) : Collections.emptyList(),
-                    f.length > 12 ? f[12].trim() : ""));
+                    f.length > 12 ? f[12].trim() : "",
+                    f.length > 13 ? words(f[13]) : Collections.emptyList()));
         }
         return out;
     }
@@ -365,49 +388,59 @@ public final class KernelPayload {
     }
 
     /**
-     * 兼容包是否已在这台机器的当前内核与系统版本上手动装成功过（脚本的
-     * {@code compat_mark_verified} 写的 {@code files/compat-verified}，一行
-     * {@code pack=<id> kernel=<uname -r> build=<ro.build.fingerprint>}）。开机自动加载据此决定
-     * 兼容包能不能在开机时装。
+     * 这个包是否已在这台机器的当前内核与系统版本上手动装成功过：脚本的 {@code record_install}
+     * 写的 {@code files/manual-install}，一行 {@code pack=<id> kernel=<uname -r>
+     * build=<ro.build.fingerprint>}。
      */
-    static boolean compatVerified(String markerLine, String packId, String uname, String build) {
-        if (markerLine == null || packId == null || packId.isEmpty()) {
+    static boolean installRecorded(String recordLine, String packId, String uname, String build) {
+        if (recordLine == null || packId == null || packId.isEmpty()) {
             return false;
         }
-        return markerLine.trim().equals(compatLine(packId, uname, build));
+        return recordLine.trim().equals(installLine(packId, uname, build));
     }
 
     /**
-     * 开机自动加载能不能动手：候选里有写了本机机型的包，或者有一个兼容包已经手动装成功过
-     * （{@link #compatVerified}）。都没有时开机什么也不做，等人手动装一次。
+     * 开机自动加载能不能动手：某个候选包在本机型上实测过（{@link Pack#verifiedFor}），或者某个
+     * 候选包已在当前内核与系统版本上手动装成功过（{@link #installRecorded}）。都没有时开机什么也
+     * 不做，等人手动装一次——为本机型编了、却没实测过的包也一样。
      */
-    static boolean autoloadAllowed(List<Pack> candidates, String model, String markerLine,
+    static boolean autoloadAllowed(List<Pack> candidates, String model, String recordLine,
             String uname, String build) {
         for (Pack p : candidates) {
-            if (p.namesModel(model) || compatVerified(markerLine, p.id, uname, build)) {
+            if (p.verifiedFor(model) || installRecorded(recordLine, p.id, uname, build)) {
                 return true;
             }
         }
         return false;
     }
 
-    /** 本机的 {@link #autoloadAllowed}；读 App 私有目录里脚本留的 {@code compat-verified}，不调用 {@code su}。 */
-    public static boolean autoloadAllowedForDevice(Context context) {
-        String marker = "";
-        java.io.File f = new java.io.File(context.getFilesDir(), "compat-verified");
-        if (f.isFile()) {
-            try (InputStream in = new java.io.FileInputStream(f)) {
-                marker = readAll(in).trim();
-            } catch (IOException ignored) {
-                marker = "";
+    /** 候选里有没有在本机型上实测过的包（没有时开机自动加载要等一次手动安装）。 */
+    static boolean anyVerified(List<Pack> candidates, String model) {
+        for (Pack p : candidates) {
+            if (p.verifiedFor(model)) {
+                return true;
             }
         }
-        return autoloadAllowed(candidatesForDevice(context), Build.MODEL, marker,
+        return false;
+    }
+
+    /** 本机的 {@link #autoloadAllowed}；读 App 私有目录里脚本留的 {@code manual-install}，不调用 {@code su}。 */
+    public static boolean autoloadAllowedForDevice(Context context) {
+        String record = "";
+        java.io.File f = new java.io.File(context.getFilesDir(), "manual-install");
+        if (f.isFile()) {
+            try (InputStream in = new java.io.FileInputStream(f)) {
+                record = readAll(in).trim();
+            } catch (IOException ignored) {
+                record = "";
+            }
+        }
+        return autoloadAllowed(candidatesForDevice(context), Build.MODEL, record,
                 System.getProperty("os.version", ""), buildId());
     }
 
-    /** 与脚本 {@code compat_line}、开机模块守卫同一写法。 */
-    static String compatLine(String packId, String uname, String build) {
+    /** 与脚本 {@code install_line}、开机模块守卫同一写法。 */
+    static String installLine(String packId, String uname, String build) {
         return "pack=" + packId + " kernel=" + (uname == null ? "" : uname.trim())
                 + " build=" + (build == null ? "" : build.trim());
     }

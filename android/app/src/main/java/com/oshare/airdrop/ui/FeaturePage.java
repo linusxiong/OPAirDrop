@@ -487,6 +487,23 @@ public final class FeaturePage {
     }
 
     private String autoBootSubtitle(boolean on) {
+        if (!on && !BootDriver.autoloadStopped(host).isEmpty()) {
+            // The crash guard turned it off: say what happened and how to turn it back on.
+            return L10n.tr(
+                    "已自动关闭：开机加载驱动后手机没能稳定运行 4 分钟（可能是驱动让系统崩溃重启）。确认没问题后，点这里重新打开",
+                    "已自動關閉：開機載入驅動後手機未能穩定運行 4 分鐘（可能是驅動讓系統當機重啟）。確認沒問題後，點此重新開啟",
+                    "Turned off automatically: the phone did not stay up 4 minutes after loading the driver at boot (the driver may have crashed the system). Tap here to turn it back on once you have checked",
+                    "自動でオフにしました：起動時にドライバを読み込んだ後、端末が 4 分間安定動作しませんでした（ドライバがシステムをクラッシュさせた可能性）。問題がなければここで再度オンにしてください",
+                    "자동으로 꺼졌습니다: 부팅 시 드라이버를 로드한 뒤 휴대폰이 4분 동안 안정적으로 동작하지 않았습니다(드라이버가 시스템을 다운시켰을 수 있음). 확인 후 여기서 다시 켜세요");
+        }
+        if (on && !com.oshare.airdrop.net.KernelPayload.autoloadAllowedForDevice(host)) {
+            return L10n.tr(
+                    "已启用 · 等一次手动安装：本机型的驱动未实测，在当前系统上手动装成功一次后开机才会自动加载",
+                    "已啟用 · 等一次手動安裝：本機型的驅動未實測，在目前系統上手動安裝成功一次後開機才會自動載入",
+                    "Enabled · Waiting for one manual install: untested on this model, so boot auto-load starts after one successful manual install on this system build",
+                    "有効 · 手動インストール待ち：この機種では未検証のため、現在のシステムで一度手動インストールに成功すると起動時に自動読込します",
+                    "활성화됨 · 수동 설치 대기: 이 기종에서 미검증이라 현재 시스템에서 수동 설치에 한 번 성공하면 부팅 시 자동 로드됩니다");
+        }
         if (!on) {
             return L10n.tr(
                     "校验硬件与内核后开机自动加载",

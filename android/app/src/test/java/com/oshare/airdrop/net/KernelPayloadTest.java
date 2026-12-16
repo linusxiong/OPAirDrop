@@ -69,13 +69,16 @@ public class KernelPayloadTest {
         assertTrue(KernelPayload.platformCandidates(p, "pineapple", "", "SM8650").isEmpty());
     }
 
-    /** The 15T and 15 packs as kernel/packs has them, plus a 15T build for KMI 6 with its driver version. */
-    static final String TSV_15 = "# id\tboards\tsoc_models\tkernel_glob\tfactory_wonder\tqca\twonder\tprovider\tmac80211\tqca_params\ttitle\tmodels\tdriver_version\n"
-            + "canoe\tcanoe\tSM8850\t6.12.*-android16-5*\tauto\tqca_cld3_peach_v2.canoe.ko\twonder.canoe.ko\t\t\t\t15T\tPLZ110\t5.2.1.144V\n"
-            + "op15-kmi5\tcanoe\tSM8850\t6.12.*-android16-5*\tauto\tqca_cld3_peach_v2.op15-kmi5.ko\twonder.op15-kmi5.ko\t\t\t\t15\tPLK110 CPH2745 CPH2747 CPH2749\t5.2.1.137C\n"
-            + "op15-kmi6\tcanoe\tSM8850\t6.12.*-android16-6*\treplace\tqca_cld3_peach_v2.op15-kmi6.ko\twonder.op15-kmi6.ko\t\t\t\t15\tPLK110 CPH2745 CPH2747 CPH2749\t\n"
-            + "op15-kmi6a17\tcanoe\tSM8850\t6.12.*-android16-6*\treplace\tqca_cld3_peach_v2.op15-kmi6a17.ko\twonder.op15-kmi6a17.ko\t\t\t\t15\tPLK110 CPH2745 CPH2747 CPH2749\t5.2.1.137C\n"
-            + "t15-kmi6\tcanoe\tSM8850\t6.12.*-android16-6*\treplace\tqca_cld3_peach_v2.t15-kmi6.ko\twonder.t15-kmi6.ko\t\t\t\t15T\tPLZ110\t5.2.1.144V\n";
+    /**
+     * The 15T and 15 packs as kernel/packs has them (only canoe tested, on the 15T), plus an
+     * untested 15T build for KMI 6 with its driver version.
+     */
+    static final String TSV_15 = "# id\tboards\tsoc_models\tkernel_glob\tfactory_wonder\tqca\twonder\tprovider\tmac80211\tqca_params\ttitle\tmodels\tdriver_version\tverified\n"
+            + "canoe\tcanoe\tSM8850\t6.12.*-android16-5*\tauto\tqca_cld3_peach_v2.canoe.ko\twonder.canoe.ko\t\t\t\t15T\tPLZ110\t5.2.1.144V\tPLZ110\n"
+            + "op15-kmi5\tcanoe\tSM8850\t6.12.*-android16-5*\tauto\tqca_cld3_peach_v2.op15-kmi5.ko\twonder.op15-kmi5.ko\t\t\t\t15\tPLK110 CPH2745 CPH2747 CPH2749\t5.2.1.137C\t\n"
+            + "op15-kmi6\tcanoe\tSM8850\t6.12.*-android16-6*\treplace\tqca_cld3_peach_v2.op15-kmi6.ko\twonder.op15-kmi6.ko\t\t\t\t15\tPLK110 CPH2745 CPH2747 CPH2749\t\t\n"
+            + "op15-kmi6a17\tcanoe\tSM8850\t6.12.*-android16-6*\treplace\tqca_cld3_peach_v2.op15-kmi6a17.ko\twonder.op15-kmi6a17.ko\t\t\t\t15\tPLK110 CPH2745 CPH2747 CPH2749\t5.2.1.137C\t\n"
+            + "t15-kmi6\tcanoe\tSM8850\t6.12.*-android16-6*\treplace\tqca_cld3_peach_v2.t15-kmi6.ko\twonder.t15-kmi6.ko\t\t\t\t15T\tPLZ110\t5.2.1.144V\t\n";
 
     static List<String> ids(List<KernelPayload.Pack> packs) {
         List<String> out = new ArrayList<>();
@@ -91,6 +94,11 @@ public class KernelPayloadTest {
         assertEquals("5.2.1.144V", p.get(0).driverVersion);
         assertEquals("", p.get(2).driverVersion);
         assertEquals(Arrays.asList("PLZ110"), p.get(0).models);
+        assertEquals(Arrays.asList("PLZ110"), p.get(0).verified);
+        assertTrue(p.get(1).verified.isEmpty());
+        // A 13-column row (before `verified`): nothing verified.
+        assertTrue(KernelPayload.parse("x\tcanoe\tSM8850\t*\tnone\tq.ko\tw.ko\t\t\t\tt\tPLZ110\t5.2.1.144V\n")
+                .get(0).verified.isEmpty());
     }
 
     /** The model is a preference: packs naming it first, then the others, id order within each. */
@@ -194,27 +202,47 @@ public class KernelPayloadTest {
         assertEquals("5.10.1", KernelPayload.kernelLabel("5.10.1"));
     }
 
-    /** A compat pack loads at boot only once it was installed by hand on this kernel and build. */
+    /**
+     * The boot autoload loads straight away only a pack verified on this model; any other pack,
+     * named or compat, once it was installed by hand on this exact kernel and build.
+     */
     @Test
-    public void autoloadWantsANamedPackOrAVerifiedCompatOne() {
+    public void autoloadWantsAVerifiedPackOrARecordedManualInstall() {
         List<KernelPayload.Pack> p = KernelPayload.parse(TSV_15);
+        String kmi5 = "6.12.38-android16-5-gbe6292a1543d-ab14525421-4k";
         String kmi6 = "6.12.69-android16-6-g5fd39602326e-ab16372235-4k";
         String build = "OPPO/PMA120/OP5D:16/BP2A/V.1:user/release-keys";
+        // The 15T on KMI 5: canoe lists it in devices.verified.
+        List<KernelPayload.Pack> t15k5 = KernelPayload.candidates(p, "canoe", "", "SM8850", "PLZ110", kmi5);
+        assertTrue(KernelPayload.autoloadAllowed(t15k5, "plz110", "", kmi5, build));
+        assertTrue(KernelPayload.anyVerified(t15k5, "PLZ110"));
+        // The 15T on KMI 6: t15-kmi6 names it but nobody tested it, and canoe's verification
+        // is canoe's (another kernel). It waits for a manual install.
+        List<KernelPayload.Pack> t15k6 = KernelPayload.candidates(p, "canoe", "", "SM8850", "PLZ110", kmi6);
+        assertFalse(KernelPayload.anyVerified(t15k6, "PLZ110"));
+        assertFalse(KernelPayload.autoloadAllowed(t15k6, "PLZ110", "", kmi6, build));
+        assertTrue(KernelPayload.autoloadAllowed(t15k6, "PLZ110",
+                KernelPayload.installLine("t15-kmi6", kmi6, build), kmi6, build));
+        // A named but untested 15 pack: same rule (1.0.7.1 loaded it at boot without asking).
+        List<KernelPayload.Pack> op15 = KernelPayload.candidates(p, "canoe", "", "SM8850", "PLK110", kmi6);
+        assertFalse(KernelPayload.autoloadAllowed(op15, "PLK110", "", kmi6, build));
+        // Compat (an OPPO Find X9 Ultra, PMA120): after a manual install of op15-kmi6a17 on
+        // exactly this kernel and build.
         List<KernelPayload.Pack> compat = KernelPayload.candidates(p, "canoe", "", "SM8850", "PMA120", kmi6);
         assertFalse(KernelPayload.autoloadAllowed(compat, "PMA120", "", kmi6, build));
-        String marker = KernelPayload.compatLine("op15-kmi6a17", kmi6, build);
-        assertEquals("pack=op15-kmi6a17 kernel=" + kmi6 + " build=" + build, marker);
-        assertTrue(KernelPayload.autoloadAllowed(compat, "PMA120", marker + "\n", kmi6, build));
+        String record = KernelPayload.installLine("op15-kmi6a17", kmi6, build);
+        assertEquals("pack=op15-kmi6a17 kernel=" + kmi6 + " build=" + build, record);
+        assertTrue(KernelPayload.autoloadAllowed(compat, "PMA120", record + "\n", kmi6, build));
         // Another build, another kernel, or a pack that is not a candidate: nothing at boot.
-        assertFalse(KernelPayload.autoloadAllowed(compat, "PMA120", marker, kmi6, build + "2"));
-        assertFalse(KernelPayload.autoloadAllowed(compat, "PMA120", marker,
+        assertFalse(KernelPayload.autoloadAllowed(compat, "PMA120", record, kmi6, build + "2"));
+        assertFalse(KernelPayload.autoloadAllowed(compat, "PMA120", record,
                 "6.12.70-android16-6-g1-ab2-4k", build));
         assertFalse(KernelPayload.autoloadAllowed(compat, "PMA120",
-                KernelPayload.compatLine("canoe", kmi6, build), kmi6, build));
-        // A named pack needs no marker.
-        List<KernelPayload.Pack> named = KernelPayload.candidates(p, "canoe", "", "SM8850", "PLK110", kmi6);
-        assertTrue(KernelPayload.autoloadAllowed(named, "PLK110", "", kmi6, build));
-        assertFalse(KernelPayload.autoloadAllowed(new ArrayList<>(), "PLK110", marker, kmi6, build));
+                KernelPayload.installLine("canoe", kmi6, build), kmi6, build));
+        assertFalse(KernelPayload.autoloadAllowed(new ArrayList<>(), "PLZ110", record, kmi6, build));
+        assertTrue(p.get(0).verifiedFor("PLZ110"));
+        assertFalse(p.get(4).verifiedFor("PLZ110"));
+        assertFalse(p.get(0).verifiedFor(""));
     }
 
     @Test

@@ -24,7 +24,7 @@ public class BootModuleManagerTest {
 
     @Test
     public void bootGuardAcceptsExactlyThePackedPlatforms() throws Exception {
-        // Packs without a model list are compat for every phone: they need a manual install.
+        // Packs without devices.verified wait for a manual install on every phone.
         String guard = BootModuleManager.packGuard(KernelPayloadTest.packs());
         assertTrue(guard.contains("PACK_OK=0"));
         assertTrue(guard.contains("[ \"$PLAT\" = canoe ]"));
@@ -33,48 +33,55 @@ public class BootModuleManagerTest {
         String canoe = "6.12.38-android16-5-g844001fb8721-ab14552068-4k";
         assertEquals("", runGuard(guard, "canoe", "SM8850", "PLZ110", canoe, BUILD, ""));
         assertEquals("canoe", runGuard(guard, "canoe", "SM8850", "PLZ110", canoe, BUILD,
-                KernelPayload.compatLine("canoe", canoe, BUILD)));
+                KernelPayload.installLine("canoe", canoe, BUILD)));
         assertEquals("sun", runGuard(guard, "sun", "SM8750", "", "6.6.118-android15-8-gb1422e39c313-abogki552867473-4k",
-                BUILD, KernelPayload.compatLine("sun", "6.6.118-android15-8-gb1422e39c313-abogki552867473-4k", BUILD)));
+                BUILD, KernelPayload.installLine("sun", "6.6.118-android15-8-gb1422e39c313-abogki552867473-4k", BUILD)));
         assertEquals("sun", runGuard(guard, "qcom", "SM8750", "", "6.6.30-android15-8", BUILD,
-                KernelPayload.compatLine("sun", "6.6.30-android15-8", BUILD)));
+                KernelPayload.installLine("sun", "6.6.30-android15-8", BUILD)));
         assertEquals("", runGuard(guard, "sun", "SM8750", "", "6.12.1-android16-0", BUILD,
-                KernelPayload.compatLine("sun", "6.12.1-android16-0", BUILD)));
+                KernelPayload.installLine("sun", "6.12.1-android16-0", BUILD)));
         assertEquals("", runGuard(guard, "pineapple", "SM8650", "", "6.1.75-android14-11", BUILD, ""));
     }
 
     @Test
-    public void namedPacksLoadAtBootCompatOnesWaitForAManualInstall() throws Exception {
+    public void verifiedPacksLoadAtBootEveryOtherOneWaitsForAManualInstall() throws Exception {
         List<KernelPayload.Pack> packs = KernelPayload.parse(KernelPayloadTest.TSV_15);
         String guard = BootModuleManager.packGuard(packs);
         String kmi5 = "6.12.38-android16-5-gbe6292a1543d-ab14525421-4k";
-        // Named: no marker needed, and the model is matched whatever its case.
-        assertEquals("canoe", runGuard(guard, "canoe", "SM8850", "PLZ110", kmi5, BUILD, ""));
-        assertEquals("op15-kmi6", runGuard(guard, "canoe", "SM8850", "cph2747", KMI6, BUILD, ""));
-        // A 15 on KMI 5: the 15T's pack is compat there. Before a manual install: nothing,
-        // and the guard says what it is waiting for instead of disabling the module.
-        assertEquals("", runGuard(guard, "canoe", "SM8850", "PLK110-X", kmi5, BUILD, ""));
-        assertEquals(" canoe op15-kmi5", runGuardWait(guard, "canoe", "SM8850", "PLK110-X", kmi5, BUILD, ""));
-        // An OPPO on KMI 6 (no pack names it). After a manual install of op15-kmi6a17 on
-        // exactly this kernel and build: that pack.
-        String marker = KernelPayload.compatLine("op15-kmi6a17", KMI6, BUILD);
+        // canoe lists the 15T in devices.verified: no record needed, whatever the model's case.
+        assertEquals("canoe", runGuard(guard, "canoe", "SM8850", "plz110", kmi5, BUILD, ""));
+        // The 15T on KMI 6: canoe's verification does not carry over to t15-kmi6 (another
+        // kernel), and t15-kmi6 names the 15T but nobody tested it. It waits, and says so,
+        // instead of disabling the module.
+        assertEquals("", runGuard(guard, "canoe", "SM8850", "PLZ110", KMI6, BUILD, ""));
+        assertEquals(" op15-kmi6 op15-kmi6a17 t15-kmi6",
+                runGuardWait(guard, "canoe", "SM8850", "PLZ110", KMI6, BUILD, ""));
+        assertEquals("t15-kmi6", runGuard(guard, "canoe", "SM8850", "PLZ110", KMI6, BUILD,
+                KernelPayload.installLine("t15-kmi6", KMI6, BUILD)));
+        // A 15 with its own, untested pack: the same (an upgrade from 1.0.7.1 loaded it at boot).
+        assertEquals("", runGuard(guard, "canoe", "SM8850", "cph2747", KMI6, BUILD, ""));
+        assertEquals("op15-kmi6", runGuard(guard, "canoe", "SM8850", "cph2747", KMI6, BUILD,
+                KernelPayload.installLine("op15-kmi6", KMI6, BUILD)));
+        // An OPPO Find X9 Ultra on KMI 6 (no pack names it): after a manual install of
+        // op15-kmi6a17 on exactly this kernel and build, that pack.
+        String record = KernelPayload.installLine("op15-kmi6a17", KMI6, BUILD);
         assertEquals("", runGuard(guard, "canoe", "SM8850", "PMA120", KMI6, BUILD, ""));
-        assertEquals("op15-kmi6a17", runGuard(guard, "canoe", "SM8850", "PMA120", KMI6, BUILD, marker));
-        // After an OTA (new build, or new kernel) the marker no longer counts.
-        assertEquals("", runGuard(guard, "canoe", "SM8850", "PMA120", KMI6, BUILD + ".1", marker));
+        assertEquals("op15-kmi6a17", runGuard(guard, "canoe", "SM8850", "PMA120", KMI6, BUILD, record));
+        // After an OTA (new build, or new kernel) the record no longer counts.
+        assertEquals("", runGuard(guard, "canoe", "SM8850", "PMA120", KMI6, BUILD + ".1", record));
         assertEquals("", runGuard(guard, "canoe", "SM8850", "PMA120",
-                "6.12.70-android16-6-g0-ab1-4k", BUILD, marker));
-        // Model unknown: nothing is named, so the same rule.
+                "6.12.70-android16-6-g0-ab1-4k", BUILD, record));
+        // Model unknown: nothing is verified, so the same rule.
         assertEquals("", runGuard(guard, "canoe", "SM8850", "", kmi5, BUILD, ""));
         // No pack for the kernel generation: no hit and nothing to wait for (the module disables itself).
         assertEquals("", runGuardWait(guard, "canoe", "SM8850", "PMA120", "6.12.80-android16-7", BUILD, ""));
     }
 
-    /** service.sh as generated: the compat wait exits without disabling, and the script is told it is autoload. */
+    /** service.sh as generated: the wait exits without disabling, and the script is told it is autoload. */
     @Test
-    public void serviceScriptWaitsForCompatAndMarksItselfAsAutoload() {
+    public void serviceScriptWaitsForAManualInstallAndMarksItselfAsAutoload() {
         String script = BootModuleManager.buildServiceScript("com.oshare.airdrop", KernelPayloadTest.packs());
-        int wait = script.indexOf("compat pending:");
+        int wait = script.indexOf("autoload pending:");
         int mismatch = script.indexOf("guard mismatch");
         assertTrue(wait > 0 && mismatch > wait);
         assertTrue(script.substring(wait, mismatch).contains("exit 0"));
@@ -92,7 +99,7 @@ public class BootModuleManagerTest {
     private static String runGuardWait(String guard, String plat, String soc, String model, String uname,
             String build, String marker) throws Exception {
         return run(guard, plat, soc, model, uname, build, marker,
-                "[ \"$PACK_OK\" = 1 ] || printf %s \"$COMPAT_WAIT\"\n");
+                "[ \"$PACK_OK\" = 1 ] || printf %s \"$WAIT\"\n");
     }
 
     /** Runs the generated guard in a POSIX shell, the way service.sh does. */
@@ -103,7 +110,7 @@ public class BootModuleManagerTest {
             if (!marker.isEmpty()) {
                 File state = new File(pay, "state");
                 assertTrue(state.mkdirs());
-                Files.write(new File(state, "compat-verified").toPath(),
+                Files.write(new File(state, "manual-install").toPath(),
                         (marker + "\n").getBytes(StandardCharsets.UTF_8));
             }
             String script = "PAY='" + pay.getAbsolutePath() + "'\nPLAT='" + plat + "'\nSOC='" + soc
@@ -114,7 +121,7 @@ public class BootModuleManagerTest {
             p.waitFor();
             return out.replace("\n", "");
         } finally {
-            new File(pay, "state/compat-verified").delete();
+            new File(pay, "state/manual-install").delete();
             new File(pay, "state").delete();
             pay.delete();
         }

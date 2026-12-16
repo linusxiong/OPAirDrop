@@ -139,13 +139,14 @@ AWDL_IF=wonder0
 # live. Fixed on a phone; only a test that sources this file for its functions
 # (AWDL_STACK_LIB=1) may point them at fixtures.
 if [ "${AWDL_STACK_LIB:-}" != 1 ]; then
-    PROC_MODULES= PROC_KALLSYMS= STOCK_KO_DIRS= MODCHECK_REF_DIRS= SYS_PCI=
+    PROC_MODULES= PROC_KALLSYMS= STOCK_KO_DIRS= MODCHECK_REF_DIRS= SYS_PCI= BOOT_ID_FILE=
 fi
 PROC_MODULES=${PROC_MODULES:-/proc/modules}
 PROC_KALLSYMS=${PROC_KALLSYMS:-/proc/kallsyms}
 STOCK_KO_DIRS=${STOCK_KO_DIRS:-/vendor/lib/modules /vendor_dlkm/lib/modules /system/lib/modules /odm/lib/modules}
 MODCHECK_REF_DIRS=${MODCHECK_REF_DIRS:-/vendor_dlkm/lib/modules /vendor/lib/modules /system_dlkm/lib/modules /odm/lib/modules}
 SYS_PCI=${SYS_PCI:-/sys/bus/pci/devices}
+BOOT_ID_FILE=${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
 
 # PHY class for the AWDL data frames.
 #
@@ -349,9 +350,10 @@ PCI=/sys/class/net
 # built from the same qcacld version as the factory driver first -- and id order decides
 # the rest. A compat pack was built for another phone (the 15 and 15T share board, SoC
 # and chip but not their factory Wi-Fi modules), so it is only taken after `awdld
-# modcheck` says yes and the factory driver is the WCN7851's (see `compat_refusal`), and
-# the boot autoload takes it only once it has been installed by hand on this kernel and
-# system build (`compat_verified`).
+# modcheck` says yes and the factory driver is the WCN7851's (see `compat_refusal`). The
+# boot autoload takes a pack straight away only when this model is in its
+# `devices.verified`; any other pack, named or not, only once it has been installed by hand
+# on this kernel and system build (`install_recorded`).
 #
 #   canoe and the op15-* packs (SM8850, kernel 6.12-android16): the factory image
 #         already ships Google's Wonder stack -- `wonder.ko` is loaded at boot, cnss2
@@ -459,7 +461,7 @@ _pack_first=$(matching_packs | head -n 1)
 # `status` and the guard name the same one.
 if [ -n "$PACK_ID" ] && [ -r "$STATE/pack-chosen" ]; then
     read -r _chosen_boot _chosen_id < "$STATE/pack-chosen" || true
-    _cur_boot=$(cut -d- -f1 /proc/sys/kernel/random/boot_id 2>/dev/null)
+    _cur_boot=$(cut -d- -f1 "$BOOT_ID_FILE" 2>/dev/null)
     if [ -n "$_chosen_id" ] && [ "$_chosen_boot" = "$_cur_boot" ] && [ "$_chosen_id" != "$PACK_ID" ] \
         && [ -f "$BASE/pack-$_chosen_id.env" ] && pack_matches "$BASE/pack-$_chosen_id.env"; then
         use_pack "$BASE/pack-$_chosen_id.env"
@@ -518,7 +520,7 @@ provider_needed() {
     [ "$PROVIDER_NEEDED" = 1 ]
 }
 
-boot_id() { cat /proc/sys/kernel/random/boot_id; }
+boot_id() { cat "$BOOT_ID_FILE"; }
 # The first group of the UUID, plus a fallback word. The receipt carries this so
 # the app can tell "the stack is up" from "the stack was up last time the phone
 # was on": `files/stack-state` survives a reboot, so without a boot name a cold
@@ -1121,46 +1123,195 @@ boot_autoload() {
     [ "${BOOT_AUTOLOAD:-}" = 1 ] || [ "$STATE" = "/data/adb/modules/$BOOT_MODULE_ID/payload/state" ]
 }
 
-# The system a compat pack was installed on by hand: `pack=<id> kernel=<uname -r>
-# build=<ro.build.fingerprint>`. The boot autoload takes a compat pack only when this
-# line matches the running system exactly, so after an OTA a compat pack waits for the
-# next manual install. The boot module's guard builds the same line (BootModuleManager).
-compat_line() {
-    _cl_build=$(getprop ro.build.fingerprint 2>/dev/null)
-    [ -n "$_cl_build" ] || _cl_build=$(getprop ro.build.display.id 2>/dev/null)
-    printf 'pack=%s kernel=%s build=%s' "$1" "$PACK_HOST_KERNEL" "$_cl_build"
+# Whether this phone's model is in the pack's `devices.verified`: tested on a real phone
+# with this very pack, hence this pack's kernel. A model verified in one pack counts for
+# no other.
+pack_verified_for_model() {
+    (
+        PACK_VERIFIED=
+        # shellcheck disable=SC1090
+        . "$1" || exit 1
+        _want=$(printf '%s' "$PACK_HOST_MODEL" | tr 'A-Z' 'a-z')
+        [ -n "$_want" ] || exit 1
+        for _m in $PACK_VERIFIED; do
+            [ "$(printf '%s' "$_m" | tr 'A-Z' 'a-z')" = "$_want" ] && exit 0
+        done
+        exit 1
+    )
 }
-compat_verified() {
-    [ -r "$STATE/compat-verified" ] \
-        && [ "$(cat "$STATE/compat-verified" 2>/dev/null)" = "$(compat_line "$1")" ]
+
+# The system a pack was installed on by hand: `pack=<id> kernel=<uname -r>
+# build=<ro.build.fingerprint>`. The boot autoload takes a pack that has not been tested on
+# this model (`pack_verified_for_model`) only when this line matches the running system
+# exactly, so after an OTA such a pack waits for the next manual install. The boot
+# module's guard builds the same line (BootModuleManager.packGuard), and so does the app
+# (KernelPayload.installLine).
+install_line() {
+    _il_build=$(getprop ro.build.fingerprint 2>/dev/null)
+    [ -n "$_il_build" ] || _il_build=$(getprop ro.build.display.id 2>/dev/null)
+    printf 'pack=%s kernel=%s build=%s' "$1" "$PACK_HOST_KERNEL" "$_il_build"
 }
-# After a manual install of a compat pack put a working link up. Written three times: in
-# this run's state, in the boot module's payload (its service.sh reads it before the phone
-# is unlocked; the app also copies it there when it deploys the module), and in the app's
-# files for the app to read (the job fallback asks it before loading at boot).
-compat_mark_verified() {
-    _cm_line=$(compat_line "$PACK_ID")
-    printf '%s\n' "$_cm_line" > "$STATE/compat-verified" 2>/dev/null || true
-    _cm_mod="/data/adb/modules/$BOOT_MODULE_ID/payload"
-    if [ "$STATE" != "$_cm_mod/state" ] && [ -d "$_cm_mod" ]; then
-        mkdir -p "$_cm_mod/state" 2>/dev/null \
-            && printf '%s\n' "$_cm_line" > "$_cm_mod/state/compat-verified" 2>/dev/null || true
+install_recorded() {
+    [ -r "$STATE/manual-install" ] \
+        && [ "$(cat "$STATE/manual-install" 2>/dev/null)" = "$(install_line "$1")" ]
+}
+# A file the app can read in its own files directory ($1 = name, $2 = one line). Written
+# only when that directory exists: before the first unlock it does not, and the app then
+# asks root for the boot module's copy instead.
+publish_app_file() {
+    _pf_dir=$(app_dir)
+    [ -d "$_pf_dir" ] || return 0
+    printf '%s\n' "$2" > "$_pf_dir/$1.new" 2>/dev/null || { rm -f "$_pf_dir/$1.new"; return 0; }
+    _pf_uid=$(app_uid)
+    [ -n "$_pf_uid" ] && chown "$_pf_uid" "$_pf_dir/$1.new" 2>/dev/null
+    chmod 0644 "$_pf_dir/$1.new" 2>/dev/null
+    mv -f "$_pf_dir/$1.new" "$_pf_dir/$1" 2>/dev/null || rm -f "$_pf_dir/$1.new" 2>/dev/null
+    return 0
+}
+# After a manual install put a working link up. Written three times: in this run's state,
+# in the boot module's payload (its service.sh reads it before the phone is unlocked; the
+# app also copies it there when it deploys the module), and in the app's files (the job
+# fallback asks it before loading at boot).
+record_install() {
+    _ri_line=$(install_line "$PACK_ID")
+    printf '%s\n' "$_ri_line" > "$STATE/manual-install" 2>/dev/null || true
+    _ri_mod="/data/adb/modules/$BOOT_MODULE_ID/payload"
+    if [ "$STATE" != "$_ri_mod/state" ] && [ -d "$_ri_mod" ]; then
+        mkdir -p "$_ri_mod/state" 2>/dev/null \
+            && printf '%s\n' "$_ri_line" > "$_ri_mod/state/manual-install" 2>/dev/null || true
     fi
-    _cm_dir=$(app_dir)
-    if [ -d "$_cm_dir" ] && printf '%s\n' "$_cm_line" > "$_cm_dir/compat-verified.new" 2>/dev/null; then
-        _cm_uid=$(app_uid)
-        [ -n "$_cm_uid" ] && chown "$_cm_uid" "$_cm_dir/compat-verified.new" 2>/dev/null
-        chmod 0644 "$_cm_dir/compat-verified.new" 2>/dev/null
-        mv -f "$_cm_dir/compat-verified.new" "$_cm_dir/compat-verified" 2>/dev/null \
-            || rm -f "$_cm_dir/compat-verified.new" 2>/dev/null
+    publish_app_file manual-install "$_ri_line"
+    say "INSTALL_RECORDED $PACK_ID kernel=$PACK_HOST_KERNEL"
+}
+
+# ---------------------------------------------------------------------------
+# Crash guard for the boot autoload.
+#
+# A driver that panics the kernel while the boot autoload loads it would do it again at
+# every boot. So the autoload arms a marker -- this boot's id, synced to disk -- right
+# before it swaps the drivers, and disarms it when the swap fails the ordinary way (the
+# factory driver is back), or once the phone has stayed up CRASH_HOLD_S seconds after the
+# load (`crash-hold`, detached). A marker from another boot at the next autoload means that
+# boot loaded our driver and went down inside the window: this boot does not load.
+#
+# The window, 240 s after the load. The panics a driver load sets off are reported within
+# it: a soft lockup at 20 s and an RCU stall at 21 s (the GKI defaults), the WLAN firmware
+# and SSR watchdogs our qca can trip within tens of seconds, and a hung task (if the ROM
+# panics on one) at the first check after its 120 s timeout -- up to 240 s. Any longer and
+# more ordinary reboots land inside it.
+#
+# The threshold, two such boots in a row (a boot that stays up for the window resets the
+# count), unless the boot reason settles it at once. `sys.boot.reason` (bootstat; else
+# `ro.boot.bootreason`) naming a panic or a watchdog stops the autoload on the first one.
+# Naming a reboot or shutdown someone asked for (userrequested, shell/adb, OTA, recovery,
+# bootloader) does not count at all; that boot is only skipped. Anything else -- empty,
+# a bare `reboot`, a cold power-on after a hard freeze -- counts once. So an ordinary
+# reboot inside the window costs at most one boot without the autoload, and never stops it
+# for good; a real crash loop is stopped after its second crash at the latest.
+#
+# Stopped means `autoload-stopped` holds the reason; every later autoload exits before
+# loading (rc=25, no receipt) until the person turns the autoload back on, which clears
+# these files (BootModuleManager.enableWithCheck). The app reads the reason and says it.
+#
+# One set of files for both autoload paths whenever the boot module is installed (its
+# payload state, readable before the first unlock), so that the app's job after unlock --
+# which runs `boot` itself when service.sh deferred to it -- sees what service.sh saw. A
+# boot that was skipped is remembered (`autoload-skip`), so the job cannot load what
+# service.sh refused in the same boot. Without the module (job-only mode) they live in
+# this run's state.
+CRASH_HOLD_S=240
+CRASH_STRIKES_MAX=2
+crash_dir() {
+    _cdm="/data/adb/modules/$BOOT_MODULE_ID/payload"
+    if [ -d "$_cdm" ]; then
+        mkdir -p "$_cdm/state" 2>/dev/null
+        echo "$_cdm/state"
+    else
+        echo "$STATE"
     fi
-    say "COMPAT_VERIFIED $PACK_ID kernel=$PACK_HOST_KERNEL"
+}
+boot_reason() {
+    _br=$(getprop sys.boot.reason 2>/dev/null)
+    [ -n "$_br" ] || _br=$(getprop ro.boot.bootreason 2>/dev/null)
+    printf '%s' "$_br"
+}
+# panic, user or unknown, for a boot reason.
+crash_evidence() {
+    case "$1" in
+        *panic*|*watchdog*|*wdog*|*wdt*|*hw_reset*|*oops*|*crash*|*abnormal*) echo panic ;;
+        *userrequested*|reboot,shell*|reboot,adb*|*,ota*|reboot,recovery*|reboot,bootloader*|shutdown,*) echo user ;;
+        *) echo unknown ;;
+    esac
+}
+# 0: go ahead. 25: not this boot, CRASH_GUARD_WHY says why (`autoload stopped:` when it is
+# for good).
+crash_guard_check() {
+    CRASH_GUARD_WHY=
+    _cg_dir=$(crash_dir)
+    if [ -s "$_cg_dir/autoload-stopped" ]; then
+        CRASH_GUARD_WHY="autoload stopped: $(head -n 1 "$_cg_dir/autoload-stopped")"
+        return 25
+    fi
+    _cg_boot=$(boot_id)
+    if [ -n "$_cg_boot" ] && [ "$(cat "$_cg_dir/autoload-skip" 2>/dev/null)" = "$_cg_boot" ]; then
+        CRASH_GUARD_WHY="not this boot: already skipped once in this boot"
+        return 25
+    fi
+    _cg_mark=$(cat "$_cg_dir/autoload-loading" 2>/dev/null)
+    if [ -z "$_cg_mark" ] || [ "$_cg_mark" = "$_cg_boot" ]; then
+        return 0
+    fi
+    rm -f "$_cg_dir/autoload-loading"
+    _cg_reason=$(boot_reason)
+    _cg_n=$(cat "$_cg_dir/autoload-strikes" 2>/dev/null)
+    case "$_cg_n" in ''|*[!0-9]*) _cg_n=0 ;; esac
+    _cg_ev=$(crash_evidence "$_cg_reason")
+    case "$_cg_ev" in
+        panic) _cg_n=$CRASH_STRIKES_MAX ;;
+        user) ;;
+        *) _cg_n=$((_cg_n + 1)) ;;
+    esac
+    echo "$_cg_n" > "$_cg_dir/autoload-strikes"
+    _cg_what="the driver was loaded at boot and the phone went down within ${CRASH_HOLD_S}s (boot reason ${_cg_reason:-unknown}: $_cg_ev"
+    if [ "$_cg_n" -ge "$CRASH_STRIKES_MAX" ]; then
+        _cg_line="$_cg_what; $_cg_n in a row)"
+        printf '%s\n' "$_cg_line" > "$_cg_dir/autoload-stopped"
+        publish_app_file autoload-stopped "$_cg_line"
+        CRASH_GUARD_WHY="autoload stopped: $_cg_line"
+    else
+        echo "$_cg_boot" > "$_cg_dir/autoload-skip"
+        CRASH_GUARD_WHY="not this boot: $_cg_what; $_cg_n of $CRASH_STRIKES_MAX)"
+    fi
+    sync
+    return 25
+}
+crash_guard_arm() {
+    boot_id > "$(crash_dir)/autoload-loading" 2>/dev/null
+    sync
+    say "CRASH_GUARD armed for ${CRASH_HOLD_S}s"
+}
+crash_guard_disarm() {
+    rm -f "$(crash_dir)/autoload-loading"
+    sync
+}
+# The phone stayed up for the window after this boot's load: the load is good, the count
+# starts again. Detached, so that it outlives the caller (service.sh, or su for the app).
+crash_guard_hold() {
+    _ch_launcher=
+    command -v setsid >/dev/null 2>&1 && _ch_launcher=setsid
+    $_ch_launcher sh "$0" crash-hold "$(boot_id)" </dev/null >/dev/null 2>&1 &
+}
+cmd_crash_hold() {
+    sleep "$CRASH_HOLD_S"
+    _ch_dir=$(crash_dir)
+    [ "$(cat "$_ch_dir/autoload-loading" 2>/dev/null)" = "${2:-}" ] || return 0
+    rm -f "$_ch_dir/autoload-loading" "$_ch_dir/autoload-strikes"
+    sync
 }
 
 # Why a compat pack ($1 = env) may not be tried here, or nothing. Asked before modcheck:
 # a pack built for another model is only for the same chip, whose factory driver must be
-# loaded so there is something to compare with, and the boot autoload only takes one a
-# person has already installed on this system.
+# loaded so there is something to compare with.
 compat_refusal() {
     _cr_q=$(loaded_qca_variant)
     case "$_cr_q" in
@@ -1172,10 +1323,6 @@ compat_refusal() {
             echo "chip: the factory Wi-Fi driver is $_cr_q, not qca_cld3_peach_v2 (WCN7851)"
             return 0 ;;
     esac
-    _cr_id=$(basename "$1" .env); _cr_id=${_cr_id#pack-}
-    if boot_autoload && ! compat_verified "$_cr_id"; then
-        echo 'boot autoload: not yet installed by hand on this kernel and system build'
-    fi
     return 0
 }
 
@@ -1197,11 +1344,15 @@ choose_pack() {
 # A compat pack (built for another model) needs a yes: no awdld, a missing module or
 # "cannot judge" refuses it, and so does anything `compat_refusal` says.
 #
+# The boot autoload skips, before anything else, a pack this model has not been tested with
+# (`devices.verified`) unless a person installed it on this kernel and system build.
+#
 # Nothing left: rc=21 before anything is touched, naming the first mismatched symbol of
 # each pack (`driver interface mismatch:`), or why none could be checked (`driver
-# interface unverified:`); rc=22 when the factory driver is another chip's.
+# interface unverified:`); rc=22 when the factory driver is another chip's; rc=25 when the
+# boot autoload only had packs waiting for a manual install (`autoload pending:`).
 select_pack_by_abi() {
-    _sel_fail= _sel_unv= _sel_nov= _sel_chip=
+    _sel_fail= _sel_unv= _sel_nov= _sel_chip= _sel_wait= _sel_other=
     PACK_TIER=
     factory_driver_version
     [ -n "$FACTORY_DRV_VER" ] && say "PACK_ABI factory driver version $FACTORY_DRV_VER"
@@ -1209,11 +1360,17 @@ select_pack_by_abi() {
         _id=$(basename "$_env" .env); _id=${_id#pack-}
         _tier=compat
         pack_names_model "$_env" && _tier=named
+        # The boot autoload: tested on this model, or installed by hand on this system.
+        if boot_autoload && ! pack_verified_for_model "$_env" && ! install_recorded "$_id"; then
+            say "PACK_ABI $_id autoload refused: not verified on this model and not yet installed by hand on this kernel and system build"
+            _sel_wait="${_sel_wait:+$_sel_wait }$_id"
+            continue
+        fi
         if [ "$_tier" = compat ]; then
             _why=$(compat_refusal "$_env")
             if [ -n "$_why" ]; then
                 say "PACK_ABI $_id compat refused: $_why"
-                case "$_why" in chip:*) _sel_chip=${_why#chip: } ;; esac
+                case "$_why" in chip:*) _sel_chip=${_why#chip: } ;; *) _sel_other=1 ;; esac
                 _sel_unv="${_sel_unv:+$_sel_unv; }$_id: ${_why#chip: }"
                 continue
             fi
@@ -1226,6 +1383,7 @@ select_pack_by_abi() {
             fi
             say "PACK_ABI $_id compat refused: no awdld to check it"
             _sel_unv="${_sel_unv:+$_sel_unv; }$_id: no awdld to check it"
+            _sel_other=1
             continue
         fi
         _out=$(pack_modcheck "$_env" 2>/dev/null)
@@ -1240,6 +1398,7 @@ select_pack_by_abi() {
                     [ -n "$_sel_nov" ] || _sel_nov=$_env
                 else
                     _sel_unv="${_sel_unv:+$_sel_unv; }$_id: no factory module to compare with"
+                    _sel_other=1
                 fi ;;
             *)
                 _why=$(printf '%s\n' "$_out" | sed -n 's/^MODCHECK \([^ ]*\) fail .*\(first_differ=[^ ]*\).*/\1 \2/p; s/^MODCHECK \([^ ]*\) fail .*\(first_missing=[^ ]*\).*/\1 \2/p' | head -n 1)
@@ -1248,6 +1407,7 @@ select_pack_by_abi() {
                     _sel_fail="${_sel_fail:+$_sel_fail; }$_id: ${_why:-mismatch}"
                 else
                     _sel_unv="${_sel_unv:+$_sel_unv; }$_id: ${_why:-cannot check}"
+                    _sel_other=1
                 fi ;;
         esac
     done
@@ -1277,9 +1437,13 @@ select_pack_by_abi() {
         # sentence as the chip check in preflight, which the app already turns into words.
         PREFLIGHT_RC=22
         PREFLIGHT_DETAIL="unsupported Wi-Fi driver loaded (expected qca_cld3_peach_v2; loaded=$(loaded_qca_variant))"
-    elif [ -n "$_sel_unv" ]; then
+    elif [ -n "$_sel_other" ]; then
         PREFLIGHT_RC=21
         PREFLIGHT_DETAIL="driver interface unverified: $_sel_unv"
+    elif [ -n "$_sel_wait" ]; then
+        # Not a failure: the boot autoload leaves these to a person. No receipt (cmd_boot).
+        PREFLIGHT_RC=25
+        PREFLIGHT_DETAIL="autoload pending: $_sel_wait not verified on this model and not yet installed by hand on this kernel and system build"
     else
         return 0
     fi
@@ -3260,10 +3424,24 @@ cmd_boot() {
         fi
     done
 
+    # The boot autoload's crash guard: a boot that went down right after the last autoload
+    # does not load again (see "Crash guard" above). Not a failure, so no receipt.
+    if boot_autoload && ! crash_guard_check; then
+        say "AUTOLOAD_SKIPPED $CRASH_GUARD_WHY"
+        wifi_back_after_refusal
+        stop_guard || true
+        rm -f "$STATE/boot-running"
+        return 25
+    fi
+
     if ! preflight_check; then
         wifi_back_after_refusal
         stop_guard || true
         rm -f "$STATE/boot-running"
+        if [ "$PREFLIGHT_RC" = 25 ]; then
+            say "AUTOLOAD_SKIPPED $PREFLIGHT_DETAIL"
+            return 25
+        fi
         boot_receipt "$PREFLIGHT_RC" preflight "$PREFLIGHT_DETAIL"
         return "$PREFLIGHT_RC"
     fi
@@ -3307,10 +3485,13 @@ cmd_boot() {
     }
 
     # Same reason as in `cmd_start`: `if ! load_stack` would report rc=0.
+    boot_autoload && crash_guard_arm
     _dm_t0=$(dmesg_now)
     load_stack
     rc=$?
     if [ "$rc" != 0 ]; then
+        # The ordinary way to fail: the factory driver goes back, nothing crashed.
+        boot_autoload && crash_guard_disarm
         say "DRIVER_SWAP_FAILED rc=$rc"
         _why=$(module_refusal "$_dm_t0")
         [ -n "$_why" ] && say "DRIVER_REFUSED $_why"
@@ -3337,12 +3518,16 @@ cmd_boot() {
     rm -f "$STATE/boot-running"
     publish_ko_fp || true
     dump_radio_snapshot || true
-    # A compat pack a person installed, with the link up: it is now known to load on this
-    # kernel and system build, and the boot autoload may take it (`compat_verified`).
-    if [ "${PACK_TIER:-}" = compat ] && ! boot_autoload && [ -e "$PCI/$AWDL_IF" ]; then
-        compat_mark_verified
+    # A pack a person installed, with the link up: it is now known to load on this kernel
+    # and system build, and the boot autoload may take it (`install_recorded`).
+    if ! boot_autoload && [ -e "$PCI/$AWDL_IF" ]; then
+        record_install
     fi
     boot_receipt 0
+    if boot_autoload; then
+        crash_guard_hold
+    fi
+    return 0
 }
 
 # Runtime radio sharing -- the two states the switch on the app's feature page
@@ -4009,6 +4194,7 @@ case "${1:-status}" in
     exclusive) cmd_exclusive ;;
     status) cmd_status ;;
     survey) cmd_survey ;;
+    crash-hold) cmd_crash_hold "$@" ;;
     guard) cmd_guard ;;
     watch) cmd_watch ;;
     *)

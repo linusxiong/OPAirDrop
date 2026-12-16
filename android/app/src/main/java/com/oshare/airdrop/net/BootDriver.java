@@ -22,6 +22,7 @@ public final class BootDriver {
     private static final String KEY_BOOT_MODE = "auto_boot_mode";
     private static final String KEY_UNINSTALLED = "uninstalled";
     private static final String KEY_MODULE_MIGRATE_VER = "boot_module_migrate_ver";
+    private static final String KEY_AUTOLOAD_STOPPED = "autoload_stopped";
     private static final int JOB_ID = 0x4F504254;
     public static final String MODE_MODULE = "module";
     public static final String MODE_JOB = "job";
@@ -70,6 +71,22 @@ public final class BootDriver {
         context.getApplicationContext()
                 .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putBoolean(KEY_UNINSTALLED, value).apply();
+    }
+
+    /**
+     * 开机自动加载被崩溃守卫停掉时的原因（脚本 {@code autoload-stopped} 那一行）；没停为空串。
+     * 功能页那一行据此说明发生了什么、怎么重新打开。
+     */
+    public static String autoloadStopped(Context context) {
+        return context.getApplicationContext()
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_AUTOLOAD_STOPPED, "");
+    }
+
+    public static void setAutoloadStopped(Context context, String reason) {
+        context.getApplicationContext()
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY_AUTOLOAD_STOPPED, reason == null ? "" : reason).apply();
     }
 
     public static int moduleMigrateCheckedVersion(Context context) {

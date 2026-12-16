@@ -154,30 +154,162 @@ public class AwdlStackScriptTest {
     // ------------------------------------------------------------------ boot autoload
 
     @Test
-    public void theBootAutoloadTakesACompatPackOnlyAfterAManualInstallOnThisBuild() throws Exception {
+    public void theBootAutoloadTakesAnUntestedPackOnlyAfterAManualInstallOnThisBuild() throws Exception {
         pack("op15-kmi6a17", "PLK110", "6.12.*-android16-6*", "");
         fakeAwdld();
         modcheck("op15-kmi6a17", 0, "MODCHECK summary ok kallsyms=complete");
         // By hand: taken.
         assertEquals("rc=0 pack=op15-kmi6a17 tier=compat", select());
-        // At boot, before any manual install: refused before modcheck.
+        // At boot, before any manual install: skipped before modcheck, as rc=25 (no receipt).
         String before = sh("BOOT_AUTOLOAD=1; " + SELECT);
-        assertTrue(before, before.startsWith("rc=21 ") && before.contains("not yet installed by hand"));
-        // The manual install writes the marker; the next boot takes the pack.
-        sh("use_pack \"$BASE/pack-op15-kmi6a17.env\"; compat_mark_verified >/dev/null");
+        assertTrue(before, before.startsWith("rc=25 ") && before.contains("autoload pending: op15-kmi6a17"));
+        // The manual install records itself; the next boot takes the pack.
+        sh("use_pack \"$BASE/pack-op15-kmi6a17.env\"; record_install >/dev/null");
         assertEquals("pack=op15-kmi6a17 kernel=" + uname + " build=OPPO/PMA120/OP5D:16/BP2A/V.1:user/release-keys",
-                read(new File(base, "state/compat-verified")).trim());
+                read(new File(base, "state/manual-install")).trim());
         assertEquals("rc=0 pack=op15-kmi6a17 tier=compat", sh("BOOT_AUTOLOAD=1; " + SELECT));
         // The same line the app and the boot module's guard build.
-        assertEquals(KernelPayload.compatLine("op15-kmi6a17", uname, props.get("ro.build.fingerprint")),
-                read(new File(base, "state/compat-verified")).trim());
-        // An OTA: new build id, the marker no longer matches.
+        assertEquals(KernelPayload.installLine("op15-kmi6a17", uname, props.get("ro.build.fingerprint")),
+                read(new File(base, "state/manual-install")).trim());
+        // An OTA: new build id, the record no longer matches.
         props.put("ro.build.fingerprint", "OPPO/PMA120/OP5D:16/BP2A/V.2:user/release-keys");
-        assertTrue(sh("BOOT_AUTOLOAD=1; " + SELECT).contains("not yet installed by hand"));
-        // A named pack needs no marker at boot.
+        assertTrue(sh("BOOT_AUTOLOAD=1; " + SELECT).contains("autoload pending"));
+        // A pack that names this model but was never tested on it waits too.
         pack("t15", "PMA120", "6.12.*-android16-6*", "");
         modcheck("t15", 0, "MODCHECK summary ok kallsyms=complete");
+        assertTrue(sh("BOOT_AUTOLOAD=1; " + SELECT).contains("autoload pending: t15 op15-kmi6a17"));
+        // One that lists this model in devices.verified goes straight through.
+        pack("t15", "PMA120", "6.12.*-android16-6*", "", "canoe", "SM8850", "PMA120");
         assertEquals("rc=0 pack=t15 tier=named", sh("BOOT_AUTOLOAD=1; " + SELECT));
+        // Verified for another model only: not for this one.
+        pack("t15", "PMA120", "6.12.*-android16-6*", "", "canoe", "SM8850", "PLZ110");
+        assertTrue(sh("BOOT_AUTOLOAD=1; " + SELECT).contains("autoload pending"));
+        // A verified pack that does not fit still fails as a mismatch, waits are only noted.
+        pack("t15", "PMA120", "6.12.*-android16-6*", "", "canoe", "SM8850", "PMA120");
+        modcheck("t15", 1, "MODCHECK qca.ko fail imports=1 differ=1 missing=0 first_differ=x refs=3");
+        String mixed = sh("BOOT_AUTOLOAD=1; " + SELECT);
+        assertTrue(mixed, mixed.startsWith("rc=21 ") && mixed.contains("driver interface mismatch: t15"));
+    }
+
+    // ------------------------------------------------------------------ crash guard
+
+    /** Runs the autoload's crash guard as {@code cmd_boot} would, in boot {@code id}. */
+    private String guard(String id, String reason) throws Exception {
+        props.put("sys.boot.reason", reason);
+        return sh("echo " + id + " > \"$BOOT_ID_FILE\"; BOOT_AUTOLOAD=1; crash_guard_check; "
+                + "echo \"rc=$? $CRASH_GUARD_WHY\"");
+    }
+
+    /** The load: arms the guard (marker = this boot's id, synced). */
+    private void load(String id) throws Exception {
+        sh("echo " + id + " > \"$BOOT_ID_FILE\"; crash_guard_arm >/dev/null");
+        assertEquals(id, read(new File(base, "state/autoload-loading")).trim());
+    }
+
+    /** The phone stayed up for the window after the load in boot {@code id}. */
+    private void heldUp(String id) throws Exception {
+        sh("echo " + id + " > \"$BOOT_ID_FILE\"; CRASH_HOLD_S=0; cmd_crash_hold crash-hold " + id);
+    }
+
+    private boolean stopped() {
+        return new File(base, "state/autoload-stopped").isFile();
+    }
+
+    @Test
+    public void aBootThatWentDownAfterTheLoadIsSkippedAndTheSecondInARowStopsTheAutoload() throws Exception {
+        assertEquals("rc=0", guard("boot-a", ""));
+        load("boot-a");
+        // boot-a panicked: boot-b does not load, and says why.
+        String b = guard("boot-b", "");
+        assertTrue(b, b.startsWith("rc=25 not this boot") && b.contains("1 of 2"));
+        assertFalse(stopped());
+        // boot-c: nothing armed any more, it loads again; it panics as well.
+        assertEquals("rc=0", guard("boot-c", ""));
+        load("boot-c");
+        String d = guard("boot-d", "reboot");
+        assertTrue(d, d.startsWith("rc=25 autoload stopped") && d.contains("2 in a row"));
+        assertTrue(stopped());
+        // Stopped for good: every later boot, until the person turns it back on.
+        assertTrue(guard("boot-e", "").startsWith("rc=25 autoload stopped"));
+        assertTrue(guard("boot-f", "reboot,userrequested").startsWith("rc=25 autoload stopped"));
+    }
+
+    @Test
+    public void aPanicNamedByTheBootReasonStopsAtOnce() throws Exception {
+        load("boot-a");
+        String b = guard("boot-b", "kernel_panic,sysrq");
+        assertTrue(b, b.startsWith("rc=25 autoload stopped") && b.contains("kernel_panic"));
+        assertTrue(stopped());
+        load("boot-c");
+        new File(base, "state/autoload-stopped").delete();
+        new File(base, "state/autoload-strikes").delete();
+        assertTrue(guard("boot-d", "watchdog").startsWith("rc=25 autoload stopped"));
+    }
+
+    @Test
+    public void aBootThatStaysUpStartsTheCountAgain() throws Exception {
+        load("boot-a");
+        assertTrue(guard("boot-b", "").contains("1 of 2"));
+        // boot-c loads and stays up for the window: the count is back to zero.
+        assertEquals("rc=0", guard("boot-c", ""));
+        load("boot-c");
+        heldUp("boot-c");
+        assertFalse(new File(base, "state/autoload-loading").exists());
+        assertFalse(new File(base, "state/autoload-strikes").exists());
+        // boot-d loads and goes down: one strike, not two.
+        assertEquals("rc=0", guard("boot-d", ""));
+        load("boot-d");
+        String e = guard("boot-e", "");
+        assertTrue(e, e.contains("1 of 2"));
+        assertFalse(stopped());
+        // A hold from an earlier boot clears nothing of a later one.
+        load("boot-f");
+        heldUp("boot-e");
+        assertEquals("boot-f", read(new File(base, "state/autoload-loading")).trim());
+    }
+
+    @Test
+    public void aRebootSomeoneAskedForInsideTheWindowNeverStopsTheAutoload() throws Exception {
+        for (String id : new String[] {"a", "c", "e", "g"}) {
+            assertEquals("rc=0", guard("boot-" + id, ""));
+            load("boot-" + id);
+            String next = guard("boot-" + id + "2", "reboot,userrequested");
+            assertTrue(next, next.startsWith("rc=25 not this boot") && next.contains(": user"));
+            assertTrue(next, next.contains("0 of 2"));
+        }
+        assertFalse(stopped());
+        // A bare `reboot` proves nothing either way: it counts.
+        load("boot-x");
+        assertTrue(guard("boot-y", "reboot").contains("1 of 2"));
+        // The same boot asking twice (the job after the module) is not a crash.
+        load("boot-z");
+        assertEquals("rc=0", guard("boot-z", ""));
+    }
+
+    /** The job after unlock runs `boot` itself when service.sh deferred: it must not load what service.sh skipped. */
+    @Test
+    public void aSkippedBootStaysSkippedForTheJobAfterUnlock() throws Exception {
+        load("boot-a");
+        assertTrue(guard("boot-b", "").startsWith("rc=25 not this boot"));
+        String job = guard("boot-b", "");
+        assertTrue(job, job.startsWith("rc=25 not this boot: already skipped"));
+        // The next boot is a new one.
+        assertEquals("rc=0", guard("boot-c", ""));
+    }
+
+    @Test
+    public void theColdPathArmsBeforeTheLoadDisarmsOnAnOrdinaryFailureAndHoldsAfterTheReceipt() throws Exception {
+        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
+        int boot = script.indexOf("\ncmd_boot() {");
+        int check = script.indexOf("if boot_autoload && ! crash_guard_check; then", boot);
+        int preflight = script.indexOf("    if ! preflight_check; then", boot);
+        int arm = script.indexOf("boot_autoload && crash_guard_arm", boot);
+        int load = script.indexOf("\n    load_stack\n", boot);
+        int disarm = script.indexOf("boot_autoload && crash_guard_disarm", load);
+        int failed = script.indexOf("DRIVER_SWAP_FAILED", load);
+        int receipt = script.indexOf("    boot_receipt 0\n    if boot_autoload; then\n        crash_guard_hold", load);
+        assertTrue(boot > 0 && check > boot && preflight > check && arm > preflight && load > arm);
+        assertTrue(disarm > load && disarm < failed && receipt > failed);
     }
 
     // ------------------------------------------------------------------ survey
@@ -233,18 +365,23 @@ public class AwdlStackScriptTest {
     }
 
     private void pack(String id, String models, String kernel, String driverVersion) throws IOException {
-        pack(id, models, kernel, driverVersion, "canoe", "SM8850");
+        pack(id, models, kernel, driverVersion, "canoe", "SM8850", "");
+    }
+
+    private void pack(String id, String models, String kernel, String driverVersion, String board, String soc)
+            throws IOException {
+        pack(id, models, kernel, driverVersion, board, soc, "");
     }
 
     /** A pack env in the shape stageKernelAssets writes, and its (dummy) modules. */
-    private void pack(String id, String models, String kernel, String driverVersion, String board, String soc)
-            throws IOException {
+    private void pack(String id, String models, String kernel, String driverVersion, String board, String soc,
+            String verified) throws IOException {
         write(new File(base, "pack-" + id + ".env"), "PACK_ID='" + id + "'\n"
                 + "PACK_TITLE='" + id + "'\nPACK_BOARD='" + board + "'\nPACK_SOC='" + soc + "'\n"
                 + "PACK_KERNEL='" + kernel + "'\nPACK_MODEL='" + models + "'\n"
                 + "PACK_KO_QCA='qca_cld3_peach_v2." + id + ".ko'\nPACK_KO_WONDER='wonder." + id + ".ko'\n"
                 + "PACK_KO_PROVIDER=''\nPACK_KO_MAC=''\nPACK_FACTORY_WONDER='replace'\nPACK_QCA_PARAMS=''\n"
-                + "PACK_DRIVER_VERSION='" + driverVersion + "'\n", false);
+                + "PACK_DRIVER_VERSION='" + driverVersion + "'\nPACK_VERIFIED='" + verified + "'\n", false);
         write(new File(base, "qca_cld3_peach_v2." + id + ".ko"), "ko", false);
         write(new File(base, "wonder." + id + ".ko"), "ko", false);
     }
@@ -293,8 +430,12 @@ public class AwdlStackScriptTest {
         env.put("STOCK_KO_DIRS", new File(root, "vendor_dlkm").getPath());
         env.put("MODCHECK_REF_DIRS", new File(root, "vendor_dlkm").getPath());
         env.put("SYS_PCI", new File(root, "pci").getPath());
+        env.put("BOOT_ID_FILE", new File(root, "boot_id").getPath());
         env.put("PATH", new File(root, "bin").getPath() + File.pathSeparator + env.get("PATH"));
         env.remove("PACK");
+        if (!new File(root, "boot_id").isFile()) {
+            write(new File(root, "boot_id"), "boot-0\n", false);
+        }
         env.remove("BOOT_AUTOLOAD");
         Process proc = pb.start();
         String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);

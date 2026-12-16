@@ -70,6 +70,11 @@ public final class DriverSetup {
     private static final AtomicLong POWER_SEQ = new AtomicLong(System.currentTimeMillis());
     /** 脚本拿不到驱动栈锁（另一个装/卸/休眠/唤醒正在跑）时的退出码，见 awdl-stack.sh 的 {@code locked}。 */
     static final int STACK_BUSY_RC = 23;
+    /**
+     * The boot autoload did not load, on purpose: its crash guard (the last boot went down right
+     * after loading the driver) or no pack it may take at boot. Not a failure; no receipt.
+     */
+    public static final int AUTOLOAD_SKIPPED_RC = 25;
     /** awdld 已接手 power-req 却超过 {@link #POWER_DONE_MS} 没给结果；与 coreutils timeout 同值。 */
     static final int CTL_TIMEOUT_RC = 124;
     private static volatile java.util.Set<String> bundledKoFingerprints;

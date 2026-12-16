@@ -73,6 +73,7 @@ kernel/packs/<id>/
 | `match.board` | 与 `ro.board.platform` 比较（也接受 `ro.vendor.qti.soc_name`）；与下一项命中其一即可 |
 | `match.soc_model` | `ro.soc.model` 以它开头即算命中（不区分大小写） |
 | `match.model` | 可选。这个包是为哪些机型（`ro.product.model`，不区分大小写，整串相等）编的。**只决定先后，不拦人**：写了本机机型的包是「本机包」，排在前面；平台与内核对得上、却没写本机机型的包是「兼容包」，排在后面，而且只有原厂模块逐个接口比对通过才装（见下文「兼容包」）。一加 15 与 15T 平台、SoC、Wi-Fi 芯片都一样，原厂 Wi-Fi 模块却不同（qcacld 137C 与 144V），所以为一台编的模块在另一台上只能当兼容包试。没写 `match.model` 的包对任何机型都是兼容包 |
+| `devices.verified` | 在哪些机型（`ro.product.model`）上用**这个包**实测过。只对这个包、这个包的内核算数：15T 在 `canoe` 里测过，不等于它在别的包上也测过。开机自动加载只直接加载列了本机型的包（见下文「开机自动加载」）；`[]` 表示谁都没测过 |
 | `driver_version` | 可选。包里 qca 是从哪个 qcacld 版本编的，例如 `5.2.1.144V`（原厂 `qca_cld3_peach_v2.ko` 的 `.rodata` 里就有这个串）。兼容包里，与本机原厂驱动版本相同的排在前面。现有的包都没写；不写就按 id |
 | `match.kernel` | `uname -r` 的 shell glob（只支持 `*` 与 `?`）。平台命中但内核不符时不加载，这样 OTA 换了 GKI 也不会去 `insmod` 不兼容的模块。glob 要写到 KMI 代数（如 `6.12.*-android16-5*`）：`android16-5` 与 `android16-6` 的符号 CRC 有三百多个不同，一代编的模块另一代装不上 |
 | `match.wifi_pci` | 说明性字段。目前所有包都是 WCN7851，芯片校验仍由预检统一完成 |
@@ -98,7 +99,7 @@ kernel/packs/<id>/
    - `DriverSetup.unpack()` 只解压候选包的 `.ko`，别的包的模块不落盘，以前留下的也会清掉；
    - "有新驱动"的指纹按候选包的 qca + wonder 计算，脚本选中其中任何一个都算最新；
    - 首页「芯片」一行按 `KernelPayload.support()` 分四种说法：不是 SM8850（本版只适用于 SM8850）；是 SM8850 但这一代内核还没有包（报出内核，例如 `6.12-android16-7`）；有本机包（支持）；只有兼容包（可尝试，安装前先和系统比对）；
-   - 开机自动加载前的校验、以及开机模块 `service.sh` 的守卫，都由全部包生成。没有命中任何包时，模块自行禁用；只有兼容包时见下文「开机自动加载」。
+   - 开机自动加载前的校验、以及开机模块 `service.sh` 的守卫，都由全部包生成。没有命中任何包时，模块自行禁用；命中的包都没在本机型上实测过时见下文「开机自动加载」。
 3. **脚本侧**，`awdl-stack.sh` 遍历 `$BASE/pack-*.env`，用同一规则找候选包（`matching_packs`），然后设置 `KO_QCA`、`KO_WONDER`、`KO_PROVIDER`、`KO_MAC`。预检的最后一步 `select_pack_by_abi` 按顺序再按接口挑一次：
    - 对每个候选包跑 `awdld modcheck`：包里每个模块导入的每个符号，CRC 必须和手机上**已加载**的原厂模块导入同一符号时的 CRC 一致（已加载说明内核认它），而且符号必须存在（`/proc/kallsyms`、原厂模块或包里别的模块提供）。这正是 `insmod` 时内核要查的东西，只是提前在动 Wi-Fi 之前、只看文件就查完；
    - 取第一个通过的包，记进 `state/pack-chosen`，同一次开机里 `stop`、`status` 都用它；日志里是 `PACK_SELECTED <id> tier=named|compat`；
@@ -124,24 +125,36 @@ App（`KernelPayload.candidates`）、脚本（`matching_packs`）和开机守�
 
 - **原厂驱动必须是已加载的 `qca_cld3_peach_v2`（WCN7851）。** `/vendor_dlkm` 里可能同时有 `kiwi_v2`（WCN7850）、`wcn7750` 等别的变体，那是别的芯片，驱动包解决不了：都不合时 `rc=22`，detail 是 `unsupported Wi-Fi driver loaded (expected qca_cld3_peach_v2; loaded=qca_cld3_kiwi_v2)`，App 会说出芯片型号。原厂驱动没加载时没有东西可比，也不装；
 - **`awdld modcheck` 必须明确说合用（退出码 0）。** 没有 `awdld`、包的模块缺失（2）、没有可比的原厂模块（3）都算判不了，不装；
-- **开机自动加载只在手动装成功过之后**（见下）。
+- **开机自动加载只在手动装成功过之后**（见下；这一条对没实测过的本机包也一样）。
 
 `modcheck` 只看导入符号的 CRC。结构体布局、kCFI、固件接口它都看不到，所以兼容包通过比对也只是「可以试」：首页标「可尝试」，README 里没有实测的机型都标「未实测」。
 
 ### 开机自动加载
 
-开机时没人看着，装坏了只能等人发现 Wi-Fi 没了，所以兼容包只有在**同一个包已经在同一个内核版本（`uname -r`）和同一个系统版本（`ro.build.fingerprint`，取不到时 `ro.build.display.id`）上手动装成功过**之后，才会在开机时加载：
+开机时没人看着，装坏了只能等人发现 Wi-Fi 没了。所以开机自动加载只直接加载**在本机型上实测过的包**（这个包的 `devices.verified` 列了本机型）；别的包——不论是本机包（写了本机型、但没实测过，例如现在的 `op15-*`）还是兼容包——都要**同一个包已经在同一个内核版本（`uname -r`）和同一个系统版本（`ro.build.fingerprint`，取不到时 `ro.build.display.id`）上手动装成功过**，才会在开机时加载：
 
-- 手动安装（首页、功能页、或打开接收时自动装）用兼容包装成功、AWDL 接口起来以后，脚本的 `compat_mark_verified` 写一行 `pack=<id> kernel=<uname -r> build=<fingerprint>`：写进本次的 `state/compat-verified`、开机模块的 `payload/state/compat-verified`（模块已存在时；App 部署或重新部署模块时也会从自己的 state 拷过去），以及 App 能读的 `files/compat-verified`；
-- 开机模块的 `service.sh`：命中的包里有本机包就照常加载；只有兼容包时，那一行必须与本机此刻一字不差，否则在 `boot.log` 写 `compat pending: …; nothing loaded` 后什么都不做地退出——不自禁，手动装成功后下次开机就能加载；
+- 手动安装（首页、功能页、或打开接收时自动装）装成功、AWDL 接口起来以后，脚本的 `record_install` 写一行 `pack=<id> kernel=<uname -r> build=<fingerprint>`：写进本次的 `state/manual-install`、开机模块的 `payload/state/manual-install`（模块已存在时；App 部署或重新部署模块时也会从自己的 state 拷过去），以及 App 能读的 `files/manual-install`；
+- 开机模块的 `service.sh`：命中的包里有本机型实测过的、或者那一行与本机此刻一字不差的，照常加载；否则在 `boot.log` 写 `autoload pending: …; nothing loaded` 后什么都不做地退出——不自禁，手动装成功后下次开机就能加载；
 - 没有 Root 模块管理器时的兜底（解锁后的 `BootDriverJob`）用同一条规则（`KernelPayload.autoloadAllowedForDevice`），并以 `BOOT_AUTOLOAD=1` 调脚本；
-- 脚本自己在开机路径（`BOOT_AUTOLOAD=1` 或 `BASE` 在开机模块目录里）也再查一遍：本机包没过、兼容包又没手动装成功过时，兼容包不会被选中。
+- 脚本自己在开机路径（`BOOT_AUTOLOAD=1` 或 `BASE` 在开机模块目录里）也再查一遍：没实测过又没手动装成功过的包不会被选中；只剩这种包时以 `rc=25`（`autoload pending:`）退出，不写回执。
 
-系统 OTA 之后内核或 fingerprint 变了，那一行就不再匹配，开机时又什么都不做，直到再手动装成功一次。
+系统 OTA 之后内核或 fingerprint 变了，那一行就不再匹配，开机时又什么都不做，直到再手动装成功一次。功能页「开机自动加载驱动」那一行此时写「等一次手动安装」。
 
-### 同一机型、同一内核代数的几个包
+**从 1.0.7.1 及更早版本升级**：那时为本机型编的包（例如一加 15 的 `op15-*`）开机就会加载。现在它们没有实测记录，升级后第一次开机不会自动加载，要先手动装一次；开启时的提示和功能页都会这么说。
 
-一加 15 的海外 16.0.10.601 与 ColorOS 17 机型相同、KMI 都是 `android16-6`，只在 cfg80211 的一个导出 CRC 上不同，所以有 `op15-kmi6` 与 `op15-kmi6a17` 两个包。两个都解到手机上，`select_pack_by_abi` 挑对得上的那个。
+### 开机自动加载的崩溃守卫
+
+驱动要是在开机加载时让内核崩溃，下次开机会再来一遍，手机就进了重启循环。所以开机路径（模块与解锁后兜底两条都走脚本 `cmd_boot`）在换驱动之前写一个记号（本次开机的 boot id，`sync` 落盘到 `state/autoload-loading`），换驱动按普通方式失败（原厂驱动已装回）时立即清掉，成功时由一个脱离的后台进程（`awdl-stack.sh crash-hold`）在**加载后 240 秒**清掉，并把计数归零。
+
+下次开机加载前若发现别的开机留下的记号，说明那次开机加载了驱动、却没撑过这 240 秒，这次就不加载（`rc=25`，日志 `AUTOLOAD_SKIPPED`，不写回执），并按开机原因（`sys.boot.reason`，取不到时 `ro.boot.bootreason`）计数：
+
+- 原因里有 panic、watchdog、hw_reset 之类：直接停用；
+- 是有人要求的重启或关机（`userrequested`、`shell`、`adb`、OTA、recovery、bootloader、`shutdown,*`）：不计数，只跳过这一次；
+- 其他（空、光秃秃的 `reboot`、硬冻屏后长按开机的冷启动）：计一次，**连续两次**就停用。中间只要有一次加载后撑过了 240 秒，计数就归零。
+
+停用时脚本写 `state/autoload-stopped`（原因一行），此后开机都不再加载；App 启动时读到它，会关掉「开机自动加载驱动」并移除开机模块，功能页那一行写明原因。人确认后在那里重新打开，`enableWithCheck` 会清掉这几个记账文件，重新计数。
+
+为什么是 240 秒、两次：驱动加载引发的崩溃都在这段时间里报出来——软锁死 20 秒、RCU 停滞 21 秒（GKI 默认值），qca 可能触发的 WLAN 固件 / SSR 看门狗几十秒，挂起任务（ROM 若设成挂起即 panic）在 120 秒超时后的第一次检查，最晚 240 秒。窗口再长，落在里面的正常重启就更多。两次是为了不让一次普通的重启（开机原因又没写清楚）永久关掉自动加载：最坏只少一次开机自动加载；而真的崩溃循环，最迟在第二次崩溃后停下。
 
 ## 没有合用包的手机：自动上报与离线核对
 
@@ -201,5 +214,5 @@ GLITCHTIP_TOKEN=… tools/abi-check.py --fetch <事件 JSON 的 URL>
 ## 限制
 
 - 驱动包解决的是"同一颗 WCN7851、不同 SoC 或内核"的问题。WCN7850（`kiwi_v2`，`17cb:1107`）等其他芯片，要先把 passthru/AWDL 改动移植到对应驱动，这不是加一个包能解决的。
-- 匹配粒度是平台加内核 glob，机型只决定先后。兼容包靠 `modcheck` 把关，而 `modcheck` 只看导入符号的 CRC：结构体布局、kCFI、固件接口不在它眼里，所以兼容包是「可以试」，第一次手动安装就是实测，开机自动加载也要等它成功过一次。
+- 匹配粒度是平台加内核 glob，机型只决定先后。兼容包靠 `modcheck` 把关，而 `modcheck` 只看导入符号的 CRC：结构体布局、kCFI、固件接口不在它眼里，所以兼容包是「可以试」，第一次手动安装就是实测，开机自动加载也要等它成功过一次（没实测过的本机包同样）。
 - 同一机型、同一 KMI 代数下，系统版本不同也可能让厂商模块的接口变化：例如 15T 的 `PLZ110_16.0.5.701` 还没有原厂 Wonder，cnss2 里缺 `cnss_set_vendor_wonder_priv_data`。这类情况由脚本的预检兜住（`factory_wonder: replace` 的包要求系统里有原厂 `wonder.ko`，否则 rc=21 `system too old`），内核真的拒绝加载时，原因（`unknown symbol …`）会写进回执。
