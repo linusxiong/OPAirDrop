@@ -711,7 +711,7 @@ public final class HomePage {
                 }
             }
         };
-        chrome.setRowAction(rootRow, true, Scheme.CORNERS_BOTTOM, () -> {
+        chrome.setRowAction(rootRow, true, null, () -> {
             chrome.say(L10n.tr("正在重新检测 root 权限", "正在重新偵測 root 權限", "Re-checking root access", "root 権限を再確認しています", "root 권한을 다시 확인하는 중"));
             RootInfo.probe(host, applyRootInPlace);
         });
@@ -720,7 +720,31 @@ public final class HomePage {
         if (!root.checked) {
             RootInfo.probe(host, applyRootInPlace);
         }
+
+        card.addView(chrome.divider(), chrome.insetDivider());
+        chrome.addRow(card, chipRow(), chrome.rowHeight());
         return card;
+    }
+
+    /**
+     * 芯片一行：本机 SoC，以及随包驱动认不认这台机器。本分支只带 SM8850（canoe）的驱动包，
+     * 别的芯片在这里就能看出来，不用等到点【安装】才被拒。纯展示，不挂点击。
+     */
+    private View chipRow() {
+        String soc = com.oshare.airdrop.net.KernelPayload.socLabel();
+        boolean supported = com.oshare.airdrop.net.KernelPayload.forDevice(host) != null;
+        String shown = soc.isEmpty() ? L10n.tr("未知芯片", "未知晶片", "Unknown chip", "不明なチップ", "알 수 없는 칩") : soc;
+        String subtitle = supported
+                ? L10n.fmt("%s · 随包驱动适用", "%s · 隨附驅動適用", "%s · bundled driver fits", "%s · 同梱ドライバ対応", "%s · 내장 드라이버 지원", shown)
+                : L10n.fmt("%s · 本版只适用于 SM8850", "%s · 本版只適用於 SM8850", "%s · this build is for SM8850 only", "%s · 本ビルドは SM8850 専用", "%s · 이 빌드는 SM8850 전용", shown);
+        TextView status = chrome.statusLabel(
+                supported ? L10n.tr("支持", "支援", "Supported", "対応", "지원")
+                        : L10n.tr("不支持", "不支援", "Unsupported", "非対応", "미지원"),
+                supported ? S.accent : S.red);
+        return chrome.featureRow(
+                IconView.CHIP,
+                L10n.tr("芯片", "晶片", "Chip", "チップ", "칩"),
+                subtitle, status);
     }
 
     /**

@@ -39,7 +39,10 @@ public final class AboutActivity extends Activity {
     private static final String REPO = "https://github.com/linusxiong/OPAirDrop";
     /** 开发作者酷安主页。 */
     private static final String AUTHOR_UID = "5052885";
-    private static final String AUTHOR_URL = "https://www.coolapk.com/u/" + AUTHOR_UID;
+    /** 骁龙 8 至尊版 Gen 5（SM8850）分支维护者的酷安 UID。 */
+    private static final String MAINTAINER_UID = "46267408";
+    /** 维护者在酷安上的名字，与头像 {@code maintainer_avatar} 一起显示。 */
+    private static final String MAINTAINER_NAME = "fc4ce69c";
 
     private Chrome chrome;
     private Scheme S;
@@ -72,6 +75,9 @@ public final class AboutActivity extends Activity {
 
         body.addView(chrome.sectionTitle(L10n.tr("开发作者", "開發作者", "Developer", "開発者", "개발자")));
         body.addView(authorCard(), chrome.margins(0, 16));
+
+        body.addView(chrome.sectionTitle(L10n.tr("维护", "維護", "Maintainer", "メンテナー", "관리자")));
+        body.addView(maintainerCard(), chrome.margins(0, 16));
 
         com.oshare.airdrop.ui.BounceScrollView scroll = chrome.scroller(body);
         scroll.setHorizontalBounceEnabled(true);
@@ -343,13 +349,23 @@ public final class AboutActivity extends Activity {
 
     /** 开发作者：圆形头像 + 作者名「いいの」+ 右侧箭头，点击跳转酷安主页。 */
     private View authorCard() {
+        return personCard(R.drawable.author_avatar, "いいの", AUTHOR_UID);
+    }
+
+    /** 维护（骁龙 8 至尊版 Gen 5 / SM8850 分支）：与开发作者同样式。 */
+    private View maintainerCard() {
+        return personCard(R.drawable.maintainer_avatar, MAINTAINER_NAME, MAINTAINER_UID);
+    }
+
+    /** 一行人：圆形头像 + 名字 + 右侧箭头，点击跳转此人的酷安主页。 */
+    private View personCard(int avatarRes, String displayName, String coolapkUid) {
         LinearLayout card = chrome.rowCard();
         LinearLayout row = chrome.row();
         row.setGravity(Gravity.CENTER_VERTICAL);
 
         int avatarSize = chrome.dp(44);
         ImageView avatar = new ImageView(this);
-        avatar.setImageResource(R.drawable.author_avatar);
+        avatar.setImageResource(avatarRes);
         avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
         avatar.setOutlineProvider(new ViewOutlineProvider() {
             @Override
@@ -360,7 +376,7 @@ public final class AboutActivity extends Activity {
         avatar.setClipToOutline(true);
         row.addView(avatar, new LinearLayout.LayoutParams(avatarSize, avatarSize));
 
-        TextView name = chrome.text("いいの", 15, true, S.text);
+        TextView name = chrome.text(displayName, 15, true, S.text);
         LinearLayout.LayoutParams nameLp = chrome.mm(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         nameLp.leftMargin = chrome.dp(12);
         row.addView(name, nameLp);
@@ -368,14 +384,15 @@ public final class AboutActivity extends Activity {
         row.addView(chevron());
 
         chrome.addRow(card, row, chrome.rowHeight());
-        chrome.setRowAction(row, true, Scheme.CORNERS_ALL, this::openAuthorCoolApk);
+        chrome.setRowAction(row, true, Scheme.CORNERS_ALL, () -> openCoolApk(coolapkUid));
         return card;
     }
 
-    /** 优先唤起酷安 App 打开作者主页，未安装时回退到系统浏览器。 */
-    private void openAuthorCoolApk() {
+    /** 优先唤起酷安 App 打开某人的主页，未安装时回退到系统浏览器。 */
+    private void openCoolApk(String uid) {
+        String url = "https://www.coolapk.com/u/" + uid;
         try {
-            Intent appIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("coolmarket://u/" + AUTHOR_UID));
+            Intent appIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("coolmarket://u/" + uid));
             appIntent.setPackage("com.coolapk.market");
             startActivity(appIntent);
             return;
@@ -383,14 +400,14 @@ public final class AboutActivity extends Activity {
             // 回退尝试酷安接管 https 链接或系统浏览器
         }
         try {
-            Intent webInApp = new Intent(Intent.ACTION_VIEW, Uri.parse(AUTHOR_URL));
+            Intent webInApp = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
             webInApp.setPackage("com.coolapk.market");
             startActivity(webInApp);
             return;
         } catch (ActivityNotFoundException ignored) {
             // 未安装酷安，回退浏览器
         }
-        open(AUTHOR_URL);
+        open(url);
     }
 
     /** 打开一个链接。没有浏览器时不能静默——把地址本身交出来，人还能抄走。 */

@@ -247,6 +247,20 @@ public final class KernelPayload {
         return out.toString(StandardCharsets.UTF_8.name());
     }
 
+    /**
+     * 给首页「环境」那行看的芯片名：SoC 型号加平台代号，例如 {@code SM8850 · canoe}。
+     * 读不到的部分省掉；两样都读不到时返回空串。
+     */
+    public static String socLabel() {
+        String model = Build.SOC_MODEL == null || Build.UNKNOWN.equals(Build.SOC_MODEL)
+                ? "" : Build.SOC_MODEL.trim();
+        String platform = systemProperty("ro.board.platform").trim();
+        if (model.isEmpty()) {
+            return platform;
+        }
+        return platform.isEmpty() || platform.equalsIgnoreCase(model) ? model : model + " · " + platform;
+    }
+
     private static String systemProperty(String key) {
         try {
             // SystemProperties 是 @hide API，SDK 编不过，走反射拿（与 HangUp/Notices 相同）。
