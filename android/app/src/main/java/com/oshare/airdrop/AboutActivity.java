@@ -349,16 +349,19 @@ public final class AboutActivity extends Activity {
 
     /** 开发作者：圆形头像 + 作者名「いいの」+ 右侧箭头，点击跳转酷安主页。 */
     private View authorCard() {
-        return personCard(R.drawable.author_avatar, "いいの", AUTHOR_UID);
+        return personCard(R.drawable.author_avatar, "いいの", null, AUTHOR_UID);
     }
 
     /** 维护（骁龙 8 至尊版 Gen 5 / SM8850 分支）：与开发作者同样式。 */
     private View maintainerCard() {
-        return personCard(R.drawable.maintainer_avatar, MAINTAINER_NAME, MAINTAINER_UID);
+        return personCard(R.drawable.maintainer_avatar, MAINTAINER_NAME,
+                L10n.tr("8 Gen 5（SM8850）维护", "8 Gen 5（SM8850）維護", "8 Gen 5 (SM8850) maintainer",
+                        "8 Gen 5（SM8850）メンテナー", "8 Gen 5 (SM8850) 관리"),
+                MAINTAINER_UID);
     }
 
-    /** 一行人：圆形头像 + 名字 + 右侧箭头，点击跳转此人的酷安主页。 */
-    private View personCard(int avatarRes, String displayName, String coolapkUid) {
+    /** 一行人：圆形头像 + 名字（可带一行小字）+ 右侧箭头，点击跳转此人的酷安主页。 */
+    private View personCard(int avatarRes, String displayName, String subtitle, String coolapkUid) {
         LinearLayout card = chrome.rowCard();
         LinearLayout row = chrome.row();
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -376,10 +379,19 @@ public final class AboutActivity extends Activity {
         avatar.setClipToOutline(true);
         row.addView(avatar, new LinearLayout.LayoutParams(avatarSize, avatarSize));
 
-        TextView name = chrome.text(displayName, 15, true, S.text);
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.addView(chrome.text(displayName, 15, true, S.text));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView sub = chrome.text(subtitle, 13, false, S.textDim);
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            subLp.topMargin = chrome.dp(2);
+            labels.addView(sub, subLp);
+        }
         LinearLayout.LayoutParams nameLp = chrome.mm(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         nameLp.leftMargin = chrome.dp(12);
-        row.addView(name, nameLp);
+        row.addView(labels, nameLp);
 
         row.addView(chevron());
 
