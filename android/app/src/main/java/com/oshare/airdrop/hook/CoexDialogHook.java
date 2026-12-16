@@ -62,7 +62,7 @@ import io.github.libxposed.api.XposedModule;
 public final class CoexDialogHook {
 
     private static final String TAG = "OPAirDrop";
-    public static final String SELF_PKG = "com.oshare.airdrop";
+    public static final String SELF_PKG = com.oshare.airdrop.BuildConfig.APPLICATION_ID;
     public static final String ACTION_SHOW = "com.oshare.airdrop.action.SHOW_COEX_DIALOG";
     public static final String ACTION_ACK = "com.oshare.airdrop.action.COEX_DIALOG_ACK";
     public static final String ACTION_RESULT = "com.oshare.airdrop.action.COEX_DIALOG_RESULT";

@@ -64,7 +64,11 @@ public final class KeepAlive {
     private static final String TAG = "OPAirDrop";
 
     /** 只认这一个包。别家的 force-stop 一个字节都不动。 */
-    private static final String PKG = "com.oshare.airdrop";
+    private static final String PKG = com.oshare.airdrop.BuildConfig.APPLICATION_ID;
+    /** SendActivity 的组件名，短格式与全格式（包名与类所在的 Java 包不同时两者不一样）。 */
+    private static final String SEND_ACTIVITY_FULL = PKG + "/com.oshare.airdrop.SendActivity";
+    private static final String SEND_ACTIVITY_SHORT =
+            new android.content.ComponentName(PKG, "com.oshare.airdrop.SendActivity").flattenToShortString();
 
     /** 系统框架里的那个类。它在 {@code services.jar}，由 system_server 自己的 loader 加载。 */
     private static final String AMS = "com.android.server.am.ActivityManagerService";
@@ -1038,8 +1042,8 @@ public final class KeepAlive {
         if (cpn == null || cpn.isEmpty()) {
             return false;
         }
-        if ("com.oshare.airdrop/.SendActivity".equals(cpn)
-                || "com.oshare.airdrop/com.oshare.airdrop.SendActivity".equals(cpn)
+        if (SEND_ACTIVITY_SHORT.equals(cpn)
+                || SEND_ACTIVITY_FULL.equals(cpn)
                 || "com.oshare.airdrop.SendActivity".equals(cpn)) {
             return true;
         }

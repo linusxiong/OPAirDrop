@@ -67,7 +67,7 @@ public final class FluidModule extends XposedModule {
      * {@link #onPackageReady} 里按 {@code system} 判，同时把真值打进日志。
      */
     private static final String SYSTEM_SERVER = "system";
-    private static final String SELF = "com.oshare.airdrop";
+    private static final String SELF = BuildConfig.APPLICATION_ID;
 
     private static final String REPOSITORY =
             "com.oplus.systemui.statusbar.notification.livealert.data.repository"

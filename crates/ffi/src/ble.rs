@@ -93,7 +93,7 @@ pub fn explained(code: i32) -> String {
     let text = match code {
         refusal::NONE => "advertising",
         refusal::NO_PERMISSION => {
-            "BLUETOOTH_ADVERTISE not granted (adb shell pm grant com.oshare.airdrop \
+            "BLUETOOTH_ADVERTISE not granted (adb shell pm grant com.oshare.airdrop.sm8850 \
              android.permission.BLUETOOTH_ADVERTISE)"
         }
         refusal::NO_ADAPTER => "no Bluetooth adapter",

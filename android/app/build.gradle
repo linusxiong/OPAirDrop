@@ -48,14 +48,16 @@ android {
     compileSdk 37
 
     defaultConfig {
-        applicationId 'com.oshare.airdrop'
+        // SM8850 分支用自己的包名与签名：可与上游原版共存，互不覆盖。
+        // namespace（Java 包与 R 类）仍是 com.oshare.airdrop，组件类名不变。
+        applicationId 'com.oshare.airdrop.sm8850'
         // 35, and the linker floor in ../../.cargo/config.toml is the same number: the two
         // numbers describe one decision, so they are kept equal rather than each justified
         // separately.
         minSdk 35
         targetSdk 37
-        versionCode 10062
-        versionName '1.0.6.2-sm8850'
+        versionCode 10063
+        versionName '1.0.6.3-sm8850'
         ndk {
             abiFilters 'arm64-v8a'
         }

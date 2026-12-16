@@ -51,8 +51,11 @@ import io.github.libxposed.api.XposedModule;
 public final class TileUiHook {
 
     private static final String TAG = "OPAirDrop";
-    private static final String PKG = "com.oshare.airdrop";
-    private static final String TARGET_SPEC = "custom(com.oshare.airdrop/.AirdropTile)";
+    /** 本应用的包名（SM8850 分支是 com.oshare.airdrop.sm8850）；组件类名仍在 com.oshare.airdrop 下。 */
+    private static final String PKG = com.oshare.airdrop.BuildConfig.APPLICATION_ID;
+    /** SystemUI 给自定义磁贴记的 spec：custom( + 组件名的短格式 + )，与 TileSpec 的拼法一致。 */
+    private static final String TARGET_SPEC = "custom("
+            + new ComponentName(PKG, "com.oshare.airdrop.AirdropTile").flattenToShortString() + ")";
     private static final String ACTION_SET_MODE = "com.oshare.airdrop.ACTION_SET_RECEIVE_MODE";
     private static final String RECEIVER_CLASS = "com.oshare.airdrop.ReceiveModeReceiver";
     /** 面板送模式的绑定通道（见应用里的 ReceiveModeService）。 */

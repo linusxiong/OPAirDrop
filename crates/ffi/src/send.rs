@@ -1831,9 +1831,10 @@ fn holds(hay: &[u8], needle: &[u8]) -> bool {
 /// （2026-12-02 白等一轮就是因为它）。所以这里用**开关文件**：默认不写，排查时手碰一个
 /// `dump-send` 即可，正式包不会带着它复制文件。
 fn keep_last_send(live: &livephoto::LivePhoto) {
-    let base = std::path::Path::new("/storage/emulated/0/Android/data/com.oshare.airdrop/files");
+    let base =
+        std::path::Path::new("/storage/emulated/0/Android/data/com.oshare.airdrop.sm8850/files");
     // 默认**不写**：一次发送要复制十几 MB，正式包不能带这个。排查时手动开：
-    //   adb shell touch /storage/emulated/0/Android/data/com.oshare.airdrop/files/dump-send
+    //   adb shell touch /storage/emulated/0/Android/data/com.oshare.airdrop.sm8850/files/dump-send
     if !base.join("dump-send").exists() {
         return;
     }

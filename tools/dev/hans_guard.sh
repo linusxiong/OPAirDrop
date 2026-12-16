@@ -40,7 +40,7 @@ MAP=/sys/fs/bpf/map_oplus-netd_app_hans_limit_map
 # 按名字查，名字是程序里编译进去的，跨重启不变。
 FIN_NAME=app_tcp_fin_dro
 BPFTOOL=/system/bin/bpftool
-PKG=com.oshare.airdrop
+PKG=com.oshare.airdrop.sm8850
 TAG=OPAirDropGuard
 LOCK=/data/local/tmp/.opairdrop_hans_guard.pid
 

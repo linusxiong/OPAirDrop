@@ -36,7 +36,8 @@ import java.util.Locale;
  */
 public final class BootModuleManager {
     private static final String TAG = "OPAirDrop";
-    public static final String MODULE_ID = "opairdrop_boot";
+    /** SM8850 分支用自己的模块目录，不与上游原版的 opairdrop_boot 互相覆盖。 */
+    public static final String MODULE_ID = "opairdrop_sm8850_boot";
     public static final String MODULE_DIR = "/data/adb/modules/" + MODULE_ID;
     private static final String PAYLOAD_DIR = MODULE_DIR + "/payload";
 

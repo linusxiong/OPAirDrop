@@ -516,7 +516,10 @@ locked() {
 # Fixed rather than configurable for the same reason `--uid` defaults to it --
 # the IPv6 rule for the tunnel is keyed on that number, and a script pointed at
 # a different package would quietly ask for a different phone's radio.
-APP=com.oshare.airdrop
+# SM8850 分支的包名（上游原版是 com.oshare.airdrop）；组件类仍在 com.oshare.airdrop 下。
+APP=com.oshare.airdrop.sm8850
+APP_CLASSES=com.oshare.airdrop
+BOOT_MODULE_ID=opairdrop_sm8850_boot
 app_dir() { echo "/data/data/$APP/files"; }
 app_uid() { stat -c %u "/data/data/$APP" 2>/dev/null; }
 ctl_req() { echo "$(app_dir)/radio-share"; }
@@ -526,7 +529,7 @@ ctl_ack() { echo "$(app_dir)/radio-state"; }
 # of a file in the app's files dir ($2); kept only if, once spaces, tabs and a
 # trailing CR are dropped, it is 1-4 digits and lies in [$3, $4].
 # The file is the switch a released build can reach without a rebuild:
-#   su -c 'echo 16 > /data/data/com.oshare.airdrop/files/rx-gro'
+#   su -c 'echo 16 > /data/data/com.oshare.airdrop.sm8850/files/rx-gro'
 # and it takes effect at the next daemon start. Anything else -- missing, a
 # second line, a sign, a decimal point, out of range -- prints nothing, so the
 # daemon keeps its own default: a stray file must never be what stops awdld
@@ -1913,7 +1916,7 @@ cmd_start() {
 
     # Our own receiver probes the link; leaving it running across a HAL restart
     # leaves it holding a socket on an interface that is about to disappear.
-    am force-stop com.oshare.airdrop
+    am force-stop "$APP"
     svc wifi disable
     wifi_wait 0 || { rm -f "$STATE/stack-boot"; die 'Wi-Fi did not disable'; }
 
@@ -2081,7 +2084,7 @@ start_daemon() {
         knob=$(daemon_knob "${RCVBUF_MB:-}" rcvbuf-mb 1 64)
         if [ -n "$knob" ]; then set -- "$@" --rcvbuf-mb "$knob"; fi
         # Receive coalescing cap (awdld default 0, off until the device A/B);
-        # 16 turns it on: `su -c 'echo 16 > /data/data/com.oshare.airdrop/files/rx-gro'`.
+        # 16 turns it on: `su -c 'echo 16 > /data/data/com.oshare.airdrop.sm8850/files/rx-gro'`.
         knob=$(daemon_knob "${RX_GRO:-}" rx-gro 0 64)
         if [ -n "$knob" ]; then set -- "$@" --rx-gro "$knob"; fi
         if [ -x "$BASE/wonder-ven" ]; then
@@ -2247,7 +2250,7 @@ revive_app() {
     [ $((now - revive_app_at)) -ge 60 ] || return 0
     revive_app_at=$now
     say "REVIVE_APP process gone; starting ReceiveService"
-    am start-foreground-service -n "$APP/.ReceiveService" >/dev/null 2>&1
+    am start-foreground-service -n "$APP/$APP_CLASSES.ReceiveService" >/dev/null 2>&1
     return 0
 }
 
@@ -2606,7 +2609,7 @@ cmd_boot() {
     # (recording markers under `/data/adb/modules/opairdrop_boot/payload/state`), adopt
     # those markers into the current `$STATE` so the post-unlock app boot takes the fast
     # already-swapped path instead of misidentifying live modules as LEGACY_STACK_DETECTED.
-    _mod_state='/data/adb/modules/opairdrop_boot/payload/state'
+    _mod_state="/data/adb/modules/$BOOT_MODULE_ID/payload/state"
     if ! same_boot "$STATE/stack-boot" && [ "$STATE" != "$_mod_state" ] \
         && same_boot "$_mod_state/stack-boot"; then
         for _mf in stack-boot mac-swapped qca-swapped provider-added stock-wonder-removed stock-mac-path stock-qca-path stock-wonder-path stack-ko-sha wifi-before; do

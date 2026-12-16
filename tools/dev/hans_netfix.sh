@@ -55,7 +55,7 @@
 
 set -u
 
-PKG=com.oshare.airdrop
+PKG=com.oshare.airdrop.sm8850
 LOG=/data/local/tmp/opairdrop-netfix.log
 
 logi() {

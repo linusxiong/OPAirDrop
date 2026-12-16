@@ -5,7 +5,7 @@
 #   air  (wondertap0) what the radio actually heard, radiotap included
 #
 # Receive coalescing (awdld --rx-gro N, off by default; on with
-# `echo 16 > /data/data/com.oshare.airdrop/files/rx-gro` and an awdld restart) writes
+# `echo 16 > /data/data/com.oshare.airdrop.sm8850/files/rx-gro` and an awdld restart) writes
 # runs of up to N TCP segments as one packet, so the inbound side of tun.pcap then
 # shows one packet per run (up to ~22 KB at 16), not one per segment. The analysis
 # scripts here count packets as segments: capture per segment with coalescing off

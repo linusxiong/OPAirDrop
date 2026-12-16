@@ -473,7 +473,7 @@ mod cli {
                 "--he80",
                 "--tx-addba",
                 "--wonder-ven",
-                "/data/user/0/com.oshare.airdrop/files/kernel/wonder-ven",
+                "/data/user/0/com.oshare.airdrop.sm8850/files/kernel/wonder-ven",
                 "--wifi-if",
                 "wonder0",
                 "--rate-wide",
@@ -485,9 +485,9 @@ mod cli {
                 "--ack-park-tu",
                 "0",
                 "--ctl",
-                "/data/data/com.oshare.airdrop/files",
+                "/data/data/com.oshare.airdrop.sm8850/files",
                 "--stack-script",
-                "/data/user/0/com.oshare.airdrop/files/kernel/awdl-stack.sh",
+                "/data/user/0/com.oshare.airdrop.sm8850/files/kernel/awdl-stack.sh",
                 "--channel",
                 "149",
                 "--rcvbuf-mb",
@@ -507,11 +507,11 @@ mod cli {
             assert_eq!(args.ack_park_tu, 0);
             assert_eq!(
                 args.ctl.as_deref(),
-                Some("/data/data/com.oshare.airdrop/files")
+                Some("/data/data/com.oshare.airdrop.sm8850/files")
             );
             assert_eq!(
                 args.stack_script.as_deref(),
-                Some("/data/user/0/com.oshare.airdrop/files/kernel/awdl-stack.sh")
+                Some("/data/user/0/com.oshare.airdrop.sm8850/files/kernel/awdl-stack.sh")
             );
             assert_eq!(args.channel, 149);
             assert!(args.channel_given);
@@ -1565,7 +1565,7 @@ mod device {
             static APP_PID: AtomicU32 = AtomicU32::new(0);
             let is_app = |pid: &str| {
                 std::fs::read(format!("/proc/{pid}/cmdline"))
-                    .map(|c| c.starts_with(b"com.oshare.airdrop\0"))
+                    .map(|c| c.starts_with(b"com.oshare.airdrop.sm8850\0"))
                     .unwrap_or(false)
             };
             let cached = APP_PID.load(Ordering::Relaxed);
