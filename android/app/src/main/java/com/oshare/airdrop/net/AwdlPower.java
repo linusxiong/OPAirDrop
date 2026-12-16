@@ -1,6 +1,7 @@
 package com.oshare.airdrop.net;
 
 import com.oshare.airdrop.StackState;
+import com.oshare.airdrop.crash.CrashReporter;
 
 import com.oshare.airdrop.AirdropTile;
 import com.oshare.airdrop.App;
@@ -851,6 +852,7 @@ public final class AwdlPower {
                 }
             } catch (Throwable failed) {
                 Log.w(TAG, "power| auto-install error", failed);
+                CrashReporter.caught("awdl-auto-install", "power| auto-install error", failed);
             } finally {
                 AUTO_INSTALLING.set(false);
                 autoInstallStartedAt = 0L;
@@ -1030,6 +1032,9 @@ public final class AwdlPower {
         if (backoff < 0L) {
             Log.w(TAG, "power| wake failed " + failures + " times in a row; automatic wake paused"
                     + " until receive is switched on, the send page opens or the driver is reinstalled");
+            // 到这一步本机对附近设备已经隐身，且不会自己恢复：这是要上报的那种故障。
+            CrashReporter.severe("awdl-wake-paused",
+                    "AWDL wake failed " + failures + " times in a row; automatic wake paused", "");
             return;
         }
         Log.i(TAG, "power| wake failure #" + failures + "; next automatic try in "

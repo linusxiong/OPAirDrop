@@ -2340,10 +2340,14 @@ revive_daemon() {
         # and the daemon's own reason is still on the last line of its log.
         if [ "$revive_n" -eq "$DAEMON_REVIVE_MAX" ]; then
             say "DAEMON_REVIVE_GAVEUP tries=$revive_n why=$(tail -n 1 "$STATE/awdld.log" 2>/dev/null)"
+            note_fault awdld-gaveup
         fi
         revive_n=$((revive_n + 1))
         return 0
     fi
+    # Before start_daemon: it truncates awdld.log, and the dead daemon's last words
+    # are what the slip is for.
+    note_fault awdld-revive
     revive_n=$((revive_n + 1))
     say "DAEMON_REVIVE try=$revive_n the link is up and nothing is reading it"
     if start_daemon ''; then
@@ -2504,6 +2508,38 @@ publish() {
     mv -f "$dir/stack-state.new" "$dir/stack-state" \
         || { say "PUBLISH $PUBLISH_LINE (cannot rename into place)"; return 1; }
     say "PUBLISHED $dir/stack-state <- $PUBLISH_LINE"
+}
+
+# A fault slip for the app's crash reporter (crash/CrashReporter.java in the app).
+#
+# The daemon dying under a live link is the one failure nobody else sees: it is not
+# the app's process, so it never shows up in the app's exit reasons, and the guard
+# quietly restarts it. The slip is a `key=value` head, `---`, then the tail of
+# `awdld.log` (a Rust panic prints its message there). The app reads it at its next
+# start or driver operation, redacts it, uploads it if the person left crash
+# reports on, and deletes it either way.
+#
+# Written into the app's own files dir and chowned like the receipt, for the same
+# reason: a root-owned 0600 file the app cannot open was never written. Capped at
+# ten slips so a daemon dying in a loop cannot fill the app's storage.
+note_fault() {
+    _fk=$1
+    _fdir=$(app_dir)
+    [ -d "$_fdir" ] || return 0
+    _fn=$(ls "$_fdir" 2>/dev/null | grep -c '^fault-')
+    [ "${_fn:-0}" -ge 10 ] && return 0
+    _ff="$_fdir/fault-$(date +%s)-$$-$_fk.txt"
+    {
+        echo "kind=$_fk"
+        echo "boot=$(boot_short)"
+        echo "revive_n=${revive_n:-0}"
+        echo '---'
+        tail -n 60 "$STATE/awdld.log" 2>/dev/null
+    } > "$_ff.new" 2>/dev/null || { rm -f "$_ff.new"; return 0; }
+    _fu=$(app_uid)
+    [ -n "$_fu" ] && chown "$_fu" "$_ff.new" 2>/dev/null
+    chmod 0644 "$_ff.new" 2>/dev/null
+    mv -f "$_ff.new" "$_ff" 2>/dev/null || rm -f "$_ff.new"
 }
 
 # The receipt itself.

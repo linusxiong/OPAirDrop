@@ -30,12 +30,15 @@
 # 2026-11-25：release 开混淆后 hook 失效，真因就是这个。
 -keep class com.oshare.airdrop.FluidModule { *; }
 
-# 栈还原要用的类型信息；行号会被 R8 重写，不强制保留。
 -keepattributes Signature, InnerClasses, EnclosingMethod
 -keepattributes *Annotation*
 
-# 强混淆：将可混淆类统一重打包到单字母包名，并允许访问级别放宽以便 R8 深度内联。
--repackageclasses 'o'
+# 崩溃上报（crash/CrashReporter）要的是能直接读的堆栈：GlitchTip 不做 ProGuard 反混淆，
+# 混淆后的 `o.a.b(Unknown Source)` 在后台里等于没报。所以：只裁剪、只优化，不改名；
+# 保留源文件名与行号。这是 GPL 开源项目，改名本来也藏不住什么。
+# （之前这里是 -repackageclasses 'o' 的强混淆。）
+-dontobfuscate
+-keepattributes SourceFile, LineNumberTable
 -allowaccessmodification
 
 # JNI 侧按名字构造的异常：R8 会把没人静态引用的类裁掉，

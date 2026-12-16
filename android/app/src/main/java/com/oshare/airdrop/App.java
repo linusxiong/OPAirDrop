@@ -1,5 +1,6 @@
 package com.oshare.airdrop;
 
+import com.oshare.airdrop.crash.CrashReporter;
 import com.oshare.airdrop.net.AwdlPower;
 import com.oshare.airdrop.net.HotspotState;
 import com.oshare.airdrop.hook.Lsp;
@@ -35,6 +36,8 @@ public final class App extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        // 最先接崩溃上报：后面任何一步抛出来的未捕获异常都要能被记下（见 CrashReporter）。
+        CrashReporter.install(this);
         syncLocale(this);
         // 先接日志，再干别的：后面每一步失败都该留下痕迹。
         Log.install(this);

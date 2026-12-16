@@ -75,6 +75,37 @@ pub(crate) fn debug_log(tag: &str, message: &str) {
         eprintln!("{tag}: {message}");
     }
 }
+/// Puts a panic's message where the app's crash report can read it.
+///
+/// The release profile aborts on panic, and Rust's default hook writes the message to
+/// stderr, which on Android is `/dev/null`: the tombstone for the abort then says `SIGABRT`
+/// and nothing else. `android_set_abort_message` is bionic's slot for exactly this — the
+/// tombstone carries it as `abort_message`, and the app reads it back from
+/// `ApplicationExitInfo` at its next start (`crash/Tombstone.java` in the app). The message
+/// also goes to logcat, and the previous hook still runs afterwards.
+pub(crate) fn install_panic_message() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let text = format!("rust panic in opairdrop_ffi: {info}");
+            #[cfg(target_os = "android")]
+            {
+                extern "C" {
+                    fn android_set_abort_message(msg: *const std::ffi::c_char);
+                }
+                if let Ok(message) = std::ffi::CString::new(text.replace('\0', " ")) {
+                    // SAFETY: a valid NUL-terminated string; bionic copies it.
+                    unsafe { android_set_abort_message(message.as_ptr()) };
+                }
+            }
+            debug_log("OPAirDrop-rust", &text);
+            previous(info);
+        }));
+    });
+}
+
 pub mod respond;
 pub mod send;
 pub mod serve;

@@ -3,6 +3,7 @@ package com.oshare.airdrop.net;
 import com.oshare.airdrop.Log;
 import com.oshare.airdrop.SettingsScreen;
 import com.oshare.airdrop.StackState;
+import com.oshare.airdrop.crash.CrashReporter;
 import com.oshare.airdrop.ui.SettingsFile;
 
 import android.app.job.JobParameters;
@@ -103,6 +104,7 @@ public final class BootDriverJob extends JobService {
             }
         } catch (Throwable failed) {
             Log.w(TAG, "boot-driver| unexpected error", failed);
+            CrashReporter.caught("boot-driver", "boot-driver| unexpected error", failed);
         } finally {
             jobFinished(params, false);
         }

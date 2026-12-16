@@ -1,5 +1,6 @@
 package com.oshare.airdrop;
 
+import com.oshare.airdrop.crash.CrashReporter;
 import com.oshare.airdrop.net.Tuning;
 
 import android.content.Context;
@@ -100,6 +101,7 @@ public final class Log {
     // ------------------------------------------------------------ 四个口子
 
     public static int v(String tag, String message) {
+        CrashReporter.breadcrumb("debug", tag, message);
         if (level >= DEBUG) {
             Diagnostics.write("debug", tag, message);
         }
@@ -107,6 +109,7 @@ public final class Log {
     }
 
     public static int d(String tag, String message) {
+        CrashReporter.breadcrumb("debug", tag, message);
         if (level >= DEBUG) {
             Diagnostics.write("debug", tag, message);
         }
@@ -114,6 +117,7 @@ public final class Log {
     }
 
     public static int i(String tag, String message) {
+        CrashReporter.breadcrumb("info", tag, message);
         if (level >= INFO) {
             Diagnostics.write("info", tag, message);
         }
@@ -121,6 +125,7 @@ public final class Log {
     }
 
     public static int w(String tag, String message) {
+        CrashReporter.breadcrumb("warn", tag, message);
         if (level >= WARN) {
             Diagnostics.write("warn", tag, message);
         }
@@ -128,6 +133,7 @@ public final class Log {
     }
 
     public static int e(String tag, String message) {
+        CrashReporter.breadcrumb("error", tag, message);
         if (level >= ERROR) {
             Diagnostics.write("error", tag, message);
         }

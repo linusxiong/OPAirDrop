@@ -5,6 +5,7 @@ import com.oshare.airdrop.L10n;
 import com.oshare.airdrop.Identity;
 import com.oshare.airdrop.IdentityStore;
 import com.oshare.airdrop.SettingsScreen;
+import com.oshare.airdrop.crash.CrashReporter;
 
 import com.oshare.airdrop.net.Announcer;
 import com.oshare.airdrop.net.AwdlPower;
@@ -853,6 +854,8 @@ public final class Listener {
         } catch (RuntimeException unexpected) {
             Log.w(TAG, "connection from " + Explains.where(peer) + " broke the server: "
                     + Explains.describe(unexpected));
+            // 运行时异常不是对端的错，是接收端自己的 bug；对端地址不随上报走。
+            CrashReporter.caught("listener", "a connection broke the receive server", unexpected);
         } finally {
             hangUp(peer);
         }

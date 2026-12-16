@@ -3,6 +3,7 @@ package com.oshare.airdrop.net;
 import com.oshare.airdrop.BuildConfig;
 import com.oshare.airdrop.L10n;
 import com.oshare.airdrop.Log;
+import com.oshare.airdrop.crash.CrashReporter;
 
 import android.content.Context;
 
@@ -391,6 +392,7 @@ public final class BootModuleManager {
                             + BuildConfig.VERSION_NAME + ")");
                 } catch (Throwable t) {
                     Log.w(TAG, "boot-module| auto-migrate error", t);
+                    CrashReporter.caught("boot-module-migrate", "boot-module| auto-migrate error", t);
                 }
             });
             return;
@@ -409,6 +411,7 @@ public final class BootModuleManager {
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "boot-module| sync error", t);
+                CrashReporter.caught("boot-module-sync", "boot-module| sync error", t);
             }
         });
     }

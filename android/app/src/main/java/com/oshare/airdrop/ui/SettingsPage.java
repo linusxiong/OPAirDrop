@@ -9,6 +9,7 @@ import com.oshare.airdrop.L10n;
 import com.oshare.airdrop.Log;
 import com.oshare.airdrop.PersonalizationActivity;
 import com.oshare.airdrop.SettingsScreen;
+import com.oshare.airdrop.crash.CrashReporter;
 
 import android.app.Activity;
 import android.app.Dialog;
@@ -64,6 +65,7 @@ public final class SettingsPage {
     private TextView langValue;
     private TextView logLevelSubtitle;
     private TextView logLevelValue;
+    private TextView crashReportValue;
     private boolean exporting;
     private final String currentVersion;
     private TextView updateLine;
@@ -522,9 +524,56 @@ public final class SettingsPage {
                         "자동 마스킹 후 실행·데몬·커널 로그 묶어 내보내기"),
                 chrome.rightChevron());
         chrome.addRow(card, exportLogRow, chrome.rowHeight());
-        chrome.setRowAction(exportLogRow, true, Scheme.CORNERS_BOTTOM, this::exportDiagnosticBundle);
+        chrome.setRowAction(exportLogRow, true, null, this::exportDiagnosticBundle);
+
+        card.addView(chrome.divider(), chrome.insetDivider());
+
+        // 崩溃报告：只发崩溃与严重故障（驱动装不上、守护进程死掉），默认打开，可关。
+        boolean reportOn = CrashReporter.enabled(host);
+        LinearLayout reportTrailing = chrome.row();
+        reportTrailing.setGravity(Gravity.CENTER_VERTICAL);
+        crashReportValue = chrome.text(onOff(reportOn), 14, false, S.textDim);
+        reportTrailing.addView(crashReportValue);
+        LinearLayout.LayoutParams reportLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        reportLp.leftMargin = chrome.dp(4);
+        reportLp.gravity = Gravity.CENTER_VERTICAL;
+        reportTrailing.addView(chrome.doubleChevron(), reportLp);
+
+        LinearLayout reportRow = chrome.featureRow(
+                IconView.SHIELD,
+                L10n.tr("崩溃报告", "當機報告", "Crash reports", "クラッシュレポート", "충돌 보고"),
+                L10n.tr(
+                        "仅上传崩溃与严重故障，已脱敏，不含文件与设备名",
+                        "僅上傳當機與嚴重故障，已去識別化，不含檔案與裝置名稱",
+                        "Only crashes and severe faults, redacted; no files or device names",
+                        "クラッシュと重大な障害のみ送信（匿名化、ファイル名・端末名なし）",
+                        "충돌과 심각한 오류만 전송(익명화, 파일·기기 이름 제외)"),
+                reportTrailing);
+        chrome.addRow(card, reportRow, chrome.rowHeight());
+        chrome.setRowAction(reportRow, true, Scheme.CORNERS_BOTTOM, () -> {
+            boolean on = CrashReporter.enabled(host);
+            String[] labels = {
+                    L10n.tr("打开（默认）", "開啟（預設）", "On (default)", "オン（デフォルト）", "켜짐(기본값)"),
+                    L10n.tr("关闭", "關閉", "Off", "オフ", "꺼짐"),
+            };
+            showOptionDropdown(reportRow, reportRow, S.cornersBottom(), 178, labels,
+                    new boolean[]{on, !on}, idx -> {
+                        boolean chosen = idx == 0;
+                        CrashReporter.setEnabled(host, chosen);
+                        if (crashReportValue != null) {
+                            crashReportValue.setText(onOff(chosen));
+                        }
+                    });
+        });
 
         return card;
+    }
+
+    private static String onOff(boolean on) {
+        return on
+                ? L10n.tr("打开", "開啟", "On", "オン", "켜짐")
+                : L10n.tr("关闭", "關閉", "Off", "オフ", "꺼짐");
     }
 
     private void showLogLevelDropdown(View rowView) {

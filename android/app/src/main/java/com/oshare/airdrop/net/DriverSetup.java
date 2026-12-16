@@ -4,6 +4,7 @@ import com.oshare.airdrop.L10n;
 
 import com.oshare.airdrop.Log;
 import com.oshare.airdrop.StackState;
+import com.oshare.airdrop.crash.CrashReporter;
 
 import android.content.Context;
 
@@ -265,6 +266,7 @@ public final class DriverSetup {
                 unpack(context, local);
             } catch (IOException e) {
                 answered = true;
+                CrashReporter.caught("driver-unpack", "unpacking the kernel payload failed", e);
                 String detail = e.getMessage();
                 if (detail == null || detail.trim().isEmpty()) {
                     detail = e.getClass().getSimpleName();
@@ -280,6 +282,10 @@ public final class DriverSetup {
             }
             if (answered) {
                 RootInfo.probe(context, null);
+                // 装不上（且不是没 root、机型不支持这类环境原因）才上报；判据在 CrashReporter 里。
+                CrashReporter.driverResult(result.code(), result.problem(), result.state(),
+                        result.lines());
+                CrashReporter.poll();
             }
             return result;
         } finally {

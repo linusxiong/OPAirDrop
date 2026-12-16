@@ -93,6 +93,22 @@ pub unsafe extern "system" fn Java_com_oshare_airdrop_Native_abiVersion(
     api::ABI_VERSION as jint
 }
 
+/// Runs once, when `System.loadLibrary` maps this library: the one call that happens before
+/// any export can panic, so it is where the panic hook goes (see
+/// [`crate::install_panic_message`]).
+///
+/// The exports are found by name (see the module docs), so nothing is registered here; the
+/// function only has to answer with a JNI version the VM accepts.
+///
+/// # Safety
+///
+/// Called by the JVM, once, with a valid `JavaVM`.
+#[no_mangle]
+pub unsafe extern "system" fn JNI_OnLoad(_vm: *mut JavaVM, _reserved: *mut c_void) -> jint {
+    crate::install_panic_message();
+    JNI_VERSION_1_6 as jint
+}
+
 /// Receives one archive from `archive` into `directory`.
 ///
 /// Returns a [`api::Report`] frame on success. On failure it throws and returns null, the

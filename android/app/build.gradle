@@ -58,6 +58,10 @@ android {
         targetSdk 37
         versionCode 10063
         versionName '1.0.6.3-sm8850'
+        // 崩溃与严重故障上报的去处（GlitchTip，说 Sentry 协议）。DSN 本来就是写进客户端的公开
+        // 标识——它只能往这个项目里投递事件，读不了任何东西。置空即在编译期关掉上报：
+        // `./gradlew assembleRelease -PcrashDsn=`。行为与字段见 crash/CrashReporter.java。
+        buildConfigField 'String', 'CRASH_DSN', "\"${project.findProperty('crashDsn') ?: 'https://09a454c81f89433aa3f08094d91db8fd@app.glitchtip.com/30681'}\""
         ndk {
             abiFilters 'arm64-v8a'
         }
@@ -128,8 +132,9 @@ android {
             }
         }
         release {
-            // 交付版开 R8 混淆与代码裁剪。JNI 入口与 LSPosed 模块入口靠 proguard-rules.pro 保住，
-            // 其余类与成员统一混淆重打包；不启用 shrinkResources 以免 R.raw.chime_airdrop 被误裁。
+            // 交付版开 R8 代码裁剪与优化（不改名，崩溃上报要可读的堆栈，见 proguard-rules.pro）。
+            // JNI 入口与 LSPosed 模块入口靠 proguard-rules.pro 保住；不启用 shrinkResources
+            // 以免 R.raw.chime_airdrop 被误裁。
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'),
                     'proguard-rules.pro'
