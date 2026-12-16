@@ -26,8 +26,8 @@ import java.util.regex.Pattern;
  * {@code assets/kernel/packs.tsv}（每包一行）。两边读的是同一份 JSON，挑包规则也相同：
  * 平台名（{@code ro.board.platform}）或 SoC 型号（{@code ro.soc.model}）命中其一、内核版本
  * 匹配包里的 glob，就是候选。机型（{@code ro.product.model}）只决定先后：写了本机机型的包
- * （{@link Tier#NAMED}）在前，其余（{@link Tier#COMPAT}，为别的机型编的）在后；兼容包里与原厂
- * 驱动同一 qcacld 版本的在前，其余按 id。兼容包要脚本预检时 {@code awdld modcheck} 明确说合用
+ * （{@link Tier#NAMED}）在前，其余（{@link Tier#COMPAT}，为别的机型编的）在后；两档里各自都是与
+ * 原厂驱动同一 qcacld 版本的在前，其余按 id。兼容包要脚本预检时 {@code awdld modcheck} 明确说合用
  * 才装。开机自动加载只直接加载在本机型上实测过（{@code devices.verified}）的包，别的包（不论
  * 本机包还是兼容包）都要先在同一内核、同一系统版本上手动装成功过。详见 {@code docs/DRIVER-PACKS.md}。
  *
@@ -240,32 +240,33 @@ public final class KernelPayload {
     }
 
     /**
-     * 平台与内核都匹配的全部包，按脚本 {@code matching_packs} 的顺序：写了本机机型的在前；
-     * 其余兼容包里，qcacld 版本与原厂驱动（{@code factoryDriverVersion}，未知时传空串）相同的
-     * 在前；同档内按 id。同一机型、同一 KMI 代数也可能有几个包（一加 15 的 16.0.10.601 与
+     * 平台与内核都匹配的全部包，按脚本 {@code matching_packs} 的顺序分四组：写了本机机型、且
+     * qcacld 版本与原厂驱动（{@code factoryDriverVersion}，未知时传空串）相同的；其余写了本机
+     * 机型的；兼容包里版本相同的；其余兼容包。组内按 id。同一机型、同一 KMI 代数也可能有几个包（一加 15 的 16.0.10.601 与
      * ColorOS 17 在一个 cfg80211 CRC 上不同），哪个合用要由 {@code awdl-stack.sh} 预检时比对
      * 手机上已加载的原厂模块才知道，所以几个都要解到手机上。
      */
     static List<Pack> candidates(List<Pack> packs, String platform, String socName, String socModel,
             String model, String uname, String factoryDriverVersion) {
+        List<Pack> namedSame = new ArrayList<>();
         List<Pack> named = new ArrayList<>();
-        List<Pack> sameVersion = new ArrayList<>();
-        List<Pack> others = new ArrayList<>();
+        List<Pack> compatSame = new ArrayList<>();
+        List<Pack> compat = new ArrayList<>();
         for (Pack p : sortedById(packs)) {
             if (!p.platformMatches(platform, socName, socModel) || !p.kernelMatches(uname)) {
                 continue;
             }
+            boolean same = p.driverVersionIs(factoryDriverVersion);
             if (p.namesModel(model)) {
-                named.add(p);
-            } else if (p.driverVersionIs(factoryDriverVersion)) {
-                sameVersion.add(p);
+                (same ? namedSame : named).add(p);
             } else {
-                others.add(p);
+                (same ? compatSame : compat).add(p);
             }
         }
-        named.addAll(sameVersion);
-        named.addAll(others);
-        return named;
+        namedSame.addAll(named);
+        namedSame.addAll(compatSame);
+        namedSame.addAll(compat);
+        return namedSame;
     }
 
     /** 平台匹配的包（不看内核与机型），用于区分“平台不支持”与“平台支持但内核没有包”。 */

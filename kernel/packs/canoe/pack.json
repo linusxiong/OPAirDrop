@@ -5,10 +5,11 @@
   "match": {
     "board": ["canoe"],
     "soc_model": ["SM8850"],
-    "model": ["PLZ110"],
+    "model": ["PLZ110", "PLP110", "PLP120", "CPH2765"],
     "kernel": "6.12.*-android16-5*",
     "wifi_pci": "17cb:110e"
   },
+  "driver_version": "5.2.1.144V",
   "devices": {
     "verified": ["PLZ110"]
   },

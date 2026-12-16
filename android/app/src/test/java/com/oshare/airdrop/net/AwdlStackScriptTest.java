@@ -81,6 +81,11 @@ public class AwdlStackScriptTest {
         props.put("ro.product.model", "PJZ110");
         assertEquals("c-compat a-compat b-compat z-named", order("factory_driver_version; "));
         assertEquals("FDV=5.2.1.144V", sh("factory_driver_version; echo \"FDV=$FACTORY_DRV_VER\""));
+        // Within the named tier as well: a second named pack from the factory's version goes first.
+        props.put("ro.product.model", "PMA120");
+        pack("zz-named", "PMA120", "6.12.*-android16-6*", "5.2.1.144V");
+        assertEquals("zz-named z-named c-compat a-compat b-compat", order("factory_driver_version; "));
+        assertEquals("z-named zz-named a-compat b-compat c-compat", order(""));
     }
 
     // ------------------------------------------------------------------ compat needs a yes

@@ -2,6 +2,8 @@
 
 驱动包的整体设计见 [`docs/DRIVER-PACKS.md`](../../../docs/DRIVER-PACKS.md)。
 
+`pack.json` 的 `match.model` 还写了 OPPO Find N6（PLP110 / PLP120 / CPH2765）：它的 16.0.10.500 同样是第 5 代内核、qcacld `5.2.1.144V`，离线核对（`tools/check-stock-builds.py`）这个包对得上。N6 上**没有实机验证**，`devices.verified` 只有 15T；N6 上开机自动加载要等一次手动安装成功。`driver_version` 是 `5.2.1.144V`。
+
 ## 目标设备
 
 | 项目 | 值 |

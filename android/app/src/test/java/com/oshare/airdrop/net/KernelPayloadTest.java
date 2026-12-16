@@ -128,9 +128,9 @@ public class KernelPayloadTest {
         assertEquals(KernelPayload.Tier.COMPAT, packs().get(0).tierFor("anything"));
     }
 
-    /** Within the compat tier, a pack from the factory driver's qcacld version goes first. */
+    /** Within each tier, a pack from the factory driver's qcacld version goes first. */
     @Test
-    public void compatPacksFromTheFactoryDriverVersionComeFirst() {
+    public void packsFromTheFactoryDriverVersionComeFirstInEachTier() {
         List<KernelPayload.Pack> p = KernelPayload.parse(TSV_15);
         String kmi6 = "6.12.69-android16-6";
         assertEquals(Arrays.asList("t15-kmi6", "op15-kmi6", "op15-kmi6a17"),
@@ -142,9 +142,50 @@ public class KernelPayloadTest {
                 ids(KernelPayload.candidates(p, "canoe", "", "SM8850", "PMA120", kmi6, "")));
         assertEquals(Arrays.asList("op15-kmi6", "op15-kmi6a17", "t15-kmi6"),
                 ids(KernelPayload.candidates(p, "canoe", "", "SM8850", "PMA120", kmi6, "5.2.1.150A")));
-        // A named pack stays first whatever the version says.
+        // A named pack stays ahead of every compat one whatever the version says...
         assertEquals(Arrays.asList("op15-kmi6", "op15-kmi6a17", "t15-kmi6"),
                 ids(KernelPayload.candidates(p, "canoe", "", "SM8850", "PLK110", kmi6, "5.2.1.144V")));
+        // ...and within the named tier, the factory's version goes first too.
+        assertEquals(Arrays.asList("op15-kmi6a17", "op15-kmi6", "t15-kmi6"),
+                ids(KernelPayload.candidates(p, "canoe", "", "SM8850", "PLK110", kmi6, "5.2.1.137C")));
+    }
+
+    /**
+     * The packs this APK really carries (packs.tsv as stageKernelAssets wrote it from
+     * kernel/packs): the orders the driver versions are there for.
+     */
+    @Test
+    public void theBundledPacksPutTheFactoryVersionFirst() throws Exception {
+        java.io.File tsv = new java.io.File("build/kernelAssets/kernel/packs.tsv");
+        assertTrue(tsv.getAbsolutePath(), tsv.isFile());
+        List<KernelPayload.Pack> p = KernelPayload.parse(new String(
+                java.nio.file.Files.readAllBytes(tsv.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+        String kmi5 = "6.12.38-android16-5-gbe6292a1543d-ab14525421-4k";
+        String kmi6 = "6.12.69-android16-6-g5fd39602326e-ab16372235-4k";
+        // A 15T or Find N6 on 140W firmware (the 15T's 16.0.5.701): n6-kmi5 first...
+        assertEquals("n6-kmi5", KernelPayload.candidates(p, "canoe", "", "SM8850", "PLZ110", kmi5, "5.2.1.140W").get(0).id);
+        assertEquals("n6-kmi5", KernelPayload.candidates(p, "canoe", "", "SM8850", "PLP110", kmi5, "5.2.1.140W").get(0).id);
+        // ...and on 144V firmware, canoe first.
+        assertEquals("canoe", KernelPayload.candidates(p, "canoe", "", "SM8850", "PLZ110", kmi5, "5.2.1.144V").get(0).id);
+        assertEquals("canoe", KernelPayload.candidates(p, "canoe", "", "SM8850", "CPH2765", kmi5, "5.2.1.144V").get(0).id);
+        // A OnePlus 15 on ColorOS 17 (144V): x9u-kmi6a17 before op15-kmi6a17.
+        List<String> op15 = ids(KernelPayload.candidates(p, "canoe", "", "SM8850", "CPH2747", kmi6, "5.2.1.144V"));
+        assertEquals("x9u-kmi6a17", op15.get(0));
+        assertTrue(op15.toString(), op15.indexOf("x9u-kmi6a17") < op15.indexOf("op15-kmi6a17"));
+        // The 15 on 16.0.10.601 (137C): its own packs first.
+        assertEquals(Arrays.asList("op15-kmi6", "op15-kmi6a17"), ids(KernelPayload.candidates(
+                p, "canoe", "", "SM8850", "PLK110", kmi6, "5.2.1.137C")).subList(0, 2));
+        // Every known SM8850 model is named by x9u-kmi6a17; only canoe is tested, on the 15T.
+        for (String model : new String[] {"PLK110", "CPH2745", "CPH2747", "CPH2749", "PLZ110", "PLP110",
+                "PLP120", "CPH2765", "PMA110", "PMA120", "CPH2841", "OPD2511", "OPD2513", "OPD2514"}) {
+            KernelPayload.Pack x = p.stream().filter(q -> q.id.equals("x9u-kmi6a17")).findFirst().get();
+            assertTrue(model, x.namesModel(model));
+        }
+        for (KernelPayload.Pack q : p) {
+            assertFalse(q.id + " has a driver_version", q.driverVersion.isEmpty());
+            assertEquals(q.id, q.id.equals("canoe") ? Arrays.asList("PLZ110") : java.util.Collections.emptyList(),
+                    q.verified);
+        }
     }
 
     @Test

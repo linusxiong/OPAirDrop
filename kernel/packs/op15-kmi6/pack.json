@@ -9,6 +9,7 @@
     "kernel": "6.12.*-android16-6*",
     "wifi_pci": "17cb:110e"
   },
+  "driver_version": "5.2.1.137C",
   "devices": {
     "verified": []
   },

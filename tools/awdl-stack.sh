@@ -346,9 +346,9 @@ PCI=/sys/class/net
 # model and kernel glob match this phone is a candidate; `PACK=<id>` forces one.
 #
 # The model list (`ro.product.model`) is a preference, not a gate. Packs that name this
-# phone's model come first ("named"); the others ("compat") follow -- within them, one
-# built from the same qcacld version as the factory driver first -- and id order decides
-# the rest. A compat pack was built for another phone (the 15 and 15T share board, SoC
+# phone's model come first ("named"); the others ("compat") follow. Within each of the two,
+# a pack built from the same qcacld version as the factory driver (`driver_version`) comes
+# first, and id order decides the rest. A compat pack was built for another phone (the 15 and 15T share board, SoC
 # and chip but not their factory Wi-Fi modules), so it is only taken after `awdld
 # modcheck` says yes and the factory driver is the WCN7851's (see `compat_refusal`). The
 # boot autoload takes a pack straight away only when this model is in its
@@ -421,26 +421,28 @@ PACK_HOST_SOC=$(getprop ro.soc.model 2>/dev/null || true)
 PACK_HOST_MODEL=$(getprop ro.product.model 2>/dev/null || true)
 PACK_HOST_KERNEL=$(uname -r 2>/dev/null || true)
 # The factory qcacld version, once preflight has read it (`factory_driver_version`).
-# Empty means unknown, and then compat packs keep id order.
+# Empty means unknown, and then each tier keeps id order.
 FACTORY_DRV_VER=${FACTORY_DRV_VER:-}
-# Every pack that matches this phone: named ones first, then compat ones (those built
-# from the factory's qcacld version first), id order within each. Several can match:
+# Every pack that matches this phone, in four groups: named and built from the factory's
+# qcacld version, other named, compat and built from it, other compat; id order within each. Several can match:
 # the same model and KMI generation can still differ in a vendor module's interface (the
 # OnePlus 15's 16.0.10.601 and its ColorOS 17 builds disagree on one cfg80211 CRC), and
 # only `select_pack_by_abi` can tell which build fits.
 matching_packs() {
-    _mp_named= _mp_same= _mp_other=
+    _mp_ns= _mp_n= _mp_cs= _mp_c=
     for _pack_env in "$BASE"/pack-*.env; do
         [ -f "$_pack_env" ] && pack_matches "$_pack_env" || continue
+        _mp_same=0
+        if [ -n "$FACTORY_DRV_VER" ] && pack_driver_version_is "$_pack_env" "$FACTORY_DRV_VER"; then
+            _mp_same=1
+        fi
         if pack_names_model "$_pack_env"; then
-            _mp_named="$_mp_named $_pack_env"
-        elif [ -n "$FACTORY_DRV_VER" ] && pack_driver_version_is "$_pack_env" "$FACTORY_DRV_VER"; then
-            _mp_same="$_mp_same $_pack_env"
+            if [ "$_mp_same" = 1 ]; then _mp_ns="$_mp_ns $_pack_env"; else _mp_n="$_mp_n $_pack_env"; fi
         else
-            _mp_other="$_mp_other $_pack_env"
+            if [ "$_mp_same" = 1 ]; then _mp_cs="$_mp_cs $_pack_env"; else _mp_c="$_mp_c $_pack_env"; fi
         fi
     done
-    for _pack_env in $_mp_named $_mp_same $_mp_other; do
+    for _pack_env in $_mp_ns $_mp_n $_mp_cs $_mp_c; do
         printf '%s\n' "$_pack_env"
     done
 }
