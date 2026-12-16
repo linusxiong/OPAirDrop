@@ -56,8 +56,8 @@ android {
         // separately.
         minSdk 35
         targetSdk 37
-        versionCode 10065
-        versionName '1.0.6.5-sm8850'
+        versionCode 10070
+        versionName '1.0.7-sm8850'
         // 崩溃与严重故障上报的去处（GlitchTip，说 Sentry 协议）。DSN 本来就是写进客户端的公开
         // 标识——它只能往这个项目里投递事件，读不了任何东西。置空即在编译期关掉上报：
         // `./gradlew assembleRelease -PcrashDsn=`。行为与字段见 crash/CrashReporter.java。
