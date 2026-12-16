@@ -290,8 +290,9 @@ public final class BootModuleManager {
             return new CheckResult(false, Mode.NO_ROOT, "", platform, socModel, uname, wifiDesc, false, false, false);
         }
         List<KernelPayload.Pack> candidates =
-                KernelPayload.platformCandidates(packs, platform, socName, socModel);
-        KernelPayload.Pack pack = KernelPayload.select(packs, platform, socName, socModel, uname);
+                KernelPayload.platformCandidates(packs, platform, socName, socModel, android.os.Build.MODEL);
+        KernelPayload.Pack pack = KernelPayload.select(packs, platform, socName, socModel,
+                android.os.Build.MODEL, uname);
         boolean platformOk = !candidates.isEmpty();
         boolean kernelOk = pack != null;
         boolean wifiOk = isSupportedWifiChip(pciWcn7851, cnssPeach, stockPeachV2);
@@ -608,7 +609,17 @@ public final class BootModuleManager {
                 continue;
             }
             String kernel = p.kernelGlob.isEmpty() ? "*" : p.kernelGlob;
-            sb.append("if [ \"$PACK_OK\" = 0 ] && { ").append(String.join(" || ", conds)).append("; }; then\n")
+            // 包限定了机型时机型也要在列（15 与 15T 平台相同、原厂 Wi-Fi 模块不同）。
+            String modelCond = "";
+            if (!p.models.isEmpty()) {
+                List<String> alts = new ArrayList<>();
+                for (String m : p.models) {
+                    alts.add(shellWord(m) + "|" + shellWord(m.toLowerCase(Locale.US)));
+                }
+                modelCond = " && case \"$MODEL\" in " + String.join("|", alts) + ") true ;; *) false ;; esac";
+            }
+            sb.append("if [ \"$PACK_OK\" = 0 ] && { ").append(String.join(" || ", conds)).append("; }")
+                    .append(modelCond).append("; then\n")
                     .append("  case \"$UNAME\" in ").append(kernel.replaceAll("[^A-Za-z0-9._*?-]", "")).append(") PACK_OK=1; PACK_HIT=")
                     .append(shellWord(p.id)).append(" ;; esac\n")
                     .append("fi\n");
@@ -652,6 +663,7 @@ public final class BootModuleManager {
                 + "# 2. 严格三重硬件/内核校验（防止系统 OTA 换内核后破坏原厂 Wi-Fi）。\n"
                 + "PLAT=$(getprop ro.board.platform)\n"
                 + "SOC=$(getprop ro.soc.model)\n"
+                + "MODEL=$(getprop ro.product.model)\n"
                 + "UNAME=$(uname -r)\n"
                 + packGuard(packs)
                 + "WIFI_OK=0\n"

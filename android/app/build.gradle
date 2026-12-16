@@ -267,7 +267,7 @@ def stageKernelAssets = tasks.register('stageKernelAssets') {
                     "see docs/DRIVER-PACKS.md for the layout")
         }
         Set<String> seenIds = []
-        List<String> index = ['# id\tboards\tsoc_models\tkernel_glob\tfactory_wonder\tqca\twonder\tprovider\tmac80211\tqca_params\ttitle']
+        List<String> index = ['# id\tboards\tsoc_models\tkernel_glob\tfactory_wonder\tqca\twonder\tprovider\tmac80211\tqca_params\ttitle\tmodels']
         packs.each { pack ->
             def json = pack.json
             String id = pack.id
@@ -316,13 +316,17 @@ def stageKernelAssets = tasks.register('stageKernelAssets') {
             String boards = (json.match?.board ?: []).join(' ')
             String socs = (json.match?.soc_model ?: []).join(' ')
             String kernelGlob = (json.match?.kernel ?: '') as String
+            // Optional: exact `ro.product.model` values. The 15 and 15T share board, SoC and
+            // chip but not their vendor Wi-Fi modules, so a pack built for one must not be
+            // tried on the other.
+            String models = (json.match?.model ?: []).join(' ')
             String factoryWonder = (json.factory_wonder ?: 'none') as String
             String qcaParams = (json.qca_params ?: '') as String
             String title = (json.title ?: id) as String
-            if (!(factoryWonder in ['none', 'replace'])) {
-                throw new GradleException("pack ${id}: factory_wonder must be 'none' or 'replace'")
+            if (!(factoryWonder in ['none', 'replace', 'auto'])) {
+                throw new GradleException("pack ${id}: factory_wonder must be 'none', 'replace' or 'auto'")
             }
-            [boards, socs, kernelGlob, qcaParams, title].each { String v ->
+            [boards, socs, kernelGlob, models, qcaParams, title].each { String v ->
                 if (v.contains("'") || v.contains('\t') || v.contains('\n')) {
                     throw new GradleException("pack ${id}: quotes, tabs and newlines are not allowed in pack fields")
                 }
@@ -333,6 +337,7 @@ def stageKernelAssets = tasks.register('stageKernelAssets') {
                     "PACK_BOARD='${boards}'",
                     "PACK_SOC='${socs}'",
                     "PACK_KERNEL='${kernelGlob}'",
+                    "PACK_MODEL='${models}'",
                     "PACK_KO_QCA='${staged.qca}'",
                     "PACK_KO_WONDER='${staged.wonder}'",
                     "PACK_KO_PROVIDER='${staged.provider ?: ''}'",
@@ -341,7 +346,7 @@ def stageKernelAssets = tasks.register('stageKernelAssets') {
                     "PACK_QCA_PARAMS='${qcaParams}'",
             ].join('\n') + '\n'
             index << [id, boards, socs, kernelGlob, factoryWonder, staged.qca, staged.wonder,
-                      staged.provider ?: '', staged.mac80211 ?: '', qcaParams, title].join('\t')
+                      staged.provider ?: '', staged.mac80211 ?: '', qcaParams, title, models].join('\t')
             logger.lifecycle("driver pack ${id}: ${staged.values().join(', ')}")
         }
         new File(dir, 'packs.tsv').text = index.join('\n') + '\n'

@@ -72,7 +72,7 @@ public final class DriverSetup {
     static final int STACK_BUSY_RC = 23;
     /** awdld 已接手 power-req 却超过 {@link #POWER_DONE_MS} 没给结果；与 coreutils timeout 同值。 */
     static final int CTL_TIMEOUT_RC = 124;
-    private static volatile String bundledKoFingerprint;
+    private static volatile java.util.Set<String> bundledKoFingerprints;
     /**
      * How long {@code boot} is given before the app stops waiting for an answer.
      *
@@ -138,8 +138,8 @@ public final class DriverSetup {
         if (!state.up()) {
             return false;
         }
-        String target = bundledKoFingerprint(app);
-        if (target == null || target.isEmpty()) {
+        java.util.Set<String> targets = bundledKoFingerprints(app);
+        if (targets.isEmpty()) {
             return false;
         }
         File fpFile = new File(app.getFilesDir(), LOADED_KO_FP_FILE);
@@ -148,34 +148,36 @@ public final class DriverSetup {
         }
         try (FileInputStream in = new FileInputStream(fpFile)) {
             String loaded = read(in).trim();
-            return !target.equals(loaded);
+            // Any candidate the script may have chosen counts as current.
+            return !targets.contains(loaded);
         } catch (IOException ignored) {
             return true;
         }
     }
 
-    private static String bundledKoFingerprint(Context context) {
-        String cached = bundledKoFingerprint;
+    /** qca + wonder 的 SHA-256，本机每个候选包一份（脚本预检时挑其中合用的一个）。 */
+    private static java.util.Set<String> bundledKoFingerprints(Context context) {
+        java.util.Set<String> cached = bundledKoFingerprints;
         if (cached != null) {
             return cached;
         }
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
         try {
             Map<String, String> entries = parseManifest(
                     read(context.getAssets().open(ASSETS + "/" + MANIFEST)));
-            KernelPayload.Pack pack = KernelPayload.forDevice(context);
-            if (pack == null) {
-                return "";
-            }
-            String peach = entries.get(pack.qca);
-            String wonder = entries.get(pack.wonder);
-            if (peach != null && wonder != null) {
-                cached = peach + ":" + wonder;
-                bundledKoFingerprint = cached;
-                return cached;
+            for (KernelPayload.Pack pack : KernelPayload.candidatesForDevice(context)) {
+                String peach = entries.get(pack.qca);
+                String wonder = entries.get(pack.wonder);
+                if (peach != null && wonder != null) {
+                    out.add(peach + ":" + wonder);
+                }
             }
         } catch (IOException ignored) {
+            return java.util.Collections.emptySet();
         }
-        return "";
+        cached = java.util.Collections.unmodifiableSet(out);
+        bundledKoFingerprints = cached;
+        return cached;
     }
 
     /**
@@ -682,12 +684,12 @@ public final class DriverSetup {
             throw describeUnpackError(MANIFEST, local, e);
         }
         int written = 0;
-        KernelPayload.Pack pack = KernelPayload.forDevice(context);
+        List<KernelPayload.Pack> packs = KernelPayload.candidatesForDevice(context);
         for (Map.Entry<String, String> e : entries.entrySet()) {
             String name = e.getKey();
             String hash = e.getValue();
             File target = new File(local, name);
-            if (!KernelPayload.wanted(name, pack)) {
+            if (!KernelPayload.wantedByAny(name, packs)) {
                 // 别的驱动包的模块：不解包，并清掉以前可能留下的副本。
                 if (target.exists()) {
                     target.delete();

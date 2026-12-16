@@ -23,9 +23,27 @@ public class BootModuleManagerTest {
         assertEquals("", runGuard(guard, "pineapple", "SM8650", "6.1.75-android14-11"));
     }
 
-    /** Runs the generated guard in a POSIX shell, the way service.sh does, and returns PACK_HIT. */
+    @Test
+    public void bootGuardTellsThe15FromThe15TByModel() throws Exception {
+        String guard = BootModuleManager.packGuard(
+                KernelPayload.parse(KernelPayloadTest.TSV_15));
+        assertEquals("canoe", runGuard(guard, "canoe", "SM8850", "PLZ110",
+                "6.12.38-android16-5-gbe6292a1543d-ab14525421-4k"));
+        assertEquals("canoe-op15", runGuard(guard, "canoe", "SM8850", "PLK110",
+                "6.12.69-android16-6-g5fd39602326e-ab16372235-4k"));
+        assertEquals("", runGuard(guard, "canoe", "SM8850", "PLK110", "6.12.38-android16-5"));
+        assertEquals("", runGuard(guard, "canoe", "SM8850", "PMA120", "6.12.69-android16-6"));
+        assertEquals("", runGuard(guard, "canoe", "SM8850", "", "6.12.38-android16-5"));
+    }
+
     private static String runGuard(String guard, String plat, String soc, String uname) throws Exception {
-        String script = "PLAT='" + plat + "'\nSOC='" + soc + "'\nUNAME='" + uname + "'\n" + guard
+        return runGuard(guard, plat, soc, "", uname);
+    }
+
+    /** Runs the generated guard in a POSIX shell, the way service.sh does, and returns PACK_HIT. */
+    private static String runGuard(String guard, String plat, String soc, String model, String uname)
+            throws Exception {
+        String script = "PLAT='" + plat + "'\nSOC='" + soc + "'\nMODEL='" + model + "'\nUNAME='" + uname + "'\n" + guard
                 + "[ \"$PACK_OK\" = 1 ] && printf %s \"$PACK_HIT\"\n";
         Process p = new ProcessBuilder("sh", "-c", script).redirectErrorStream(true).start();
         String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);

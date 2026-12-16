@@ -63,15 +63,16 @@ kernel/packs/<id>/
 
 | 字段 | 含义 |
 | --- | --- |
-| `id` | `[a-z0-9][a-z0-9_-]*`，全局唯一。多个包同时命中时按 id 排序取第一个 |
+| `id` | `[a-z0-9][a-z0-9_-]*`，全局唯一。多个包同时命中时都是候选，按 id 排序，由预检比对接口后挑（见下） |
 | `match.board` | 与 `ro.board.platform` 比较（也接受 `ro.vendor.qti.soc_name`）；与下一项命中其一即可 |
 | `match.soc_model` | `ro.soc.model` 以它开头即算命中（不区分大小写） |
-| `match.kernel` | `uname -r` 的 shell glob（只支持 `*` 与 `?`）。平台命中但内核不符时不加载，这样 OTA 换了 GKI 也不会去 `insmod` 不兼容的模块 |
+| `match.model` | 可选。`ro.product.model` 的列表（不区分大小写，整串相等）。写了就必须命中。一加 15 与 15T 平台、SoC、Wi-Fi 芯片都一样，原厂 Wi-Fi 模块却不同（qcacld 137C 与 144V），为一台编的模块不能拿去另一台试 |
+| `match.kernel` | `uname -r` 的 shell glob（只支持 `*` 与 `?`）。平台命中但内核不符时不加载，这样 OTA 换了 GKI 也不会去 `insmod` 不兼容的模块。glob 要写到 KMI 代数（如 `6.12.*-android16-5*`）：`android16-5` 与 `android16-6` 的符号 CRC 有三百多个不同，一代编的模块另一代装不上 |
 | `match.wifi_pci` | 说明性字段。目前所有包都是 WCN7851，芯片校验仍由预检统一完成 |
 | `modules` | 按角色列出模块：`qca`、`wonder` 必填，`provider`、`mac80211` 选填，缺省表示用原厂的或不需要 |
 | `payload_dir` | 模块所在目录，相对 `pack.json`，默认 `.` |
 | `staged_names` | `suffixed`（默认）时，模块在 APK 里叫 `<模块>.<id>.ko`，几个包可以并存；`plain` 时保留原名，只给 `sun` 用于兼容 |
-| `factory_wonder` | `none`：原厂没有 wonder；`replace`：加载前先 `rmmod` 原厂 wonder，`stop` 和恢复原厂时再装回 |
+| `factory_wonder` | `none`：原厂没有 wonder；`replace`：加载前先 `rmmod` 原厂 wonder，`stop` 和恢复原厂时再装回；`auto`：系统里有原厂 `wonder.ko` 就按 `replace` 办，没有就不换。配合 `modules.provider`：cnss2 不导出 `cnss_set_vendor_wonder_priv_data`（`/proc/kallsyms` 里查不到）时先加载 provider 补上这个钩子，与上游 49cb087 的判断相同。15 / 15T 的 16.0.5.701 及更早系统靠这条路 |
 | `qca_params` | 追加到 qca `insmod` 的参数（空格分隔），用于该平台固件需要的不同默认值 |
 
 `insmod` 按 `.modinfo` 里的模块名加载，与文件名无关。所以 `wonder.canoe.ko` 加载后仍然是 `wonder`，脚本里的 `/sys/module/...` 路径不用改。
@@ -84,14 +85,22 @@ kernel/packs/<id>/
    3. 为每个包生成 `assets/kernel/pack-<id>.env`（给脚本）和一行 `assets/kernel/packs.tsv`（给 App），再统一写进 `SHA256SUMS`。
 
    文件名冲突、缺模块、id 重复、字段里有引号或换行时，构建直接失败。
-2. **App 侧**，由 `KernelPayload.forDevice()` 读 `packs.tsv`，按上面的规则挑出本机的包，不需要 root：
-   - `DriverSetup.unpack()` 只解压这个包的 `.ko`，别的包的模块不落盘，以前留下的也会清掉；
-   - "有新驱动"的指纹按本包的 qca + wonder 计算；
+2. **App 侧**，由 `KernelPayload.candidatesForDevice()` 读 `packs.tsv`，按上面的规则找出本机的全部候选包，不需要 root：
+   - `DriverSetup.unpack()` 只解压候选包的 `.ko`，别的包的模块不落盘，以前留下的也会清掉；
+   - "有新驱动"的指纹按候选包的 qca + wonder 计算，脚本选中其中任何一个都算最新；
    - 开机自动加载前的校验、以及开机模块 `service.sh` 的守卫，都由全部包生成。没有命中任何包时，模块自行禁用。
-3. **脚本侧**，`awdl-stack.sh` 遍历 `$BASE/pack-*.env`，用同一规则挑包，然后设置 `KO_QCA`、`KO_WONDER`、`KO_PROVIDER`、`KO_MAC`：
+3. **脚本侧**，`awdl-stack.sh` 遍历 `$BASE/pack-*.env`，用同一规则找候选包，然后设置 `KO_QCA`、`KO_WONDER`、`KO_PROVIDER`、`KO_MAC`。预检的最后一步 `select_pack_by_abi` 再按接口挑一次：
+   - 对每个候选包跑 `awdld modcheck`：包里每个模块导入的每个符号，CRC 必须和手机上**已加载**的原厂模块导入同一符号时的 CRC 一致（已加载说明内核认它），而且符号必须存在（`/proc/kallsyms`、原厂模块或包里别的模块提供）。这正是 `insmod` 时内核要查的东西，只是提前在动 Wi-Fi 之前、只看文件就查完；
+   - 取第一个通过的包，记进 `state/pack-chosen`，同一次开机里 `stop`、`status` 都用它；
+   - 都不通过：`rc=21`，detail 以 `driver interface mismatch:` 开头，写明每个包第一个对不上的符号；
+   - 判不了（没有 `awdld`、模块缺失）：退回第一个候选，和以前一样；
    - `PACK=<id>` 可以强制指定；
    - 目录里一个 env 都没有（手动 push 模块调试）时，按旧的 SM8750 文件名处理；
    - 有 env 但没有一个命中时，预检失败，并列出平台、SoC、内核和现有包，例如 `PREFLIGHT_FAILED rc=22 no driver pack for this phone: ...`。
+
+### 同一机型、同一内核代数的几个包
+
+一加 15 的海外 16.0.10.601 与 ColorOS 17 机型相同、KMI 都是 `android16-6`，只在 cfg80211 的一个导出 CRC 上不同，所以有 `op15-kmi6` 与 `op15-kmi6a17` 两个包。两个都解到手机上，`select_pack_by_abi` 挑对得上的那个。
 
 ## 加一个新机型
 
@@ -101,7 +110,7 @@ kernel/packs/<id>/
 2. 把 `kernel/source/` 的改动三方合并进去。base 是 SM8750 原始树，theirs 是 SM8750 + overlay，ours 是新机型的树。原厂已有同样的 Google passthru 代码时，保留原厂版本。合并时要留意：
    - 固件差异，例如 GNG2.0 要求 vdev start 前已有 BSS peer、第 7 个 TDLS peer 会触发固件断言；
    - 原厂是否已带 wonder、provider、minstrel。
-3. 编出 `qca_cld3_peach_v2.ko` 和 `wonder.ko`，然后做 ABI 核对：用 `tools/kernel/module_abi.py` 对比手机上原厂模块的 `__versions`。共有符号的 CRC 必须全部一致；新增的导入，要在原厂其他模块或 `abi.stg` 里找到相同的 CRC。
+3. 编出 `qca_cld3_peach_v2.ko` 和 `wonder.ko`，然后做 ABI 核对：用 `tools/kernel/module_abi.py` 对比手机上原厂模块的 `__versions`。共有符号的 CRC 必须全部一致；新增的导入，要在原厂其他模块或 `abi.stg` 里找到相同的 CRC。拿不到原厂模块时，`awdld modcheck` 会在用户手机上做同样的核对，对不上就不装。
 4. 处理并登记模块：
    1. `llvm-strip --strip-debug`；
    2. `gzip -9 -n`，放进 `kernel/packs/<id>/`；
@@ -130,4 +139,4 @@ kernel/packs/<id>/
 ## 限制
 
 - 驱动包解决的是"同一颗 WCN7851、不同 SoC 或内核"的问题。WCN7850（`kiwi_v2`，`17cb:1107`）等其他芯片，要先把 passthru/AWDL 改动移植到对应驱动，这不是加一个包能解决的。
-- 匹配粒度是平台加内核 glob。如果以后同平台、同内核号的两个厂商分支模块 CRC 不同，需要在 `match` 里再加 `ro.product.device` 之类的字段（目前未实现）。
+- 匹配粒度是平台、机型加内核 glob。同一机型、同一 KMI 代数下，系统版本不同也可能让厂商模块的接口变化：例如 15T 的 `PLZ110_16.0.5.701` 还没有原厂 Wonder，cnss2 里缺 `cnss_set_vendor_wonder_priv_data`。这类情况由脚本的预检兜住（`factory_wonder: replace` 的包要求系统里有原厂 `wonder.ko`，否则 rc=21 `system too old`），内核真的拒绝加载时，原因（`unknown symbol …`）会写进回执。

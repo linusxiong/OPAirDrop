@@ -237,13 +237,27 @@ public final class CrashReporter {
         if (state != null && !state.stale() && state.failed()) {
             String stage = state.stage();
             int rc = state.rc();
-            if ("preflight".equals(stage) || "precondition".equals(stage)
-                    || rc == 20 || rc == 21 || rc == 22) {
+            if (rc == 21) {
+                // Not a bug, but the census the driver packs need: which systems (KMI
+                // generation, ROM build) people run that no bundled pack serves yet.
+                severe("driver-unsupported", "no driver for this system: " + state.detail(),
+                        "receipt: " + state.line(),
+                        state.unsupportedKind());
                 return;
             }
+            if ("preflight".equals(stage) || "precondition".equals(stage)
+                    || rc == 20 || rc == 22 || rc == 24) {
+                return;
+            }
+            // The kernel's own reason (`unknown symbol X in Y`), when the script found one,
+            // splits issues by cause instead of lumping every refused insmod together.
+            String refusal = state.kernelRefusal();
+            String[] fingerprint = refusal.isEmpty()
+                    ? new String[] {stage, String.valueOf(rc)}
+                    : new String[] {stage, String.valueOf(rc), refusal};
             severe("driver-failed", "driver bring-up failed: stage=" + stage + " rc=" + rc
                             + (state.detail().isEmpty() ? "" : " (" + state.detail() + ")"),
-                    "receipt: " + state.line() + "\n---\n" + tail, stage, String.valueOf(rc));
+                    "receipt: " + state.line() + "\n---\n" + tail, fingerprint);
         } else if (code == 0 && state != null && !state.stale()
                 && state.standing() == StackState.Standing.PARTIAL) {
             severe("driver-partial", "driver loaded but the AWDL link is incomplete: "

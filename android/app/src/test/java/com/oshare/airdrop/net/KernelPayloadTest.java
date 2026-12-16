@@ -54,6 +54,34 @@ public class KernelPayloadTest {
         assertTrue(KernelPayload.platformCandidates(p, "pineapple", "", "SM8650").isEmpty());
     }
 
+    /** The 15 and 15T: same board, SoC and chip; told apart by model and KMI generation. */
+    static final String TSV_15 = "# id\tboards\tsoc_models\tkernel_glob\tfactory_wonder\tqca\twonder\tprovider\tmac80211\tqca_params\ttitle\tmodels\n"
+            + "canoe\tcanoe\tSM8850\t6.12.*-android16-5*\treplace\tqca_cld3_peach_v2.canoe.ko\twonder.canoe.ko\t\t\t\t15T\tPLZ110\n"
+            + "canoe-op15\tcanoe\tSM8850\t6.12.*-android16-6*\treplace\tqca_cld3_peach_v2.canoe-op15.ko\twonder.canoe-op15.ko\t\t\t\t15\tPLK110 CPH2745 CPH2747 CPH2749\n";
+
+    @Test
+    public void selectsByModelWhenThePackNamesOne() {
+        List<KernelPayload.Pack> p = KernelPayload.parse(TSV_15);
+        assertEquals(Arrays.asList("PLZ110"), p.get(0).models);
+        assertEquals("canoe", KernelPayload.select(p, "canoe", "", "SM8850", "PLZ110",
+                "6.12.38-android16-5-gbe6292a1543d-ab14525421-4k").id);
+        assertEquals("canoe-op15", KernelPayload.select(p, "canoe", "", "SM8850", "PLK110",
+                "6.12.69-android16-6-g5fd39602326e-ab16372235-4k").id);
+        assertEquals("canoe-op15", KernelPayload.select(p, "canoe", "", "SM8850", "cph2747",
+                "6.12.58-android16-6").id);
+        // A 15 on an android16-5 build has no pack: the 15T one was built against other modules.
+        assertNull(KernelPayload.select(p, "canoe", "", "SM8850", "PLK110", "6.12.38-android16-5"));
+        // Another SM8850 phone (OPPO) is not tried either.
+        assertNull(KernelPayload.select(p, "canoe", "", "SM8850", "PMA120", "6.12.69-android16-6"));
+        // Model unknown: a model-restricted pack never matches.
+        assertNull(KernelPayload.select(p, "canoe", "", "SM8850", "6.12.38-android16-5"));
+        assertEquals(1, KernelPayload.platformCandidates(p, "canoe", "", "SM8850", "PLZ110").size());
+        assertTrue(KernelPayload.platformCandidates(p, "canoe", "", "SM8850", "PMA120").isEmpty());
+        // An 11-column row (an older index) still parses, with no model limit.
+        assertTrue(packs().get(0).models.isEmpty());
+        assertTrue(packs().get(0).modelMatches("anything"));
+    }
+
     @Test
     public void unpacksOnlyTheSelectedPacksModules() {
         KernelPayload.Pack canoe = packs().get(0);

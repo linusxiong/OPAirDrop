@@ -360,6 +360,73 @@ public final class StackCheck {
         check("rc=21 notice names kernel version",
                 "暂不支持当前系统内核版本".equals(kernel.notice()), kernel.notice());
 
+        // The OnePlus 15 report of 2026-12-16: same 6.12, next KMI generation.
+        StackState.State kmi = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=21 stage=preflight"
+                        + " detail=kernel mismatch: device=6.12.69-android16-6-g5fd39602326e-ab16372235-4k"
+                        + " module=6.12.38-android16-5-o-g150cab866c66-4k",
+                "a1b2c3d4");
+        check("a KMI generation change names both generations",
+                kmi.subtitle().contains("android16-6") && kmi.subtitle().contains("只支持 android16-5"),
+                kmi.subtitle());
+        check("a KMI generation change is not called an old system", !kmi.systemTooOld(), kmi.subtitle());
+
+        // The 15T on PLZ110_16.0.5.701 of the same day: no factory Wonder yet.
+        StackState.State old = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=21 stage=preflight"
+                        + " detail=system too old: no factory wonder.ko (pack canoe needs a system build that ships Wonder)",
+                "a1b2c3d4");
+        check("a system without the factory Wonder is too old", old.systemTooOld(), old.detail());
+        check("too old says to update the system", "系统版本太旧，请先升级系统".equals(old.notice()), old.notice());
+        check("too old names the tested build", old.subtitle().contains("PLZ110_16.0.10.500"), old.subtitle());
+
+        // A refused insmod: the kernel's reason rides on the detail, the code is said once.
+        StackState.State refused = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=12 stage=driver-swap detail=the driver swap failed at rc=12;"
+                        + " kernel: unknown symbol cnss_set_vendor_wonder_priv_data in qca_cld3_peach_v2",
+                "a1b2c3d4");
+        check("the kernel's refusal is read",
+                "unknown symbol cnss_set_vendor_wonder_priv_data in qca_cld3_peach_v2".equals(refused.kernelRefusal()),
+                refused.kernelRefusal());
+        check("the refusal is in the sentence",
+                refused.subtitle().contains("cnss_set_vendor_wonder_priv_data"), refused.subtitle());
+        check("rc=12 is said once", refused.subtitle().indexOf("rc=12") == refused.subtitle().lastIndexOf("rc=12"),
+                refused.subtitle());
+        check("a refusal's notice blames the mismatch", refused.notice().contains("不匹配"), refused.notice());
+
+        StackState.State abi = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=21 stage=preflight detail=driver interface mismatch:"
+                        + " op15-kmi6a17: qca_cld3_peach_v2.op15-kmi6a17.ko first_missing=cnss_get_wlan_tsf_gpio;"
+                        + " op15-kmi6: qca_cld3_peach_v2.op15-kmi6.ko first_differ=cfg80211_inform_bss_frame_data",
+                "a1b2c3d4");
+        check("an interface mismatch is its own kind", "interface-mismatch".equals(abi.unsupportedKind()),
+                abi.unsupportedKind());
+        check("an interface mismatch says Wi-Fi was not touched", abi.subtitle().contains("Wi-Fi 没有被改动"),
+                abi.subtitle());
+        check("an interface mismatch notice", abi.notice().contains("驱动接口对不上"), abi.notice());
+        check("a KMI change is a kernel mismatch", "kernel-mismatch".equals(kmi.unsupportedKind()),
+                kmi.unsupportedKind());
+
+        StackState.State conflict = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=24 stage=preflight"
+                        + " detail=conflicting root module: opairdrop_boot,owly (ships qca_cld3_peach_v2.ko/wonder.ko)",
+                "a1b2c3d4");
+        check("rc=24 names the conflicting modules",
+                conflict.notice().contains("opairdrop_boot,owly"), conflict.notice());
+        check("rc=24 says how to fix it", conflict.subtitle().contains("禁用或卸载"), conflict.subtitle());
+
+        StackState.State eperm = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=18 stage=driver-swap detail=the driver swap failed at rc=18",
+                "a1b2c3d4");
+        check("rc=18 blames permissions", eperm.notice().contains("权限"), eperm.notice());
+
+        StackState.State noReason = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=12 stage=driver-swap detail=the driver swap failed at rc=12",
+                "a1b2c3d4");
+        check("no refusal, no refusal text", noReason.kernelRefusal().isEmpty(), noReason.kernelRefusal());
+        check("rc=12 without a reason keeps the plain notice",
+                "加载 AWDL 驱动模块失败".equals(noReason.notice()), noReason.notice());
+
         StackState.State missingKo = StackState.parse(
                 "stack failed boot=a1b2c3d4 rc=20 stage=preflight"
                         + " detail=missing kernel module: wonder.ko",

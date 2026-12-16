@@ -24,8 +24,9 @@ import java.util.regex.Pattern;
  * <p>每个包对应仓库里的 {@code kernel/packs/<id>/pack.json}，构建时由 {@code stageKernelAssets}
  * 生成两份描述：给 {@code awdl-stack.sh} 的 {@code assets/kernel/pack-<id>.env}，和给这里的
  * {@code assets/kernel/packs.tsv}（每包一行）。两边读的是同一份 JSON，挑包规则也相同：
- * 平台名（{@code ro.board.platform}）或 SoC 型号（{@code ro.soc.model}）命中其一，且内核版本
- * 匹配包里的 glob，取按 id 排序后的第一个。详见 {@code docs/DRIVER-PACKS.md}。
+ * 平台名（{@code ro.board.platform}）或 SoC 型号（{@code ro.soc.model}）命中其一，内核版本
+ * 匹配包里的 glob，包里写了机型（{@code ro.product.model}）时机型也要在列，取按 id 排序后的
+ * 第一个。详见 {@code docs/DRIVER-PACKS.md}。
  *
  * <p>新机型只需加一个包目录，不改这里的代码。
  */
@@ -43,17 +44,29 @@ public final class KernelPayload {
         public final List<String> boards;
         public final List<String> socModels;
         public final String kernelGlob;
-        /** {@code none}：原厂没有 wonder；{@code replace}：先卸原厂 wonder，退出时装回。 */
+        /**
+         * {@code none}：原厂没有 wonder；{@code replace}：先卸原厂 wonder，退出时装回；
+         * {@code auto}：有原厂 wonder 就按 replace 办，没有就不换，缺 cnss2 钩子时由包里的 provider 补上。
+         */
         public final String factoryWonder;
         public final String qca;
         public final String wonder;
         public final String provider;
         public final String mac80211;
         public final String title;
+        /** 限定的机型（{@code ro.product.model}）；空表示不限。 */
+        public final List<String> models;
 
         Pack(String id, List<String> boards, List<String> socModels, String kernelGlob,
                 String factoryWonder, String qca, String wonder, String provider,
                 String mac80211, String title) {
+            this(id, boards, socModels, kernelGlob, factoryWonder, qca, wonder, provider,
+                    mac80211, title, Collections.emptyList());
+        }
+
+        Pack(String id, List<String> boards, List<String> socModels, String kernelGlob,
+                String factoryWonder, String qca, String wonder, String provider,
+                String mac80211, String title, List<String> models) {
             this.id = id;
             this.boards = boards;
             this.socModels = socModels;
@@ -64,6 +77,7 @@ public final class KernelPayload {
             this.provider = provider;
             this.mac80211 = mac80211;
             this.title = title;
+            this.models = models;
         }
 
         /** 本包要解到手机上的模块文件名。 */
@@ -105,6 +119,23 @@ public final class KernelPayload {
             return unameRelease != null && globToRegex(kernelGlob).matcher(unameRelease.trim()).matches();
         }
 
+        /**
+         * 机型是否在包的名单里（不分大小写）；包没写机型则不限。15 和 15T 平台、芯片都一样，
+         * 原厂 Wi-Fi 模块却不同，为一台编的驱动不能拿去另一台试。
+         */
+        public boolean modelMatches(String model) {
+            if (models.isEmpty()) {
+                return true;
+            }
+            String m = norm(model);
+            for (String allowed : models) {
+                if (!m.isEmpty() && norm(allowed).equals(m)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /** 给用户看的平台描述，例如 {@code SM8850 / canoe}。 */
         public String platformLabel() {
             List<String> parts = new ArrayList<>(socModels);
@@ -129,30 +160,61 @@ public final class KernelPayload {
             }
             out.add(new Pack(f[0], words(f[1]), words(f[2]), f[3].trim(),
                     f[4].trim().isEmpty() ? "none" : f[4].trim(), f[5].trim(), f[6].trim(),
-                    f[7].trim(), f[8].trim(), f[10].trim()));
+                    f[7].trim(), f[8].trim(), f[10].trim(),
+                    f.length > 11 ? words(f[11]) : Collections.emptyList()));
         }
         return out;
     }
 
-    /** 第一个平台与内核都匹配的包；没有则 {@code null}。 */
-    static Pack select(List<Pack> packs, String platform, String socName, String socModel, String uname) {
+    /** 第一个平台、机型与内核都匹配的包；没有则 {@code null}。 */
+    static Pack select(List<Pack> packs, String platform, String socName, String socModel,
+            String model, String uname) {
         for (Pack p : packs) {
-            if (p.platformMatches(platform, socName, socModel) && p.kernelMatches(uname)) {
+            if (p.platformMatches(platform, socName, socModel) && p.modelMatches(model)
+                    && p.kernelMatches(uname)) {
                 return p;
             }
         }
         return null;
     }
 
-    /** 平台匹配的包（不看内核），用于区分“平台不支持”与“平台支持但内核不对”。 */
-    static List<Pack> platformCandidates(List<Pack> packs, String platform, String socName, String socModel) {
+    /**
+     * 平台、机型与内核都匹配的全部包，按 id 顺序。同一机型、同一 KMI 代数也可能有几个包
+     * （一加 15 的 16.0.10.601 与 ColorOS 17 在一个 cfg80211 CRC 上不同），哪个合用要由
+     * {@code awdl-stack.sh} 预检时比对手机上已加载的原厂模块才知道，所以几个都要解到手机上。
+     */
+    static List<Pack> candidates(List<Pack> packs, String platform, String socName, String socModel,
+            String model, String uname) {
         List<Pack> out = new ArrayList<>();
         for (Pack p : packs) {
-            if (p.platformMatches(platform, socName, socModel)) {
+            if (p.platformMatches(platform, socName, socModel) && p.modelMatches(model)
+                    && p.kernelMatches(uname)) {
                 out.add(p);
             }
         }
         return out;
+    }
+
+    /** 不知道机型时：只有没限定机型的包能命中。 */
+    static Pack select(List<Pack> packs, String platform, String socName, String socModel, String uname) {
+        return select(packs, platform, socName, socModel, "", uname);
+    }
+
+    /** 平台与机型匹配的包（不看内核），用于区分“平台不支持”与“平台支持但内核不对”。 */
+    static List<Pack> platformCandidates(List<Pack> packs, String platform, String socName,
+            String socModel, String model) {
+        List<Pack> out = new ArrayList<>();
+        for (Pack p : packs) {
+            if (p.platformMatches(platform, socName, socModel) && p.modelMatches(model)) {
+                out.add(p);
+            }
+        }
+        return out;
+    }
+
+    /** 不知道机型时：只有没限定机型的包算候选。 */
+    static List<Pack> platformCandidates(List<Pack> packs, String platform, String socName, String socModel) {
+        return platformCandidates(packs, platform, socName, socModel, "");
     }
 
     /**
@@ -160,10 +222,20 @@ public final class KernelPayload {
      * 免得每台机器都多占几十 MB 用不上的模块。没有匹配的包时一个模块都不解（脚本的预检会说明原因）。
      */
     static boolean wanted(String name, Pack pack) {
+        return wantedByAny(name, pack == null ? Collections.<Pack>emptyList() : Collections.singletonList(pack));
+    }
+
+    /** 同上，按本机的全部候选包。 */
+    static boolean wantedByAny(String name, List<Pack> packs) {
         if (name == null || !name.endsWith(".ko")) {
             return true;
         }
-        return pack != null && pack.modules().contains(name);
+        for (Pack p : packs) {
+            if (p.modules().contains(name)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** APK 里带的全部驱动包。 */
@@ -186,7 +258,14 @@ public final class KernelPayload {
     /** 本机该用的包；没有则 {@code null}。不调用 {@code su}。 */
     public static Pack forDevice(Context context) {
         return select(bundled(context), systemProperty("ro.board.platform"),
-                systemProperty("ro.vendor.qti.soc_name"), Build.SOC_MODEL,
+                systemProperty("ro.vendor.qti.soc_name"), Build.SOC_MODEL, Build.MODEL,
+                System.getProperty("os.version", ""));
+    }
+
+    /** 本机的全部候选包（见 {@link #candidates}）；不调用 {@code su}。 */
+    public static List<Pack> candidatesForDevice(Context context) {
+        return candidates(bundled(context), systemProperty("ro.board.platform"),
+                systemProperty("ro.vendor.qti.soc_name"), Build.SOC_MODEL, Build.MODEL,
                 System.getProperty("os.version", ""));
     }
 

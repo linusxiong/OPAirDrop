@@ -328,7 +328,8 @@ PCI=/sys/class/net
 #
 # The app stages one `pack-<id>.env` per pack it carries, generated at build time from
 # `kernel/packs/<id>/pack.json`, next to that pack's modules. The first pack whose board
-# or SoC model and kernel glob both match this phone wins; `PACK=<id>` forces one.
+# or SoC model, model list (when it has one) and kernel glob all match this phone wins;
+# `PACK=<id>` forces one.
 #
 #   sun   (SM8750: OnePlus 13 and siblings, kernel 6.6-android15): the factory image has
 #         no Wonder stack, so all four modules are ours -- provider, qca, a mac80211
@@ -352,6 +353,16 @@ pack_matches() {
         for _b in $PACK_BOARD; do [ "$_b" = "$PACK_HOST_BOARD" ] && _hit=1; done
         for _s in $PACK_SOC; do [ "$_s" = "$PACK_HOST_SOC" ] && _hit=1; done
         [ "$_hit" = 1 ] || exit 1
+        # A pack may name the models it was built for (`ro.product.model`): the 15 and
+        # 15T share board, SoC and chip but not their factory Wi-Fi modules.
+        if [ -n "${PACK_MODEL:-}" ]; then
+            _hit=0
+            _want=$(printf '%s' "$PACK_HOST_MODEL" | tr 'A-Z' 'a-z')
+            for _m in $PACK_MODEL; do
+                [ "$(printf '%s' "$_m" | tr 'A-Z' 'a-z')" = "$_want" ] && _hit=1
+            done
+            [ "$_hit" = 1 ] || exit 1
+        fi
         [ -n "$PACK_KERNEL" ] || exit 0
         # shellcheck disable=SC2254  # the glob comes from pack.json on purpose
         case "$PACK_HOST_KERNEL" in $PACK_KERNEL) exit 0 ;; esac
@@ -360,21 +371,41 @@ pack_matches() {
 }
 PACK_HOST_BOARD=$(getprop ro.board.platform 2>/dev/null || true)
 PACK_HOST_SOC=$(getprop ro.soc.model 2>/dev/null || true)
+PACK_HOST_MODEL=$(getprop ro.product.model 2>/dev/null || true)
 PACK_HOST_KERNEL=$(uname -r 2>/dev/null || true)
-PACK_ID=
-for _pack_env in "$BASE"/pack-*.env; do
-    [ -f "$_pack_env" ] || continue
-    if pack_matches "$_pack_env"; then
-        # shellcheck disable=SC1090
-        . "$_pack_env"
-        break
-    fi
-done
-if [ -n "$PACK_ID" ]; then
+# Every pack that matches this phone, in id order. Several can: the same model and
+# KMI generation can still differ in a vendor module's interface (the OnePlus 15's
+# 16.0.10.601 and its ColorOS 17 builds disagree on one cfg80211 CRC), and only
+# `select_pack_by_abi` can tell which build fits.
+matching_packs() {
+    for _pack_env in "$BASE"/pack-*.env; do
+        [ -f "$_pack_env" ] && pack_matches "$_pack_env" && printf '%s\n' "$_pack_env"
+    done
+}
+use_pack() {
+    PACK_MODEL=
+    # shellcheck disable=SC1090
+    . "$1"
     KO_QCA=$PACK_KO_QCA
     KO_WONDER=$PACK_KO_WONDER
     KO_PROVIDER=$PACK_KO_PROVIDER
     KO_MAC=$PACK_KO_MAC
+}
+PACK_ID=
+_pack_first=$(matching_packs | head -n 1)
+[ -n "$_pack_first" ] && use_pack "$_pack_first"
+# The pack preflight chose this boot (see `select_pack_by_abi`), so that `stop`,
+# `status` and the guard name the same one.
+if [ -n "$PACK_ID" ] && [ -r "$STATE/pack-chosen" ]; then
+    read -r _chosen_boot _chosen_id < "$STATE/pack-chosen" || true
+    _cur_boot=$(cut -d- -f1 /proc/sys/kernel/random/boot_id 2>/dev/null)
+    if [ -n "$_chosen_id" ] && [ "$_chosen_boot" = "$_cur_boot" ] && [ "$_chosen_id" != "$PACK_ID" ] \
+        && [ -f "$BASE/pack-$_chosen_id.env" ] && pack_matches "$BASE/pack-$_chosen_id.env"; then
+        use_pack "$BASE/pack-$_chosen_id.env"
+    fi
+fi
+if [ -n "$PACK_ID" ]; then
+    :
 elif ls "$BASE"/pack-*.env >/dev/null 2>&1; then
     # Packs are present but none is for this phone: preflight says so by name.
     KO_QCA= KO_WONDER= KO_PROVIDER= KO_MAC=
@@ -389,7 +420,21 @@ else
     KO_MAC=mac80211.ko
 fi
 PACK_QCA_PARAMS=${PACK_QCA_PARAMS:-}
-replaces_factory_wonder() { [ "${PACK_FACTORY_WONDER:-none}" = replace ]; }
+# `auto`: the 15/15T packs. Builds from 16.0.7.x on ship Google's Wonder (replace it);
+# earlier ones have none, and the pack's provider stands in for cnss2's hook instead.
+replaces_factory_wonder() {
+    case "${PACK_FACTORY_WONDER:-none}" in
+        replace) return 0 ;;
+        auto) [ -n "$(find_stock_ko wonder.ko 2>/dev/null)" ] ;;
+        *) return 1 ;;
+    esac
+}
+# Whether cnss2 lacks the Wonder hook our qca calls, so the pack's provider must
+# export it. Asked of kallsyms, as upstream does (49cb087); cnss2 stays loaded
+# across the qca swap, so the answer does not change under us.
+provider_needed() {
+    ! grep -qw cnss_set_vendor_wonder_priv_data /proc/kallsyms 2>/dev/null
+}
 
 boot_id() { cat /proc/sys/kernel/random/boot_id; }
 # The first group of the UUID, plus a fallback word. The receipt carries this so
@@ -758,10 +803,36 @@ insmod_safe() {
     return "$_rc"
 }
 
+# Another enabled root module (not our own boot module) that ships its own
+# qca_cld3_peach_v2.ko or wonder.ko -- e.g. upstream OPAirDrop's opairdrop_boot,
+# or owly. Swapping drivers on top of a third party's is a kernel-panic risk, and
+# unloading theirs is not ours to do. From upstream 88cdd59.
+check_conflicting_modules() {
+    _conflicts=
+    for _m in /data/adb/modules/*; do
+        [ -d "$_m" ] || continue
+        _mn=$(basename "$_m")
+        [ "$_mn" = "$BOOT_MODULE_ID" ] && continue
+        { [ -e "$_m/disable" ] || [ -e "$_m/remove" ]; } && continue
+        if [ -n "$(find "$_m" -maxdepth 6 \( -name 'qca_cld3_peach_v2.ko' -o -name 'wonder.ko' \) 2>/dev/null | head -n 1)" ]; then
+            _conflicts="${_conflicts:+$_conflicts,}$_mn"
+        fi
+    done
+    if [ -n "$_conflicts" ]; then
+        PREFLIGHT_RC=24
+        PREFLIGHT_DETAIL="conflicting root module: $_conflicts (ships qca_cld3_peach_v2.ko/wonder.ko)"
+        say "PREFLIGHT_FAILED rc=24 $PREFLIGHT_DETAIL"
+        return 24
+    fi
+    return 0
+}
+
 # Pre-flight validation before touching Wi-Fi or unloading stock modules:
 #   rc=20  missing or empty .ko payload
-#   rc=21  kernel vermagic mismatch (e.g. after system OTA)
+#   rc=21  kernel vermagic mismatch (e.g. after system OTA), or a system build
+#          older than the one the pack was built for (detail "system too old")
 #   rc=22  unsupported hardware platform or Wi-Fi chip
+#   rc=24  another enabled root module ships its own qca/wonder driver
 # (rc=23 is taken too: another entry holds the stack lock -- see `locked`. It is
 # not a preflight failure and writes no receipt.)
 preflight_check() {
@@ -770,7 +841,7 @@ preflight_check() {
     _plat=$PACK_HOST_BOARD
     if [ -z "$PACK_ID" ]; then
         PREFLIGHT_RC=22
-        PREFLIGHT_DETAIL="no driver pack for this phone: board=${_plat:-?} soc=${PACK_HOST_SOC:-?} kernel=${PACK_HOST_KERNEL:-?} (packs: $(ls "$BASE"/pack-*.env 2>/dev/null | sed 's|.*/pack-||; s|\.env$||' | tr '\n' ' '))"
+        PREFLIGHT_DETAIL="no driver pack for this phone: board=${_plat:-?} soc=${PACK_HOST_SOC:-?} model=${PACK_HOST_MODEL:-?} kernel=${PACK_HOST_KERNEL:-?} (packs: $(ls "$BASE"/pack-*.env 2>/dev/null | sed 's|.*/pack-||; s|\.env$||' | tr '\n' ' '))"
         say "PREFLIGHT_FAILED rc=22 $PREFLIGHT_DETAIL"
         return 22
     fi
@@ -870,12 +941,93 @@ preflight_check() {
     if [ -z "$_sm" ]; then
         say 'PREFLIGHT_WARN stock mac80211.ko not found in standard module dirs'
     fi
-    if replaces_factory_wonder; then
+    if [ "${PACK_FACTORY_WONDER:-none}" != none ]; then
         _sw=$(find_stock_ko wonder.ko || true)
         [ -n "$_sw" ] && printf '%s\n' "$_sw" > "$STATE/stock-wonder-path" 2>/dev/null || true
-        [ -n "$_sw" ] || say 'PREFLIGHT_WARN stock wonder.ko not found in standard module dirs'
+        # A pack that replaces the factory Wonder was built against a system that has
+        # one: its qca calls into the factory cnss2's Wonder hooks. A build without
+        # wonder.ko predates them, and the kernel refuses our qca ("Unknown symbol
+        # cnss_set_vendor_wonder_priv_data") only after the factory driver is gone and
+        # Wi-Fi has dropped. Measured 2026-12-16 on a 15T running PLZ110_16.0.5.701.
+        # A pack with a provider brings the hook itself; `select_pack_by_abi`
+        # then decides whether the rest of that system fits.
+        if [ -z "$_sw" ] && [ -z "$KO_PROVIDER" ]; then
+            PREFLIGHT_RC=21
+            PREFLIGHT_DETAIL="system too old: no factory wonder.ko (pack $PACK_ID needs a system build that ships Wonder)"
+            say "PREFLIGHT_FAILED rc=21 $PREFLIGHT_DETAIL"
+            return 21
+        fi
     fi
+    select_pack_by_abi || return 21
+    check_conflicting_modules || return 24
     return 0
+}
+
+# Ask awdld whether one pack's modules fit the running system: every symbol they
+# import must carry the CRC that the loaded factory modules were accepted with,
+# and must exist (kallsyms, the factory modules, or the pack itself). This is
+# what the kernel checks at insmod -- after the factory driver is gone and Wi-Fi
+# has dropped -- asked beforehand from files alone. Prints awdld's MODCHECK
+# lines; returns 0 fits, 1 does not, 2 no verdict (no awdld, a missing module).
+pack_modcheck() {
+    (
+        # shellcheck disable=SC1090
+        . "$1" || exit 2
+        [ -x "$BASE/awdld" ] || { echo "MODCHECK error no awdld"; exit 2; }
+        _mods= _prov=
+        for _ko in $PACK_KO_PROVIDER $PACK_KO_QCA $PACK_KO_MAC $PACK_KO_WONDER; do
+            [ -s "$BASE/$_ko" ] || { echo "MODCHECK error missing $_ko"; exit 2; }
+            _mods="$_mods $BASE/$_ko"
+            _prov="$_prov --provides $BASE/$_ko"
+        done
+        _refs=
+        for _d in /vendor_dlkm/lib/modules /vendor/lib/modules /system_dlkm/lib/modules /odm/lib/modules; do
+            [ -d "$_d" ] && _refs="$_refs --ref-dir $_d"
+        done
+        # shellcheck disable=SC2086  # one argument per word; no path here has spaces
+        "$BASE/awdld" modcheck --loaded /proc/modules --kallsyms /proc/kallsyms $_refs $_prov -- $_mods
+    )
+}
+
+# Among the packs that match this phone, take the first whose modules fit the
+# running system (`pack_modcheck`). None fits: rc=21 before anything is touched,
+# naming the first mismatched symbol of each. No verdict at all (no awdld): the
+# first match, as before this check existed.
+select_pack_by_abi() {
+    _sel_fail= _sel_nov=
+    for _env in $(matching_packs); do
+        _out=$(pack_modcheck "$_env" 2>/dev/null)
+        _rc=$?
+        _id=$(basename "$_env" .env); _id=${_id#pack-}
+        printf '%s\n' "$_out" | while IFS= read -r _l; do [ -n "$_l" ] && say "PACK_ABI $_id $_l"; done
+        case "$_rc" in
+            0)
+                use_pack "$_env"
+                printf '%s %s\n' "$(boot_short)" "$PACK_ID" > "$STATE/pack-chosen" 2>/dev/null || true
+                say "PACK_SELECTED $PACK_ID"
+                return 0 ;;
+            1)
+                _why=$(printf '%s\n' "$_out" | sed -n 's/^MODCHECK \([^ ]*\) fail .*\(first_differ=[^ ]*\).*/\1 \2/p; s/^MODCHECK \([^ ]*\) fail .*\(first_missing=[^ ]*\).*/\1 \2/p' | head -n 1)
+                _sel_fail="${_sel_fail:+$_sel_fail; }$_id: ${_why:-mismatch}" ;;
+            *)
+                [ -n "$_sel_nov" ] || _sel_nov=$_env ;;
+        esac
+    done
+    if [ -n "$_sel_nov" ]; then
+        use_pack "$_sel_nov"
+        say "PACK_SELECTED $PACK_ID (no module check verdict)"
+        return 0
+    fi
+    [ -n "$_sel_fail" ] || return 0
+    PREFLIGHT_RC=21
+    PREFLIGHT_DETAIL="driver interface mismatch: $_sel_fail"
+    # No factory Wonder and nothing fits even with the provider: an old build whose
+    # other interfaces moved too. Updating the system is the answer, so say that.
+    if [ "${PACK_FACTORY_WONDER:-none}" != none ] && [ -z "$(find_stock_ko wonder.ko 2>/dev/null)" ]; then
+        PREFLIGHT_DETAIL="system too old: no factory wonder.ko and no bundled driver fits ($_sel_fail)"
+    fi
+    say "PREFLIGHT_FAILED rc=21 $PREFLIGHT_DETAIL"
+    return 21
 }
 
 # Put the factory build back. Only called while the swap is half done or from
@@ -976,18 +1128,27 @@ load_stack() {
         fi
         mark stock-wonder-removed
     fi
-    if ! rmmod qca_cld3_peach_v2; then
+    if ! _rm_err=$(rmmod qca_cld3_peach_v2 2>&1); then
+        # EPERM is not the HAL: root without CAP_SYS_MODULE, or a hide/security
+        # module blocking unloads. No retry cures it (upstream 88cdd59).
+        case "$_rm_err" in
+            *'Operation not permitted'*|*'Permission denied'*)
+                say "DRIVER_RMMOD_EPERM $_rm_err"
+                return 18 ;;
+        esac
         # The gate. Everything the swap needs is "the factory module is gone", and
         # that is asked directly instead of being arranged for ahead of time --
         # the header has the measurement: a refusal here is the HAL, and a stop
         # plus one retry is the whole cure.
-        say 'qca is still held; stopping the HAL and retrying once'
+        say "qca is still held (${_rm_err:-busy}); stopping the HAL and retrying once"
         stop_hal || true
         rmmod qca_cld3_peach_v2 || { say 'cannot unload the factory qca driver'; return 10; }
     fi
     mark qca-swapped
-    # A pack without a provider (canoe): cnss2 creates `qcom,cnss-vendor-wlan-wonder` from DT.
-    if [ -n "$KO_PROVIDER" ]; then
+    # On systems with Wonder, cnss2 exports the hook and creates
+    # `qcom,cnss-vendor-wlan-wonder` from DT; the provider does both where it does not.
+    if [ -n "$KO_PROVIDER" ] && provider_needed; then
+        say 'cnss2 has no cnss_set_vendor_wonder_priv_data; loading the provider'
         insmod_safe "$BASE/$KO_PROVIDER" || return 11
         mark provider-added
     fi
@@ -1829,7 +1990,7 @@ dump_driver_diag() {
     else
         say "DIAG_KO_FILE missing"
     fi
-    say "DIAG_PACK ${PACK_ID:-none} board=${PACK_HOST_BOARD:-?} soc=${PACK_HOST_SOC:-?} kernel=${PACK_HOST_KERNEL:-?}"
+    say "DIAG_PACK ${PACK_ID:-none} board=${PACK_HOST_BOARD:-?} soc=${PACK_HOST_SOC:-?} model=${PACK_HOST_MODEL:-?} kernel=${PACK_HOST_KERNEL:-?}"
     vmods="$(ls /vendor/lib/modules/qca_cld3*.ko /vendor/lib/modules/*wlan*.ko /vendor_dlkm/lib/modules/qca_cld3*.ko /vendor_dlkm/lib/modules/wonder.ko 2>/dev/null | tr '\n' ',' | sed 's/,$//')"
     [ -n "$vmods" ] && say "DIAG_VENDOR_MODS $vmods"
     mods="$(awk '$1 ~ /qca|wlan|mac80211|wonder|cnss/ {printf "%s(%s),",$1,$3}' /proc/modules 2>/dev/null | sed 's/,$//')"
@@ -1840,6 +2001,40 @@ dump_driver_diag() {
         | while IFS= read -r line; do
             say "DIAG_DMESG $line"
         done
+}
+
+# The newest kernel log line's timestamp, on dmesg's own clock. Not /proc/uptime:
+# printk's clock stops in suspend and uptime does not, so on a phone that has
+# slept the two are minutes apart.
+dmesg_now() {
+    dmesg 2>/dev/null | tail -n 1 | sed -n 's/^\[ *\([0-9][0-9]*\.[0-9]*\)\].*/\1/p'
+}
+
+# Why the kernel refused one of our modules after the stamp $1, as one phrase
+# ("unknown symbol <name> in <module>"), or nothing. insmod alone only prints
+# "No such file or directory" for a missing symbol (finit_module's -ENOENT); the
+# symbol is named in dmesg alone. The receipt carries the phrase so the app and
+# the crash report can show it.
+module_refusal() {
+    dmesg 2>/dev/null | awk -v t0="${1:-0}" '
+        {
+            s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s)
+            if (s + 0 <= t0 + 0) next
+        }
+        /: (Unknown symbol|disagrees about version of symbol|no symbol version for) / {
+            mod = ""; sym = ""
+            n = split($0, w, " ")
+            for (i = 1; i <= n; i++) {
+                if (mod == "" && w[i] ~ /^[A-Za-z0-9_]+:$/) mod = substr(w[i], 1, length(w[i]) - 1)
+                if ((w[i] == "symbol" || w[i] == "for") && i < n) sym = w[i + 1]
+            }
+            if (mod !~ /^(qca_cld3_peach_v2|wonder|mac80211|opairshare_wonder_provider)$/) next
+            if ($0 ~ /Unknown symbol/) kind = "unknown symbol"
+            else if ($0 ~ /disagrees/) kind = "symbol version mismatch"
+            else kind = "no symbol version"
+            last = kind " " sym " in " mod
+        }
+        END { if (last != "") print last }'
 }
 
 dump_radio_snapshot() {
@@ -1923,10 +2118,13 @@ cmd_start() {
     # Not `if ! load_stack; then rc=$?`: the `!` inverts the status, so `$?` is
     # always 0 there and the failure is reported as `DRIVER_SWAP_FAILED rc=0` --
     # which is how a real -16 from `insmod` got logged as a success code once.
+    _dm_t0=$(dmesg_now)
     load_stack
     rc=$?
     if [ "$rc" != 0 ]; then
         say "DRIVER_SWAP_FAILED rc=$rc"
+        _why=$(module_refusal "$_dm_t0")
+        [ -n "$_why" ] && say "DRIVER_REFUSED $_why"
         dump_driver_diag || true
         restore_drivers || true
         rm -f "$STATE/stack-boot" "$STATE/stack-sleeping"
@@ -2731,6 +2929,15 @@ cmd_boot() {
         fi
     fi
 
+    # Before the cold path below may unload a live wonder: if it is a third party's,
+    # it is not ours to unload.
+    if ! check_conflicting_modules; then
+        stop_guard || true
+        rm -f "$STATE/boot-running"
+        boot_receipt "$PREFLIGHT_RC" preflight "$PREFLIGHT_DETAIL"
+        return "$PREFLIGHT_RC"
+    fi
+
     # Cold path. If `wonder` or `opairshare_wonder_provider` is already loaded without a
     # marker in the current `$STATE` (e.g., upgrading directly from v1.0.0 whose state lived
     # in `/data/local/tmp/opairdrop/state`), cleanly unload the legacy stack first instead of
@@ -2809,10 +3016,13 @@ cmd_boot() {
     }
 
     # Same reason as in `cmd_start`: `if ! load_stack` would report rc=0.
+    _dm_t0=$(dmesg_now)
     load_stack
     rc=$?
     if [ "$rc" != 0 ]; then
         say "DRIVER_SWAP_FAILED rc=$rc"
+        _why=$(module_refusal "$_dm_t0")
+        [ -n "$_why" ] && say "DRIVER_REFUSED $_why"
         dump_driver_diag || true
         restore_drivers || true
         rm -f "$STATE/stack-boot" "$STATE/stack-sleeping" "$STATE/boot-running"
@@ -2821,7 +3031,7 @@ cmd_boot() {
         fi
         freezer_restore || true
         stop_guard || true
-        boot_receipt "$rc" driver-swap "the driver swap failed at rc=$rc"
+        boot_receipt "$rc" driver-swap "the driver swap failed at rc=$rc${_why:+; kernel: $_why}"
         return "$rc"
     fi
 

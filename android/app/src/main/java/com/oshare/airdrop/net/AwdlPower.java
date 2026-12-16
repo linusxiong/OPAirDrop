@@ -123,6 +123,10 @@ public final class AwdlPower {
     private static final String PREFERENCES = "opairdrop";
     /** 功能页「空闲让路 Wi-Fi」开关（默认开）。 */
     private static final String KEY_IDLE_YIELD = "power.idle_yield";
+    /** 自动安装在哪次开机、哪个安装包版本上「确定装不上」：{@code <boot>|<versionCode>}。 */
+    private static final String KEY_AUTO_INSTALL_GAVE_UP = "power.auto_install_gave_up";
+    /** 其余（可能是偶发的）失败之后，两次自动安装至少隔这么久。 */
+    private static final long AUTO_INSTALL_RETRY_GAP_MS = 10 * 60_000L;
     /** 空闲让路的状态，受 {@link #STATE_LOCK} 保护。 */
     private static final IdleHold HOLD = new IdleHold();
     /** 截止时刻复查的那一拍；只在主线程上读写。 */
@@ -829,6 +833,9 @@ public final class AwdlPower {
         if (driverReadyThisBoot(app) || DriverSetup.busy() || BootDriver.uninstalled(app)) {
             return false;
         }
+        if (autoInstallGaveUp(app, why)) {
+            return false;
+        }
         if (!AUTO_INSTALLING.compareAndSet(false, true)) {
             return false;
         }
@@ -840,6 +847,9 @@ public final class AwdlPower {
                 DriverSetup.Result result = DriverSetup.boot(app, name);
                 Log.i(TAG, "power| auto-install finished code=" + result.code()
                         + " subtitle=" + result.subtitle());
+                if (result.code() != 0) {
+                    noteAutoInstallFailure(app, result.state());
+                }
                 if (result.code() == 0 && result.state().up()) {
                     onBooted();
                     Peers.nudgeAwake();
@@ -860,6 +870,62 @@ public final class AwdlPower {
             }
         });
         return true;
+    }
+
+    private static volatile long lastAutoInstallFailedAt;
+    private static volatile String gaveUpLogged = "";
+
+    /**
+     * 自动安装要不要先停手。
+     *
+     * <p>预检没过（系统版本不对、内核不对）或内核拒绝加载我们的模块，是这台手机、这个安装包上的
+     * 定局：再试结果一样，而换驱动那一步每试一次都要把原厂 Wi-Fi 驱动卸下又装回，Wi-Fi 断一下。
+     * 2026-12-16 一台 PLZ110_16.0.5.701 的 15T 在 36 分钟里被自动重试了 13 次。所以这种失败记下
+     * 「开机 + 安装包版本」，同一次开机、同一个版本不再自动装；重启或更新 App（可能带了新驱动）
+     * 后再试。别的失败可能是偶发的，只限制两次之间至少隔 10 分钟。功能页的「安装」是人点的，
+     * 不经过这里。
+     */
+    private static boolean autoInstallGaveUp(Context app, String why) {
+        String mark = app.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+                .getString(KEY_AUTO_INSTALL_GAVE_UP, "");
+        String here = autoInstallMark();
+        if (!here.isEmpty() && here.equals(mark)) {
+            if (!here.equals(gaveUpLogged)) {
+                gaveUpLogged = here;
+                Log.i(TAG, "power| auto-install skipped (" + why + "): it failed for good this boot;"
+                        + " reboot, update the app or press Install to try again");
+            }
+            return true;
+        }
+        long failedAt = lastAutoInstallFailedAt;
+        return failedAt != 0L
+                && SystemClock.elapsedRealtime() - failedAt < AUTO_INSTALL_RETRY_GAP_MS;
+    }
+
+    private static void noteAutoInstallFailure(Context app, StackState.State state) {
+        lastAutoInstallFailedAt = SystemClock.elapsedRealtime();
+        if (state == null || !state.present() || state.stale() || !state.failed()) {
+            return;
+        }
+        String stage = state.stage();
+        if (!"preflight".equals(stage) && !"driver-swap".equals(stage)) {
+            return;
+        }
+        String here = autoInstallMark();
+        if (here.isEmpty()) {
+            return;
+        }
+        app.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_AUTO_INSTALL_GAVE_UP, here)
+                .apply();
+        Log.i(TAG, "power| auto-install stops for this boot: " + stage + " rc=" + state.rc());
+    }
+
+    /** 当前开机与安装包版本；读不到开机号时为空（那就不做「本次开机不再试」的判断）。 */
+    private static String autoInstallMark() {
+        String boot = StackState.currentBoot();
+        return boot.isEmpty() ? "" : boot + "|" + com.oshare.airdrop.BuildConfig.VERSION_CODE;
     }
 
     /**

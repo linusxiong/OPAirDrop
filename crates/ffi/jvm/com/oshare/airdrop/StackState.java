@@ -219,6 +219,55 @@ public final class StackState {
             return detail;
         }
 
+        /**
+         * Why the kernel refused one of our modules, as the script read it from dmesg
+         * ({@code unknown symbol <name> in <module>}), or empty. The script appends it to a
+         * driver-swap detail as {@code ; kernel: <phrase>}.
+         */
+        public String kernelRefusal() {
+            String marker = "; kernel: ";
+            int at = detail.indexOf(marker);
+            return at < 0 ? "" : detail.substring(at + marker.length()).trim();
+        }
+
+        /** The module ids named by an rc=24 detail ({@code conflicting root module: a,b (...)}), or empty. */
+        private String conflictingModules() {
+            String prefix = "conflicting root module:";
+            int at = detail.indexOf(prefix);
+            if (at < 0) {
+                return "";
+            }
+            String rest = detail.substring(at + prefix.length()).trim();
+            int paren = rest.indexOf('(');
+            return (paren >= 0 ? rest.substring(0, paren) : rest).trim();
+        }
+
+        /** A preflight that found a system build older than the one the pack needs. */
+        public boolean systemTooOld() {
+            return rc() == 21 && detail.startsWith("system too old");
+        }
+
+        /**
+         * A preflight whose bundled modules all disagree with the phone's loaded factory modules
+         * on some symbol: usually a system build newer than any the drivers were built for.
+         */
+        public boolean interfaceMismatch() {
+            return rc() == 21 && detail.startsWith("driver interface mismatch");
+        }
+
+        /** Which kind of rc=21 this is, as one word for reports. */
+        public String unsupportedKind() {
+            return systemTooOld() ? "system-too-old" : interfaceMismatch() ? "interface-mismatch" : "kernel-mismatch";
+        }
+
+        /** The {@code androidNN-G} KMI in the {@code device=} or {@code module=} word of a kernel mismatch, or empty. */
+        private String kmi(String side) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("\\b" + side + "=\\S*?-(android\\d+-\\d+)-")
+                    .matcher(detail);
+            return m.find() ? m.group(1) : "";
+        }
+
         /** What is missing after a partial success, as one of {@code link}, {@code daemon}, {@code tunnel}. */
         public String missing() {
             if (!ifacePresent()) {
@@ -295,6 +344,20 @@ public final class StackState {
                                 reason,
                                 rc() > 0 ? L10n.fmt("（rc=%d）", "（rc=%d）", " (rc=%d)", "（rc=%d）", "(rc=%d)", rc()) : "");
                     }
+                    if ("driver-swap".equals(stage())) {
+                        // stageInWords already carries the code; the kernel's own reason, when
+                        // the script found one, is the part a screenshot needs.
+                        String refusal = kernelRefusal();
+                        return L10n.fmt("没装成：%s", "安裝失敗：%s", "Install failed: %s", "導入失敗：%s", "설치 실패: %s",
+                                stageInWords())
+                                + (refusal.isEmpty() ? "" : L10n.fmt(
+                                        "；内核拒绝加载（系统版本与驱动不匹配）：%s",
+                                        "；核心拒絕載入（系統版本與驅動不相符）：%s",
+                                        "; the kernel refused it (system build does not match the driver): %s",
+                                        "；カーネルが読み込みを拒否（システムとドライバが不一致）：%s",
+                                        "; 커널이 로드를 거부함(시스템 버전과 드라이버 불일치): %s",
+                                        refusal));
+                    }
                     return L10n.fmt(
                             "没装成：%s（rc=%d）",
                             "安裝失敗：%s（rc=%d）",
@@ -356,7 +419,7 @@ public final class StackState {
             }
             int code = rc();
             String stage = stage();
-            if ("preflight".equals(stage) || code == 20 || code == 21 || code == 22) {
+            if ("preflight".equals(stage) || code == 20 || code == 21 || code == 22 || code == 24) {
                 return preflightNotice();
             }
             switch (stage) {
@@ -376,6 +439,13 @@ public final class StackState {
                             "이전 드라이버가 남아 있습니다. 재부팅 후 다시 시도하세요");
                 case "driver-swap":
                     switch (code) {
+                        case 18:
+                            return L10n.tr(
+                                    "卸载原厂驱动被系统或 Root 拒绝（权限受限）",
+                                    "卸載原廠驅動被系統或 Root 拒絕（權限受限）",
+                                    "Unloading the stock driver was denied by the kernel or Root (EPERM)",
+                                    "純正ドライバのアンロードがシステムまたは Root により拒否されました（権限不足）",
+                                    "기본 드라이버 언로드가 시스템 또는 Root에 의해 거부됨(권한 제한)");
                         case 10:
                             return L10n.tr(
                                     "卸载原厂 Wi-Fi 驱动失败",
@@ -388,6 +458,14 @@ public final class StackState {
                         case 13:
                         case 14:
                         case 15:
+                            if (!kernelRefusal().isEmpty()) {
+                                return L10n.tr(
+                                        "系统版本与驱动不匹配，内核拒绝加载",
+                                        "系統版本與驅動不相符，核心拒絕載入",
+                                        "System build does not match the driver; the kernel refused it",
+                                        "システムとドライバが一致せず、カーネルが読み込みを拒否しました",
+                                        "시스템 버전과 드라이버가 맞지 않아 커널이 로드를 거부했습니다");
+                            }
                             return L10n.tr(
                                     "加载 AWDL 驱动模块失败",
                                     "載入 AWDL 驅動模組失敗",
@@ -431,21 +509,61 @@ public final class StackState {
                             "Driver files missing; please reinstall the app",
                             "ドライバファイルが見つかりません。アプリを再インストールしてください",
                             "드라이버 파일이 없습니다. 앱을 다시 설치해 주세요");
-                case 21:
+                case 21: {
+                    if (systemTooOld()) {
+                        return L10n.tr(
+                                "系统版本太旧：缺少原厂 Wonder 组件，请先升级系统（实测 PLZ110_16.0.10.500 可用）",
+                                "系統版本太舊：缺少原廠 Wonder 元件，請先更新系統（實測 PLZ110_16.0.10.500 可用）",
+                                "System build too old: the factory Wonder component is missing; update the system first (tested on PLZ110_16.0.10.500)",
+                                "システムが古すぎます：純正の Wonder コンポーネントがありません。先にシステムを更新してください（PLZ110_16.0.10.500 で動作確認済み）",
+                                "시스템 버전이 너무 오래되었습니다: 기본 Wonder 구성 요소가 없습니다. 먼저 시스템을 업데이트하세요(PLZ110_16.0.10.500에서 확인됨)");
+                    }
+                    if (interfaceMismatch()) {
+                        return L10n.tr(
+                                "这个系统版本的原厂 Wi-Fi 驱动接口和随包驱动对不上（多半是系统比已适配的版本新），暂不支持，Wi-Fi 没有被改动",
+                                "此系統版本的原廠 Wi-Fi 驅動介面與隨附驅動不相符（多半是系統比已適配的版本新），暫不支援，Wi-Fi 未被更動",
+                                "This system build's Wi-Fi driver interfaces do not match the bundled drivers (most likely a newer build than any supported); Wi-Fi was left untouched",
+                                "このシステムの純正 Wi-Fi ドライバのインターフェースが同梱ドライバと一致しません（対応済みより新しいビルドの可能性が高い）。Wi-Fi は変更していません",
+                                "이 시스템의 기본 Wi-Fi 드라이버 인터페이스가 포함된 드라이버와 맞지 않습니다(지원 버전보다 새 빌드일 가능성). Wi-Fi는 변경하지 않았습니다");
+                    }
+                    String device = kmi("device");
+                    String module = kmi("module");
+                    if (!device.isEmpty() && !module.isEmpty() && !device.equals(module)) {
+                        // android16-5 → android16-6 is Google's kernel-module interface moving
+                        // on: nothing built for the old one loads, so say which one this is.
+                        return L10n.fmt(
+                                "这个系统的内核（%s）还没有适配的驱动，目前只支持 %s",
+                                "此系統的核心（%s）尚無適配的驅動，目前僅支援 %s",
+                                "No driver for this system's kernel (%s) yet; only %s is supported",
+                                "このシステムのカーネル（%s）に対応するドライバはまだありません。現在は %s のみ対応",
+                                "이 시스템 커널(%s)용 드라이버가 아직 없습니다. 현재 %s만 지원합니다",
+                                device, module);
+                    }
                     return L10n.tr(
                             "暂不支持当前系统内核版本（KMI 不匹配）",
                             "暫不支援目前系統核心版本（KMI 不相符）",
                             "Unsupported kernel version (KMI mismatch)",
                             "現在のカーネルバージョンは未対応です（KMI 不一致）",
                             "현재 커널 버전은 지원되지 않습니다(KMI 불일치)");
+                }
                 case 22:
                     return L10n.fmt(
-                            "%s，目前仅支持骁龙 8 至尊版 + WCN7851",
-                            "%s，目前僅支援 Snapdragon 8 Elite + WCN7851",
-                            "%s; currently only Snapdragon 8 Elite + WCN7851 is supported",
-                            "%s（現在は Snapdragon 8 Elite + WCN7851 のみ対応）",
-                            "%s (현재 Snapdragon 8 Elite + WCN7851만 지원)",
+                            "%s，目前仅支持骁龙 8 至尊版 Gen 5（SM8850）+ WCN7851",
+                            "%s，目前僅支援 Snapdragon 8 Elite Gen 5（SM8850）+ WCN7851",
+                            "%s; currently only Snapdragon 8 Elite Gen 5 (SM8850) + WCN7851 is supported",
+                            "%s（現在は Snapdragon 8 Elite Gen 5（SM8850）+ WCN7851 のみ対応）",
+                            "%s (현재 Snapdragon 8 Elite Gen 5(SM8850) + WCN7851만 지원)",
                             preflightNotice());
+                case 24: {
+                    String mods = conflictingModules();
+                    return L10n.fmt(
+                            "检测到冲突的 Root 模块（%s）自带同名 Wi-Fi/wonder 驱动，请先在 Root 管理器里禁用或卸载它，重启后再装",
+                            "偵測到衝突的 Root 模組（%s）自帶同名 Wi-Fi/wonder 驅動，請先在 Root 管理器中停用或移除，重啟後再安裝",
+                            "A conflicting Root module (%s) ships its own Wi-Fi/wonder driver; disable or remove it in your Root manager, reboot, then install",
+                            "競合する Root モジュール（%s）が同名の Wi-Fi/wonder ドライバを含んでいます。Root マネージャーで無効化または削除し、再起動してから導入してください",
+                            "충돌하는 Root 모듈(%s)이 같은 이름의 Wi-Fi/wonder 드라이버를 포함합니다. Root 관리자에서 비활성화하거나 제거하고 재부팅한 뒤 설치하세요",
+                            mods.isEmpty() ? "?" : mods);
+                }
                 default:
                     return stageInWords();
             }
@@ -461,6 +579,22 @@ public final class StackState {
                             "ドライバファイルが見つかりません。アプリを再インストールしてください",
                             "드라이버 파일이 없습니다. 앱을 다시 설치해 주세요");
                 case 21:
+                    if (interfaceMismatch()) {
+                        return L10n.tr(
+                                "这个系统版本暂不支持（驱动接口对不上）",
+                                "此系統版本暫不支援（驅動介面不相符）",
+                                "This system build is not supported yet (driver interfaces differ)",
+                                "このシステムビルドは未対応です（ドライバのインターフェース不一致）",
+                                "이 시스템 빌드는 아직 지원되지 않습니다(드라이버 인터페이스 불일치)");
+                    }
+                    if (systemTooOld()) {
+                        return L10n.tr(
+                                "系统版本太旧，请先升级系统",
+                                "系統版本太舊，請先更新系統",
+                                "System build too old; update the system first",
+                                "システムが古すぎます。先に更新してください",
+                                "시스템 버전이 너무 오래되었습니다. 먼저 업데이트하세요");
+                    }
                     return L10n.tr(
                             "暂不支持当前系统内核版本",
                             "暫不支援目前系統核心版本",
@@ -469,6 +603,18 @@ public final class StackState {
                             "현재 시스템 커널 버전은 지원되지 않습니다");
                 case 22:
                     return unsupportedHardwareNotice(detail());
+                case 24: {
+                    String mods = conflictingModules();
+                    return mods.isEmpty()
+                            ? L10n.tr("检测到冲突 Root 模块，请先禁用并重启", "偵測到衝突 Root 模組，請先停用並重啟",
+                                    "Conflicting Root module detected; disable it and reboot first",
+                                    "競合する Root モジュールを検出。無効化して再起動してください",
+                                    "충돌하는 Root 모듈 감지됨. 비활성화 후 재부팅하세요")
+                            : L10n.fmt("检测到冲突 Root 模块（%s），请先禁用并重启", "偵測到衝突 Root 模組（%s），請先停用並重啟",
+                                    "Conflicting Root module (%s) detected; disable it and reboot first",
+                                    "競合する Root モジュール（%s）を検出。無効化して再起動してください",
+                                    "충돌하는 Root 모듈(%s) 감지됨. 비활성화 후 재부팅하세요", mods);
+                }
                 default:
                     return L10n.tr(
                             "安装前预检未通过",
@@ -874,6 +1020,13 @@ public final class StackState {
                             " (rc=16: wonder.ko loaded but registered no wiphy; likely -12: HAL still running or low memory)",
                             "（rc=16：wonder.ko は読み込み済みですが wiphy 未登録。HAL 未停止またはメモリ不足の可能性があります）",
                             "(rc=16: wonder.ko가 로드되었으나 wiphy가 등록되지 않음. HAL 미종료 또는 메모리 부족 가능성)");
+                case 18:
+                    return L10n.tr(
+                            "（rc=18：卸载原厂驱动被拒绝 Operation not permitted，请检查 Root 是否完整授权，并排查限制模块装卸的安全或隐藏模块）",
+                            "（rc=18：卸載原廠驅動被拒絕 Operation not permitted，請檢查 Root 是否完整授權，並排查限制模組裝卸的安全或隱藏模組）",
+                            " (rc=18: unloading the stock driver was denied (Operation not permitted); check full Root capabilities and any security/hide module that blocks module unloading)",
+                            "（rc=18：純正ドライバのアンロードが拒否されました（Operation not permitted）。Root の完全な権限と、モジュール操作を制限するセキュリティ/隠蔽モジュールを確認してください）",
+                            "(rc=18: 기본 드라이버 언로드 거부(Operation not permitted). Root 전체 권한과 모듈 언로드를 막는 보안/숨김 모듈을 확인하세요)");
                 case 20:
                     return L10n.tr(
                             "（rc=20：缺少驱动模块文件，请尝试重新安装应用）",
@@ -890,11 +1043,18 @@ public final class StackState {
                             "(rc=21: 드라이버가 현재 커널 버전과 일치하지 않습니다)");
                 case 22:
                     return L10n.tr(
-                            "（rc=22：当前设备平台或 Wi-Fi 芯片不兼容，仅支持 SM8750 + WCN7851）",
-                            "（rc=22：目前裝置平台或 Wi-Fi 晶片不相容，僅支援 SM8750 + WCN7851）",
-                            " (rc=22: incompatible platform or Wi-Fi chip; only SM8750 + WCN7851 is supported)",
-                            "（rc=22：非対応のプラットフォームまたは Wi-Fi チップです。SM8750 + WCN7851 のみ対応）",
-                            "(rc=22: 호환되지 않는 플랫폼 또는 Wi-Fi 칩입니다. SM8750 + WCN7851만 지원)");
+                            "（rc=22：当前设备平台或 Wi-Fi 芯片不兼容，仅支持 SM8850 + WCN7851）",
+                            "（rc=22：目前裝置平台或 Wi-Fi 晶片不相容，僅支援 SM8850 + WCN7851）",
+                            " (rc=22: incompatible platform or Wi-Fi chip; only SM8850 + WCN7851 is supported)",
+                            "（rc=22：非対応のプラットフォームまたは Wi-Fi チップです。SM8850 + WCN7851 のみ対応）",
+                            "(rc=22: 호환되지 않는 플랫폼 또는 Wi-Fi 칩입니다. SM8850 + WCN7851만 지원)");
+                case 24:
+                    return L10n.tr(
+                            "（rc=24：有别的 Root 模块自带同名 Wi-Fi/wonder 驱动，请先禁用或卸载并重启）",
+                            "（rc=24：有其他 Root 模組自帶同名 Wi-Fi/wonder 驅動，請先停用或移除並重啟）",
+                            " (rc=24: another Root module ships its own Wi-Fi/wonder driver; disable/remove it and reboot)",
+                            "（rc=24：別の Root モジュールが同名の Wi-Fi/wonder ドライバを含んでいます。無効化・削除して再起動してください）",
+                            "(rc=24: 다른 Root 모듈이 같은 이름의 Wi-Fi/wonder 드라이버를 포함합니다. 비활성화/제거 후 재부팅하세요)");
                 default:
                     return L10n.fmt("（rc=%d）", "（rc=%d）", " (rc=%d)", "（rc=%d）", "(rc=%d)", rc());
             }
