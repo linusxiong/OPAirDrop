@@ -2,10 +2,14 @@ package com.oshare.airdrop.crash;
 
 import com.oshare.airdrop.AppExecutors;
 import com.oshare.airdrop.BuildConfig;
+import com.oshare.airdrop.DiagBundle;
+import com.oshare.airdrop.DiagSanitizer;
 import com.oshare.airdrop.Diagnostics;
 import com.oshare.airdrop.Log;
 import com.oshare.airdrop.StackState;
 import com.oshare.airdrop.hook.Lsp;
+import com.oshare.airdrop.net.RootInfo;
+import com.oshare.airdrop.net.Su;
 
 import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
@@ -16,6 +20,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.system.Os;
+
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -58,10 +65,18 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>没有会话、没有启动/页面统计、没有性能采样、没有设备或用户标识。服务端那一侧：GlitchTip
  * 的 {@code /store/} 不管事件里写了什么，都会拿连接的来源 IP 填 {@code user.ip_address}（项目的
  * 「scrub IP addresses」默认开，存的是抹掉末段的地址）——这一条客户端关不掉，所以 README 里如实写了。
- * 随事件附带的日志只取
- * 驱动、射频、开机这几个子系统前缀的行（{@link #SAFE_PREFIXES}），收发文件、对端名字所在的
- * 那些行从不进环形缓冲；留下的行再过一遍 {@link Scrub}。设置页可以整个关掉，关掉之后连本地
- * 待发的也一并删除。
+ * 一条事件要够维护者看懂发生了什么：除了异常本身，还带
+ * <ul>
+ *   <li>{@code app_log}：出事前这个进程的运行日志，只取驱动、射频、开机、电源这些子系统的
+ *       行（{@link #SAFE_PREFIXES}，最多 600 行、约 48 KB）；进程已经没了的（原生崩溃、ANR、
+ *       awdld 故障单）从日志文件里取出事时刻之前半小时的同类行。收发文件、对端名字所在的那些行
+ *       是自由文本，{@link Scrub} 的模式抹不干净，所以从不进缓冲、也从不上传；</li>
+ *   <li>发送时再采一次的现场（{@link DiagBundle#reportContext}，与导出诊断包同一套探测）：
+ *       设备快照、过滤后的内核日志、awdld / 看护日志尾巴、pstore、配置；</li>
+ *   <li>面包屑：同一批子系统行里最近的 60 行，方便在 GlitchTip 里按时间看。</li>
+ * </ul>
+ * 每一段都先过 {@link Scrub}（{@link DiagSanitizer} 之上再抹掉用户文件路径、content URI、
+ * 设备名与对端名）。设置页可以整个关掉，关掉之后连本地待发的也一并删除。
  *
  * <p># 限流
  *
@@ -92,6 +107,11 @@ public final class CrashReporter {
     private static final long STARTUP_DELAY_MS = 8_000L;
     private static final int RING_SIZE = 160;
     private static final int CRUMBS_PER_EVENT = 60;
+    /** This process's subsystem lines ({@link #SAFE_PREFIXES}), newest last: an event's {@code app_log}. */
+    private static final int LOG_RING_SIZE = 600;
+    private static final int APP_LOG_MAX = 48 * 1024;
+    /** How far back a dead process's log is read from the file for `app_log`. */
+    private static final long FILE_LOG_WINDOW_MS = 30L * 60_000L;
     private static final int TIMEOUT_MS = 15_000;
 
     /**
@@ -108,8 +128,13 @@ public final class CrashReporter {
     private static volatile Context app;
     private static volatile Sentry.Dsn dsn;
     private static final ArrayDeque<CrashEvent.Breadcrumb> RING = new ArrayDeque<>(RING_SIZE);
+    private static final ArrayDeque<CrashEvent.Breadcrumb> LOG_RING = new ArrayDeque<>(LOG_RING_SIZE);
     private static final AtomicInteger NONFATAL_BUDGET = new AtomicInteger(MAX_NONFATAL_PER_PROCESS);
     private static final AtomicBoolean FLUSHING = new AtomicBoolean();
+    /** A flush was asked for while one ran: the running one lists the directory again. */
+    private static final AtomicBoolean FLUSH_AGAIN = new AtomicBoolean();
+    /** Own lock for the fault-slip scan, so {@link #admit} (class lock) is never held up by its file reads. */
+    private static final Object FAULT_LOCK = new Object();
 
     private CrashReporter() {}
 
@@ -155,13 +180,23 @@ public final class CrashReporter {
 
     // ------------------------------------------------------------------ 调用点用的三个口子
 
-    /** {@link Log} 每写一行就递一份过来；不在白名单前缀里的行在这里就丢掉，不进内存。 */
+    /**
+     * {@link Log} 每写一行就递一份过来；不在白名单前缀里的行在这里就丢掉，不进内存——
+     * 收发文件、对端名字那些行是自由文本，发出前的模式脱敏抹不干净。白名单行进
+     * {@link #LOG_RING}（事件的 {@code app_log}）与 {@link #RING}（面包屑）。
+     */
     public static void breadcrumb(String level, String tag, String message) {
         if (app == null || message == null || !safe(message)) {
             return;
         }
-        CrashEvent.Breadcrumb crumb = new CrashEvent.Breadcrumb(
-                System.currentTimeMillis(), sentryLevel(level), tag, message);
+        CrashEvent.Breadcrumb crumb = new CrashEvent.Breadcrumb(System.currentTimeMillis(),
+                sentryLevel(level), tag, message.length() > 2000 ? message.substring(0, 2000) : message);
+        synchronized (LOG_RING) {
+            if (LOG_RING.size() >= LOG_RING_SIZE) {
+                LOG_RING.removeFirst();
+            }
+            LOG_RING.addLast(crumb);
+        }
         synchronized (RING) {
             if (RING.size() >= RING_SIZE) {
                 RING.removeFirst();
@@ -179,16 +214,24 @@ public final class CrashReporter {
             return;
         }
         List<CrashEvent.Breadcrumb> crumbs = snapshotRing();
+        List<CrashEvent.Breadcrumb> lines = snapshotLogRing();
         Thread thread = Thread.currentThread();
         AppExecutors.io().execute(() -> {
-            CrashEvent event = CrashEvent.fromThrowable(error, thread.getName(), false,
-                    "caught", System.currentTimeMillis(), env(crumbs, null));
-            event.tag("fault", key);
-            if (what != null && !what.isEmpty()) {
-                event.extraText("what", what, 1024);
+            try {
+                CrashEvent event = CrashEvent.fromThrowable(error, thread.getName(), false,
+                        "caught", System.currentTimeMillis(), env(crumbs, null));
+                event.tag("fault", key);
+                event.extraText("app_log", formatLog(lines), APP_LOG_MAX);
+                if (what != null && !what.isEmpty()) {
+                    event.extraText("what", what, 1024);
+                }
+                queue(event);
+                flush();
+            } catch (Throwable failed) {
+                // A reporter failure on a pool thread would reach Fatal and kill the process
+                // over a fault that was already caught.
+                android.util.Log.w(TAG, "crash-report| caught() failed", failed);
             }
-            queue(event);
-            flush();
         });
     }
 
@@ -198,19 +241,25 @@ public final class CrashReporter {
             return;
         }
         List<CrashEvent.Breadcrumb> crumbs = snapshotRing();
+        List<CrashEvent.Breadcrumb> lines = snapshotLogRing();
         AppExecutors.io().execute(() -> {
-            CrashEvent event = CrashEvent.message(key, message, System.currentTimeMillis(),
-                    env(crumbs, null));
-            event.tag("fault", key);
-            if (detail != null && !detail.isEmpty()) {
-                event.extraText("detail", detail, 8 * 1024);
+            try {
+                CrashEvent event = CrashEvent.message(key, message, System.currentTimeMillis(),
+                        env(crumbs, null));
+                event.tag("fault", key);
+                event.extraText("app_log", formatLog(lines), APP_LOG_MAX);
+                if (detail != null && !detail.isEmpty()) {
+                    event.extraText("detail", detail, 8 * 1024);
+                }
+                String[] fp = new String[fingerprint.length + 1];
+                fp[0] = key;
+                System.arraycopy(fingerprint, 0, fp, 1, fingerprint.length);
+                event.fingerprint(fp);
+                queue(event);
+                flush();
+            } catch (Throwable failed) {
+                android.util.Log.w(TAG, "crash-report| severe() failed", failed);
             }
-            String[] fp = new String[fingerprint.length + 1];
-            fp[0] = key;
-            System.arraycopy(fingerprint, 0, fp, 1, fingerprint.length);
-            event.fingerprint(fp);
-            queue(event);
-            flush();
         });
     }
 
@@ -276,8 +325,12 @@ public final class CrashReporter {
             return;
         }
         AppExecutors.io().execute(() -> {
-            if (scanFaultFiles(enabled(app))) {
-                flush();
+            try {
+                if (scanFaultFiles(enabled(app))) {
+                    flush();
+                }
+            } catch (Throwable failed) {
+                android.util.Log.w(TAG, "crash-report| poll() failed", failed);
             }
         });
     }
@@ -302,6 +355,12 @@ public final class CrashReporter {
                     CrashEvent event = CrashEvent.fromThrowable(error, thread.getName(), true,
                             "UncaughtExceptionHandler", System.currentTimeMillis(),
                             env(snapshotRing(), null));
+                    try {
+                        event.extraText("app_log", formatLog(snapshotLogRing()), APP_LOG_MAX);
+                    } catch (Throwable tooMuch) {
+                        // An OutOfMemoryError crash has no room to format and scrub the log;
+                        // the bare event is the part that must survive.
+                    }
                     queue(event);
                 }
             } catch (Throwable ignored) {
@@ -321,12 +380,19 @@ public final class CrashReporter {
     private static void startupScan() {
         try {
             boolean on = enabled(app);
-            scanExitReasons(on);
-            scanFaultFiles(on);
             if (!on) {
+                scanExitReasons(false);
+                scanFaultFiles(false);
+                scanLastKmsg(false);
                 clearPending();
                 return;
             }
+            // What is already queued first: a process that crashes again within seconds of
+            // every start would otherwise never get past the scans below to send anything.
+            flush();
+            scanExitReasons(true);
+            scanFaultFiles(true);
+            scanLastKmsg(true);
             flush();
         } catch (Throwable failed) {
             android.util.Log.w(TAG, "crash-report| startup scan failed", failed);
@@ -378,7 +444,8 @@ public final class CrashReporter {
             return null;
         }
         String[] version = versionOf(info.getProcessStateSummary());
-        CrashEvent.Env env = env(fileCrumbs(ts), version);
+        FileLog log = fileLog(ts);
+        CrashEvent.Env env = env(log.crumbs, version);
         String description = info.getDescription();
         CrashEvent event = null;
         if (reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
@@ -411,6 +478,7 @@ public final class CrashReporter {
                     .fingerprint("init-failure");
         }
         event.tag("process_importance", String.valueOf(info.getImportance()));
+        event.extraText("app_log", log.text, APP_LOG_MAX);
         return event;
     }
 
@@ -418,7 +486,13 @@ public final class CrashReporter {
      * {@code awdl-stack.sh} 看护循环留下的故障单：第一段是 {@code key=value} 头，{@code ---} 之后
      * 是 {@code awdld.log} 的尾巴。读完就删，关着上报也删。返回是否排进了新事件。
      */
-    private static synchronized boolean scanFaultFiles(boolean on) {
+    private static boolean scanFaultFiles(boolean on) {
+        synchronized (FAULT_LOCK) {
+            return scanFaultFilesLocked(on);
+        }
+    }
+
+    private static boolean scanFaultFilesLocked(boolean on) {
         File dir = app.getFilesDir();
         File[] faults = dir.listFiles((d, name) -> name.startsWith(FAULT_PREFIX) && name.endsWith(".txt"));
         if (faults == null || faults.length == 0) {
@@ -478,10 +552,12 @@ public final class CrashReporter {
                 default:
                     title = "stack fault: " + kind;
             }
-            CrashEvent event = CrashEvent.message(key, title, ts, env(fileCrumbs(ts), null))
+            FileLog log = fileLog(ts);
+            CrashEvent event = CrashEvent.message(key, title, ts, env(log.crumbs, null))
                     .tag("fault", key)
                     .extraText("fault_header", head, 1024)
                     .extraText("awdld_log", body, 8 * 1024)
+                    .extraText("app_log", log.text, APP_LOG_MAX)
                     .fingerprint(key);
             queue(event);
             queued = true;
@@ -537,68 +613,114 @@ public final class CrashReporter {
         }
     }
 
-    /** 把待发目录里的事件逐条发掉。阻塞，跑在后台线程。 */
+    /**
+     * 把待发目录里的事件逐条发掉。阻塞，跑在后台线程。另一个 flush 正在跑时只做个记号，
+     * 由正在跑的那个在结束前重新列一次目录——否则它列完目录之后排进来的事件，要等到下一个
+     * 触发点（常驻进程里可能是几天后）。
+     */
     private static void flush() {
-        if (app == null || dsn == null || !enabled(app) || !FLUSHING.compareAndSet(false, true)) {
+        if (app == null || dsn == null || !enabled(app)) {
+            return;
+        }
+        if (!FLUSHING.compareAndSet(false, true)) {
+            FLUSH_AGAIN.set(true);
             return;
         }
         try {
-            SharedPreferences p = prefs(app);
-            long now = System.currentTimeMillis();
-            if (now < p.getLong(KEY_RETRY_AT, 0L)) {
-                return;
-            }
-            File[] files = pendingDir().listFiles((d, name) -> name.endsWith(".json"));
-            if (files == null || files.length == 0) {
-                return;
-            }
-            Arrays.sort(files, Comparator.comparingLong(File::lastModified));
-            String client = "opairdrop-android/" + BuildConfig.VERSION_NAME;
-            for (File f : files) {
-                if (now - f.lastModified() > MAX_AGE_MS) {
-                    //noinspection ResultOfMethodCallIgnored
-                    f.delete();
-                    continue;
-                }
-                if (!takeDailyBudget(p)) {
-                    break;
-                }
-                String body;
-                try (InputStream in = new FileInputStream(f)) {
-                    body = new String(readCapped(in, 1024 * 1024), StandardCharsets.UTF_8);
-                } catch (IOException unreadable) {
-                    //noinspection ResultOfMethodCallIgnored
-                    f.delete();
-                    continue;
-                }
-                Sentry.Response r;
-                try {
-                    r = Sentry.post(dsn, body, client, TIMEOUT_MS);
-                } catch (IOException offline) {
-                    Log.i(TAG, "crash-report| upload deferred: " + offline.getClass().getSimpleName());
-                    giveBackDailyBudget(p);
-                    break;
-                }
-                if (r.accepted()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    f.delete();
-                    Log.i(TAG, "crash-report| sent " + f.getName());
-                } else if (r.code == 429) {
-                    giveBackDailyBudget(p);
-                    p.edit().putLong(KEY_RETRY_AT, now + Math.max(r.retryAfterMs, 60_000L)).apply();
-                    break;
-                } else if (r.rejectedForGood()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    f.delete();
-                    Log.w(TAG, "crash-report| rejected http " + r.code + ", dropped " + f.getName());
-                } else {
-                    giveBackDailyBudget(p);
-                    Log.i(TAG, "crash-report| server http " + r.code + ", will retry");
-                    break;
-                }
-            }
+            do {
+                FLUSH_AGAIN.set(false);
+                flushOnce();
+            } while (FLUSH_AGAIN.get());
         } finally {
             FLUSHING.set(false);
+        }
+    }
+
+    private static void flushOnce() {
+        SharedPreferences p = prefs(app);
+        long now = System.currentTimeMillis();
+        if (now < p.getLong(KEY_RETRY_AT, 0L)) {
+            return;
+        }
+        File[] files = pendingDir().listFiles((d, name) -> name.endsWith(".json"));
+        if (files == null || files.length == 0) {
+            return;
+        }
+        // Offline: keep everything pending, and do not pay for the root probe either.
+        if (!online()) {
+            return;
+        }
+        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+        String client = "opairdrop-android/" + BuildConfig.VERSION_NAME;
+        DiagBundle.ReportContext[] context = new DiagBundle.ReportContext[1];
+        for (File f : files) {
+            if (now - f.lastModified() > MAX_AGE_MS) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+                continue;
+            }
+            if (!takeDailyBudget(p)) {
+                break;
+            }
+            String queued;
+            try (InputStream in = new FileInputStream(f)) {
+                queued = new String(readCapped(in, 1024 * 1024), StandardCharsets.UTF_8);
+            } catch (IOException unreadable) {
+                giveBackDailyBudget(p);
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+                continue;
+            }
+            String body = withContext(queued, context);
+            Sentry.Response r;
+            try {
+                r = Sentry.post(dsn, body, client, TIMEOUT_MS, true);
+                // Something between here and GlitchTip refusing gzip, or the size: the event
+                // itself still matters, so it goes once more as queued -- plain, no context.
+                if (r.code == 400 || r.code == 413 || r.code == 415) {
+                    Log.w(TAG, "crash-report| http " + r.code + "; retrying without context or gzip");
+                    r = Sentry.post(dsn, queued, client, TIMEOUT_MS, false);
+                }
+            } catch (IOException | RuntimeException offline) {
+                // RuntimeException too: HttpURLConnection throws SecurityException when a ROM
+                // or firewall denies the app the network, and a bad DSN path throws from URI.
+                Log.i(TAG, "crash-report| upload deferred: " + offline.getClass().getSimpleName());
+                giveBackDailyBudget(p);
+                break;
+            }
+            if (r.accepted()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+                Log.i(TAG, "crash-report| sent " + f.getName());
+            } else if (r.code == 429) {
+                giveBackDailyBudget(p);
+                p.edit().putLong(KEY_RETRY_AT, now + Math.max(r.retryAfterMs, 60_000L)).apply();
+                break;
+            } else if (r.rejectedForGood()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+                Log.w(TAG, "crash-report| rejected http " + r.code + ", dropped " + f.getName());
+            } else {
+                giveBackDailyBudget(p);
+                Log.i(TAG, "crash-report| server http " + r.code + ", will retry");
+                break;
+            }
+        }
+    }
+
+    /** Whether the default network can reach the internet now. */
+    private static boolean online() {
+        try {
+            android.net.ConnectivityManager cm = app.getSystemService(android.net.ConnectivityManager.class);
+            if (cm == null) {
+                return true;
+            }
+            android.net.Network net = cm.getActiveNetwork();
+            android.net.NetworkCapabilities caps = net == null ? null : cm.getNetworkCapabilities(net);
+            return caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (RuntimeException unknown) {
+            // Cannot tell (no permission on some ROM): try, the post itself will say.
+            return true;
         }
     }
 
@@ -695,25 +817,61 @@ public final class CrashReporter {
         }
     }
 
-    private static final long FILE_CRUMB_WINDOW_MS = 10L * 60_000L;
+    private static List<CrashEvent.Breadcrumb> snapshotLogRing() {
+        synchronized (LOG_RING) {
+            return new ArrayList<>(LOG_RING);
+        }
+    }
+
+    /** The ring as the log file writes it ({@code HH:mm:ss.SSS L/TAG: message}); raw, unscrubbed. */
+    static String formatLog(List<CrashEvent.Breadcrumb> lines) {
+        StringBuilder out = new StringBuilder(lines.size() * 96);
+        SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
+        for (CrashEvent.Breadcrumb b : lines) {
+            out.append(clock.format(new Date(b.timeMs))).append(' ')
+                    .append(levelLetter(b.level)).append('/').append(b.category).append(": ")
+                    .append(b.message).append('\n');
+        }
+        return out.toString();
+    }
+
+    /** What a dead process left in the log file: breadcrumbs, and every line as `app_log`. */
+    private static final class FileLog {
+        final List<CrashEvent.Breadcrumb> crumbs = new ArrayList<>();
+        String text = "";
+    }
 
     /**
-     * 上一个进程死前十分钟的白名单日志行，从诊断日志文件里捞（原生崩溃与 ANR 时内存里的
-     * 环形缓冲已经随进程没了）。日志级别设成 off 时这里自然是空的。
+     * 上一个进程死前半小时的日志，从诊断日志文件里捞（原生崩溃、ANR、故障单时，内存里的
+     * 环形缓冲已经随进程没了）。和内存里一样只取白名单子系统的行（{@link #SAFE_PREFIXES}）：
+     * 最近十分钟的做面包屑，半小时内的做 {@code app_log}。窗口跨过午夜时把前一天的文件也读上。
+     * 日志级别设成 off 时这里自然是空的。
      */
-    private static List<CrashEvent.Breadcrumb> fileCrumbs(long deathMs) {
-        List<CrashEvent.Breadcrumb> out = new ArrayList<>();
+    private static FileLog fileLog(long deathMs) {
+        FileLog out = new FileLog();
         if (app == null) {
             return out;
         }
-        String day = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(deathMs));
+        SimpleDateFormat dayFormat = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        String deathDay = dayFormat.format(new Date(deathMs));
+        String startDay = dayFormat.format(new Date(deathMs - FILE_LOG_WINDOW_MS));
+        StringBuilder kept = new StringBuilder();
+        if (!startDay.equals(deathDay)) {
+            readLogDay(startDay, deathMs, out, kept);
+        }
+        readLogDay(deathDay, deathMs, out, kept);
+        out.text = kept.toString();
+        return out;
+    }
+
+    private static void readLogDay(String day, long deathMs, FileLog out, StringBuilder kept) {
         File file = new File(Diagnostics.logDir(app), "airdrop-" + day + ".log");
         if (!file.isFile()) {
-            return out;
+            return;
         }
         String text;
         try (FileInputStream in = new FileInputStream(file)) {
-            long skip = Math.max(0L, file.length() - 512 * 1024);
+            long skip = Math.max(0L, file.length() - 1024 * 1024);
             long skipped = 0;
             while (skipped < skip) {
                 long n = in.skip(skip - skipped);
@@ -722,14 +880,31 @@ public final class CrashReporter {
                 }
                 skipped += n;
             }
-            text = new String(readCapped(in, 512 * 1024), StandardCharsets.UTF_8);
+            text = new String(readCapped(in, 1024 * 1024), StandardCharsets.UTF_8);
         } catch (IOException unreadable) {
-            return out;
+            return;
         }
         SimpleDateFormat stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US);
+        boolean keeping = false;
         for (String line : text.split("\n")) {
-            // HH:mm:ss.SSS L/TAG: message
-            if (line.length() < 16 || line.charAt(2) != ':' || line.charAt(12) != ' ') {
+            // HH:mm:ss.SSS L/TAG: message; a line without a stamp (a stack trace) belongs to
+            // the stamped line before it and goes wherever that one went.
+            boolean stamped = line.length() >= 16 && line.charAt(2) == ':' && line.charAt(12) == ' ';
+            if (!stamped) {
+                if (keeping) {
+                    kept.append(line).append('\n');
+                }
+                continue;
+            }
+            keeping = false;
+            long t;
+            try {
+                Date parsed = stamp.parse(day + " " + line.substring(0, 12));
+                t = parsed != null ? parsed.getTime() : 0L;
+            } catch (ParseException bad) {
+                continue;
+            }
+            if (t < deathMs - FILE_LOG_WINDOW_MS || t > deathMs + 1_000L) {
                 continue;
             }
             int colon = line.indexOf(": ", 15);
@@ -740,21 +915,208 @@ public final class CrashReporter {
             if (!safe(message)) {
                 continue;
             }
-            long t;
-            try {
-                Date parsed = stamp.parse(day + " " + line.substring(0, 12));
-                t = parsed != null ? parsed.getTime() : 0L;
-            } catch (ParseException bad) {
-                continue;
+            keeping = true;
+            kept.append(line).append('\n');
+            if (t >= deathMs - FILE_CRUMB_WINDOW_MS) {
+                out.crumbs.add(new CrashEvent.Breadcrumb(t, letterLevel(line.charAt(13)),
+                        line.substring(15, colon), message));
             }
-            if (t < deathMs - FILE_CRUMB_WINDOW_MS || t > deathMs + 1_000L) {
-                continue;
-            }
-            String level = letterLevel(line.charAt(13));
-            String tag = line.substring(15, colon);
-            out.add(new CrashEvent.Breadcrumb(t, level, tag, message));
         }
-        return out;
+    }
+
+    private static final long FILE_CRUMB_WINDOW_MS = 10L * 60_000L;
+
+    // ------------------------------------------------------------------ 发送时补的现场
+
+    /**
+     * 给待发事件补上发送这一刻的现场（{@link DiagBundle#reportContext}：设备快照、内核日志、
+     * 守护日志、pstore、配置），每段先脱敏再截尾。一次 flush 只采一次（{@code holder}），
+     * 已经补过的事件不再补。原生崩溃这类下次启动才发的事件，现场是「发送时」的，所以带上
+     * {@code context_collected} 时间，看的人能分清。
+     */
+    private static String withContext(String body, DiagBundle.ReportContext[] holder) {
+        try {
+            JSONObject event = new JSONObject(body);
+            JSONObject extra = event.optJSONObject("extra");
+            if (extra == null) {
+                extra = new JSONObject();
+                event.put("extra", extra);
+            }
+            if (extra.has("context_collected")) {
+                return body;
+            }
+            if (holder[0] == null) {
+                holder[0] = DiagBundle.reportContext(app);
+            }
+            DiagBundle.ReportContext c = holder[0];
+            putTail(extra, "snapshot", c.snapshot, 12 * 1024);
+            putTail(extra, "dmesg", c.dmesg, 32 * 1024);
+            putTail(extra, "daemon_awdld_log", c.daemonLogs.get("awdld.log"), 24 * 1024);
+            putTail(extra, "daemon_guard_log", c.daemonLogs.get("guard.log"), 12 * 1024);
+            putTail(extra, "daemon_hans_log", c.daemonLogs.get("hans.log"), 4 * 1024);
+            putTail(extra, "pstore", c.pstore, 16 * 1024);
+            putTail(extra, "settings", c.settings, 4 * 1024);
+            extra.put("context_collected", CrashEvent.iso(System.currentTimeMillis())
+                    + (c.rootOk ? "" : " (no root: snapshot only)"));
+            return event.toString();
+        } catch (JSONException | RuntimeException failed) {
+            // The event goes as it is: its own fields are the part that cannot be re-collected.
+            Log.w(TAG, "crash-report| context not attached: " + failed);
+            return body;
+        }
+    }
+
+    private static void putTail(JSONObject extra, String key, String text, int max) throws JSONException {
+        if (text != null && !text.trim().isEmpty()) {
+            extra.put(key, Scrub.tail(text, max));
+        }
+    }
+
+    // ------------------------------------------------------------------ 启动时：上次是不是内核崩了
+
+    private static final String KEY_KMSG_SEEN = "kmsg_seen";
+    private static final String KMSG_MARK = "===OPAIRDROP_LAST_KMSG===";
+
+    /**
+     * 上次重启是不是内核崩溃，而且当时我们的驱动在跑。驱动出事最坏就是整机重启，可那时
+     * 什么都来不及报；重启后 ColorOS 把上一次的内核日志存进
+     * {@code /data/persist_log/backup/SYSTEM_LAST_KMSG.txt}（只在异常重启后改写；这台机器的
+     * pstore 是空的），别的机型用 {@code /sys/fs/pstore/console-ramoops*}。文件比上次看到的新、
+     * 里面有崩溃特征、且有 {@code OPAIRSHARE}（只有我们的驱动打这个前缀）时，报一条 fatal，
+     * 附上崩溃点前后的内核日志。
+     *
+     * <p>基线是第一次运行的时刻，不是那时文件的时间：第一次运行时 root 可能还没授权、文件
+     * 可能还不存在（从没异常重启过），而之后的第一次内核崩溃正是最该报的那一次。上报关着
+     * 或 root 没授权时不跑 su。
+     */
+    private static void scanLastKmsg(boolean on) {
+        SharedPreferences p = prefs(app);
+        long seen = p.getLong(KEY_KMSG_SEEN, -1L);
+        if (seen < 0L) {
+            p.edit().putLong(KEY_KMSG_SEEN, System.currentTimeMillis() / 1000L).apply();
+            return;
+        }
+        if (!on || !RootInfo.get().granted) {
+            return;
+        }
+        Su.Result r = Su.sh("f=/data/persist_log/backup/SYSTEM_LAST_KMSG.txt; "
+                + "[ -r \"$f\" ] || for p in /sys/fs/pstore/console-ramoops*; do [ -r \"$p\" ] && { f=$p; break; }; done; "
+                + "[ -r \"$f\" ] || exit 0; "
+                + "echo \"MTIME=$(stat -c %Y \"$f\")\"; echo '" + KMSG_MARK + "'; tail -c 262144 \"$f\"", 8_000L);
+        if (!r.ok() || !r.output.startsWith("MTIME=")) {
+            return;
+        }
+        int nl = r.output.indexOf('\n');
+        long mtime;
+        try {
+            mtime = Long.parseLong(r.output.substring(6, nl > 0 ? nl : r.output.length()).trim());
+        } catch (NumberFormatException bad) {
+            return;
+        }
+        if (mtime <= seen) {
+            return;
+        }
+        p.edit().putLong(KEY_KMSG_SEEN, mtime).apply();
+        int mark = r.output.indexOf(KMSG_MARK);
+        if (mark < 0) {
+            return;
+        }
+        String kmsg = condenseKmsg(r.output.substring(mark + KMSG_MARK.length()));
+        int at = panicAt(kmsg);
+        if (at < 0 || !kmsg.contains("OPAIRSHARE") || !admit("kernel-panic")) {
+            return;
+        }
+        // What led up to it (the WARNINGs our driver printed) and the oops itself through
+        // `Kernel panic - not syncing`.
+        // From a line start, so a MAC or address at the cut is never left half there for the
+        // sanitizer to miss.
+        int from = Math.max(0, at - 16 * 1024);
+        if (from > 0) {
+            int lineAt = kmsg.indexOf('\n', from);
+            from = lineAt >= 0 && lineAt < at ? lineAt + 1 : at;
+        }
+        String excerpt = kmsg.substring(from, Math.min(kmsg.length(), at + 16 * 1024));
+        String top = topFrame(kmsg.substring(at));
+        CrashEvent event = CrashEvent.message("kernel-panic",
+                        "kernel crashed and rebooted the phone while the OPAirDrop driver was loaded"
+                                + (top.isEmpty() ? "" : " (" + top + ")"), mtime * 1000L, env(null, null))
+                .level("fatal")
+                .tag("fault", "kernel-panic")
+                .tag("boot_reason_last", prop("sys.boot.reason.last"))
+                .extraText("last_kmsg", excerpt, 36 * 1024)
+                .fingerprint("kernel-panic", top.isEmpty() ? "unknown" : top);
+        queue(event);
+    }
+
+    /**
+     * The oops prints every loaded module -- 13 lines of ~1000 characters on a 15T, more than
+     * the registers and the call trace together. One short line of it is enough (ours are
+     * listed first when they are loaded); the rest would push the call trace out of the excerpt.
+     */
+    static String condenseKmsg(String kmsg) {
+        StringBuilder out = new StringBuilder(kmsg.length());
+        boolean inModules = false;
+        int dropped = 0;
+        for (String line : kmsg.split("\n", -1)) {
+            if (line.contains("] Modules linked in:")) {
+                inModules = true;
+                out.append(line.length() > 240 ? line.substring(0, 240) + " …" : line).append('\n');
+                continue;
+            }
+            if (inModules && line.length() > 400 && !line.contains("CPU:")) {
+                dropped++;
+                continue;
+            }
+            if (inModules) {
+                inModules = false;
+                if (dropped > 0) {
+                    out.append("    (").append(dropped).append(" more lines of modules)\n");
+                    dropped = 0;
+                }
+            }
+            out.append(line).append('\n');
+        }
+        return out.toString();
+    }
+
+    /**
+     * Where the crash that rebooted the phone starts in a kernel log, or -1. Anchored on the
+     * last {@code Kernel panic - not syncing} (or the end): earlier WARNINGs and survivable
+     * oopses are not it. The latest strong signature before that is the oops; an
+     * {@code Unable to handle kernel} printed just before its {@code Internal error:} starts it.
+     * A bare {@code BUG: } (also printed by non-fatal warnings) counts only when nothing else does.
+     */
+    static int panicAt(String kmsg) {
+        int panic = kmsg.lastIndexOf("Kernel panic - not syncing");
+        int limit = panic >= 0 ? panic : kmsg.length();
+        int best = -1;
+        for (String sign : new String[] {"Internal error:", "kernel BUG at", "Watchdog bark",
+                "Unable to handle kernel"}) {
+            int i = kmsg.lastIndexOf(sign, limit);
+            if (i > best) {
+                best = i;
+            }
+        }
+        if (best >= 0 && kmsg.startsWith("Internal error:", best)) {
+            int unable = kmsg.lastIndexOf("Unable to handle kernel", best);
+            if (unable >= 0 && best - unable <= 4096) {
+                best = unable;
+            }
+        }
+        if (best < 0) {
+            best = panic >= 0 ? panic : kmsg.lastIndexOf("BUG: ", limit);
+        }
+        if (best < 0) {
+            return -1;
+        }
+        return Math.max(0, kmsg.lastIndexOf('\n', best) + 1);
+    }
+
+    /** The faulting function from the first {@code pc : func+0x...} after the crash start. */
+    static String topFrame(String fromPanic) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\\bpc : ([A-Za-z0-9_.$]+)\\+0x").matcher(fromPanic);
+        return m.find() ? m.group(1) : "";
     }
 
     // ------------------------------------------------------------------ 小工具
@@ -777,6 +1139,15 @@ public final class CrashReporter {
             case "warn": return "warning";
             case "error": return "error";
             default: return "info";
+        }
+    }
+
+    private static char levelLetter(String sentryLevel) {
+        switch (sentryLevel == null ? "" : sentryLevel) {
+            case "debug": return 'D';
+            case "warning": return 'W';
+            case "error": return 'E';
+            default: return 'I';
         }
     }
 

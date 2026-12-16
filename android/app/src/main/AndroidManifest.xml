@@ -6,6 +6,8 @@
          stay undeclared: nothing here touches the device's own AirDrop plumbing, and a
          permission declared for code that does not exist reads as a feature that does. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Crash reports wait while offline (CrashReporter.online) instead of probing for nothing. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- 底栏三格按下时那声「一下」。没有这条权限，Vibrator.vibrate 会抛 SecurityException，
          而调用点是故意吞掉异常的（触感失败不该让切页失败），于是表现为「完全没有震动」——

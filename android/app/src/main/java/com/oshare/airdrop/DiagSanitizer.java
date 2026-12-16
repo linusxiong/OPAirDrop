@@ -31,6 +31,14 @@ public final class DiagSanitizer {
     private static final Pattern IPV4_PATTERN = Pattern.compile(
             "(?<![A-Za-z0-9_.-])(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})(?![A-Za-z0-9_.-])");
 
+    /**
+     * An unquoted SSID runs to the next field, not the next space: qcacld prints
+     * {@code SSID:My Home WiFi BSSID:...}, and stopping at the first space left "Home WiFi".
+     */
+    private static final Pattern SSID_SPAN_PATTERN = Pattern.compile(
+            "(?im)\\b(ssid)(\\s*[=:]\\s*)(?![\"'])(.*?)"
+                    + "(?=\\s+(?:bssid|freq|chan(?:nel)?|rssi|bw|mode)\\b|[,;]|$)");
+
     private static final Pattern KV_SECRET_PATTERN = Pattern.compile(
             "(?i)\\b(ssid|bssid|serialno|ro\\.serialno|androidboot\\.serialno|imei|imsi|iccid)"
                     + "(\\s*[=:]\\s*)(\"[^\"]*\"|'[^']*'|[^\\s,;\\]\\)]+)");
@@ -207,10 +215,13 @@ public final class DiagSanitizer {
 
     private static boolean isSensitiveSettingKey(String key) {
         String k = key.toLowerCase(Locale.US);
-        return "device.name".equals(k)
-                || "peer.name".equals(k)
-                || "save.dir".equals(k)
-                || "receive.dir".equals(k)
+        // Anything a person typed: names, and where received files go (receive.directory may
+        // be "Download/Alice private stuff"). device.model is editable too.
+        return k.contains("name")
+                || k.endsWith(".dir")
+                || k.endsWith(".directory")
+                || k.endsWith(".path")
+                || "device.model".equals(k)
                 || k.contains("apple.id")
                 || k.contains("account")
                 || k.contains("token")
@@ -258,6 +269,18 @@ public final class DiagSanitizer {
     }
 
     private static String maskKvSecrets(String input) {
+        Matcher span = SSID_SPAN_PATTERN.matcher(input);
+        if (span.find()) {
+            StringBuilder sb = new StringBuilder(input.length());
+            int last = 0;
+            do {
+                sb.append(input, last, span.start());
+                sb.append(span.group(1)).append(span.group(2)).append("<REDACTED>");
+                last = span.end();
+            } while (span.find());
+            sb.append(input, last, input.length());
+            input = sb.toString();
+        }
         Matcher m = KV_SECRET_PATTERN.matcher(input);
         if (!m.find()) {
             return input;

@@ -398,6 +398,54 @@ public final class DiagBundle {
         }
     }
 
+    /**
+     * What a crash report carries besides its own log tail: the same pieces the exported
+     * bundle is made of (snapshot, filtered dmesg, daemon logs, pstore, settings), collected
+     * once with root. Unsanitized here; {@code CrashReporter} scrubs and trims each piece.
+     */
+    public static final class ReportContext {
+        public final boolean rootOk;
+        public final String snapshot;
+        public final String dmesg;
+        public final Map<String, String> daemonLogs;
+        public final String pstore;
+        public final String settings;
+
+        ReportContext(boolean rootOk, String snapshot, String dmesg, Map<String, String> daemonLogs,
+                      String pstore, String settings) {
+            this.rootOk = rootOk;
+            this.snapshot = snapshot;
+            this.dmesg = dmesg;
+            this.daemonLogs = daemonLogs;
+            this.pstore = pstore;
+            this.settings = settings;
+        }
+    }
+
+    /** Collects a {@link ReportContext}. Runs {@code su}; call on a background thread. */
+    public static ReportContext reportContext(Context ctx) {
+        Context app = ctx.getApplicationContext();
+        StringBuilder snapshot = new StringBuilder(Diagnostics.buildBaseSnapshot(app));
+        RootInfo.Snapshot rootInfo = RootInfo.get();
+        snapshot.append("Root 管理器: ").append(rootInfo.granted ? "已授权" : "未授权");
+        if (!rootInfo.manager.isEmpty()) {
+            snapshot.append(" (").append(rootInfo.manager).append(')');
+        }
+        snapshot.append('\n');
+        String settings = readTextIfExists(SettingsFile.of(app));
+        String settingsText = settings.isEmpty() ? "" : DiagSanitizer.sanitizeSettingsConf(settings);
+        // No su without a grant: on a manager set to "ask" it would put a root prompt in front
+        // of the user for every report, and a refusal would do it again on every flush.
+        if (!rootInfo.granted) {
+            return new ReportContext(false, snapshot.toString(), "", Collections.emptyMap(), "",
+                    settingsText);
+        }
+        RootProbe probe = probeRootDetails(app);
+        snapshot.append(probe.snapshotSection);
+        return new ReportContext(probe.rootOk, snapshot.toString(), probe.dmesgSection,
+                probe.daemonLogs, probe.pstoreSection, settingsText);
+    }
+
     private static final class RootProbe {
         final boolean rootOk;
         final boolean hasDmesg;

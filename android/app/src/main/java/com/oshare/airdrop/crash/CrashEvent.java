@@ -211,7 +211,7 @@ public final class CrashEvent {
                     ? base + "+0x" + Long.toHexString(f.relPc)
                     : f.function + (f.functionOffset > 0 ? "+" + f.functionOffset : "");
             frame.put("function", function);
-            frame.put("package", file);
+            frame.put("package", Scrub.appPath(file));
             frame.put("instruction_addr", "0x" + Long.toHexString(f.relPc));
             frame.put("in_app", base.startsWith("libopairdrop") || file.contains("/com.oshare.airdrop"));
             frames.add(frame);
@@ -282,7 +282,7 @@ public final class CrashEvent {
                 String base = file.substring(file.lastIndexOf('/') + 1);
                 String fn = n.group(3) != null ? n.group(3) : base + "+0x" + n.group(1);
                 frame.put("function", fn);
-                frame.put("package", file);
+                frame.put("package", Scrub.appPath(file));
                 frame.put("instruction_addr", "0x" + n.group(1));
                 frame.put("in_app", base.startsWith("libopairdrop"));
                 frames.add(frame);
@@ -333,7 +333,13 @@ public final class CrashEvent {
         return this;
     }
 
-    /** 附加文本，先脱敏、再保留结尾 {@code max} 个字符。 */
+    /** Sentry level: {@code fatal} for a kernel panic found after the reboot it caused. */
+    public CrashEvent level(String level) {
+        root.put("level", level);
+        return this;
+    }
+
+        /** 附加文本，先脱敏、再保留结尾 {@code max} 个字符。 */
     public CrashEvent extraText(String key, String text, int max) {
         if (text != null && !text.isEmpty()) {
             extra.put(key, Scrub.tail(text, max));

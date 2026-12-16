@@ -73,8 +73,20 @@ final class Sentry {
      * 发一条事件，返回 HTTP 状态码。网络本身失败（没网、超时、TLS）时抛 {@link IOException}：
      * 那种失败值得留着下次再发，而 4xx 不值得——调用方据此决定删不删。
      */
-    static Response post(Dsn dsn, String eventJson, String client, int timeoutMs) throws IOException {
-        byte[] body = eventJson.getBytes(StandardCharsets.UTF_8);
+    static byte[] gzip(byte[] raw) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(Math.max(256, raw.length / 6));
+        try (java.util.zip.GZIPOutputStream z = new java.util.zip.GZIPOutputStream(out)) {
+            z.write(raw);
+        }
+        return out.toByteArray();
+    }
+
+    static Response post(Dsn dsn, String eventJson, String client, int timeoutMs, boolean compress)
+            throws IOException {
+        // An event with its log tails is 100-200 KB of text and gzips ~10x; GlitchTip takes
+        // Content-Encoding: gzip on /store/ (measured 2026-12-16).
+        byte[] raw = eventJson.getBytes(StandardCharsets.UTF_8);
+        byte[] body = compress ? gzip(raw) : raw;
         HttpURLConnection conn = (HttpURLConnection) URI.create(dsn.storeUrl).toURL().openConnection();
         try {
             conn.setConnectTimeout(timeoutMs);
@@ -84,6 +96,9 @@ final class Sentry {
             conn.setRequestMethod("POST");
             conn.setFixedLengthStreamingMode(body.length);
             conn.setRequestProperty("Content-Type", "application/json");
+            if (compress) {
+                conn.setRequestProperty("Content-Encoding", "gzip");
+            }
             conn.setRequestProperty("User-Agent", client);
             conn.setRequestProperty("X-Sentry-Auth", dsn.authHeader(client));
             try (OutputStream out = conn.getOutputStream()) {

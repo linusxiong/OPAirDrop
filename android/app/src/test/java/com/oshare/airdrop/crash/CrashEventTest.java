@@ -17,6 +17,89 @@ public class CrashEventTest {
     // ------------------------------------------------------------------ DSN
 
     @Test
+    public void aMultiWordSsidIsGoneEvenWithMoreLinesAfterIt() {
+        String out = Scrub.text("BCN_RPT SSID:My Home WiFi\nnext line\nSSID:Cafe Guest BSSID:aa:bb:cc:dd:ee:ff\n");
+        assertFalse(out, out.contains("Home"));
+        assertFalse(out, out.contains("WiFi"));
+        assertFalse(out, out.contains("Guest"));
+        assertTrue(out, out.contains("next line"));
+    }
+
+    @Test
+    public void aLongLogKeepsItsEndAndLosesItsFileNames() {
+        StringBuilder log = new StringBuilder();
+        for (int i = 0; i < 3000; i++) {
+            log.append("12:00:00.000 I/OPAirDrop: line ").append(i)
+                    .append(" saved /storage/emulated/0/Download/Alice secret.pdf\n");
+        }
+        String tail = Scrub.tail(log.toString(), 48 * 1024);
+        assertTrue(tail.length() <= 48 * 1024 + 2);
+        assertTrue("the last line survives", tail.contains("line 2999 "));
+        assertFalse("the first line does not", tail.contains("line 0 "));
+        assertFalse(tail.contains("secret.pdf"));
+        assertTrue(tail.contains("/storage/emulated/0/<user-file>"));
+        assertTrue("it says it was cut", tail.startsWith("…"));
+    }
+
+    @Test
+    public void theLogRingIsWrittenLikeTheLogFile() {
+        java.util.List<CrashEvent.Breadcrumb> lines = new java.util.ArrayList<>();
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        c.set(2026, 11, 16, 9, 8, 7);
+        c.set(java.util.Calendar.MILLISECOND, 6);
+        lines.add(new CrashEvent.Breadcrumb(c.getTimeInMillis(), "warning", "OPAirDrop", "driver| x"));
+        assertEquals("09:08:07.006 W/OPAirDrop: driver| x\n", CrashReporter.formatLog(lines));
+    }
+
+    @Test
+    public void aKernelCrashIsFoundAndNamedByItsFaultingFunction() {
+        String kmsg = "[  100.100] OPAIRSHARERXAUTO: armed\n"
+                + "[  200.000] Unable to handle kernel NULL pointer dereference at virtual address 0000000000000008\n"
+                + "[  200.000] Internal error: Oops: 0000000096000006 [#1] PREEMPT SMP\n"
+                + "[  200.001] pc : dp_rx_sg_create+0x2bc/0x400 [qca_cld3_peach_v2]\n"
+                + "[  200.001] lr : dp_rx_process_be+0x120/0x9a0 [qca_cld3_peach_v2]\n";
+        int at = CrashReporter.panicAt(kmsg);
+        assertTrue(kmsg.startsWith("[  200.000] Unable", at));
+        assertEquals("dp_rx_sg_create", CrashReporter.topFrame(kmsg.substring(at)));
+        assertEquals(-1, CrashReporter.panicAt("[ 1.0] all quiet\n"));
+        // A survivable oops and a lone BUG: earlier in the log are not what rebooted the phone.
+        String twice = "[ 10.0] BUG: scheduling while atomic\n"
+                + "[ 11.0] Internal error: Oops: survived [#1]\n"
+                + "[ 11.1] pc : early_thing+0x10/0x20\n"
+                + "[ 50.0] Unable to handle kernel paging request at virtual address dead\n"
+                + "[ 50.0] Internal error: Oops: 96000005 [#2]\n"
+                + "[ 50.1] pc : dp_rx_sg_create+0x2bc/0x5c8 [qca_cld3_peach_v2]\n"
+                + "[ 50.2] Kernel panic - not syncing: Oops: Fatal exception in interrupt\n"
+                + "[ 50.3] SMP: stopping secondary CPUs\n";
+        int last = CrashReporter.panicAt(twice);
+        assertTrue(twice.substring(last), twice.startsWith("[ 50.0] Unable", last));
+        assertEquals("dp_rx_sg_create", CrashReporter.topFrame(twice.substring(last)));
+        assertEquals(0, CrashReporter.panicAt("[ 1.0] BUG: soft lockup - CPU#3 stuck\n"));
+
+        StringBuilder oops = new StringBuilder("[ 9.0][ C0] Internal error: Oops [#1]\n")
+                .append("[ 9.0][ C0] Modules linked in: wonder(O) qca_cld3_peach_v2(O)");
+        for (int i = 0; i < 300; i++) {
+            oops.append(" module_").append(i).append("(O)");
+        }
+        oops.append('\n');
+        for (int l = 0; l < 12; l++) {
+            StringBuilder more = new StringBuilder("[ 9.0][ C0] ");
+            for (int i = 0; i < 80; i++) {
+                more.append(" mod").append(l).append('_').append(i).append("(O)");
+            }
+            oops.append(more).append('\n');
+        }
+        oops.append("[ 9.0][ C0] CPU: 0 UID: 10419 PID: 1 Comm: opairdrop-net-1\n")
+                .append("[ 9.0][ C0] pc : dp_rx_sg_create+0x2bc/0x5c8 [qca_cld3_peach_v2]\n");
+        String condensed = CrashReporter.condenseKmsg(oops.toString());
+        assertTrue(condensed.length() < 1000);
+        assertTrue(condensed.contains("Modules linked in: wonder(O) qca_cld3_peach_v2(O)"));
+        assertTrue(condensed.contains("(12 more lines of modules)"));
+        assertTrue(condensed.contains("pc : dp_rx_sg_create+0x2bc"));
+        assertEquals("", CrashReporter.topFrame("no frames here"));
+    }
+
+    @Test
     public void dsnGivesStoreUrlAndKey() {
         Sentry.Dsn dsn = Sentry.Dsn.parse("https://09a454c81f89433aa3f08094d91db8fd@app.glitchtip.com/30681");
         assertNotNull(dsn);
@@ -78,6 +161,69 @@ public class CrashEventTest {
         assertTrue(s, s.contains("/cache/<user-file>: EACCES"));
         String kept = "load /data/user/0/com.oshare.airdrop.sm8850/files/kernel/awdl-stack.sh";
         assertEquals(kept, Scrub.text(kept));
+    }
+
+    @Test
+    public void filesNamedWithApostrophesAndParenthesesAreErasedWhole() {
+        String a = Scrub.text("java.io.FileNotFoundException: /storage/emulated/0/Download/Alice's tax return (2).pdf: open failed: ENOENT (No such file or directory)");
+        assertFalse(a, a.contains("tax return"));
+        assertFalse(a, a.contains("(2)"));
+        assertTrue(a, a.contains("/storage/emulated/0/<user-file>: open failed: ENOENT"));
+        String b = Scrub.text("copy /sdcard/DCIM/Camera/IMG_1234 (1) Alice.jpg failed");
+        assertFalse(b, b.contains("Alice"));
+        assertFalse(b, b.contains("IMG_1234"));
+        assertTrue(b, b.endsWith("/sdcard/<user-file>"));
+        String staged = Scrub.text("publish /data/user/0/com.oshare.airdrop.sm8850/files/_staging/abc-1/Bob's notes.txt (Permission denied)");
+        assertFalse(staged, staged.contains("Bob"));
+        assertTrue(staged, staged.contains("/files/_staging/<user-file> (Permission denied)"));
+        // Two paths on one line: each one goes, what is between them stays.
+        String two = Scrub.text("mv /sdcard/a b.jpg: open failed: EACCES then /sdcard/c d.jpg");
+        assertEquals("mv /sdcard/<user-file>: open failed: EACCES then /sdcard/<user-file>", two);
+    }
+
+    @Test
+    public void installPathsLoseTheirRandomParts() {
+        String frame = "/data/app/~~AbC_dEf-123==/com.oshare.airdrop.sm8850-XyZ_9==/lib/arm64/libopairdrop_ffi.so";
+        assertEquals("/data/app/com.oshare.airdrop.sm8850/lib/arm64/libopairdrop_ffi.so", Scrub.appPath(frame));
+        assertEquals("/system/lib64/libc.so", Scrub.appPath("/system/lib64/libc.so"));
+        assertTrue(Scrub.text("at " + frame).contains("/data/app/com.oshare.airdrop.sm8850/lib/"));
+    }
+
+    @Test
+    public void tailHandlesLongLinesAndTextWithoutBreaks() {
+        StringBuilder one = new StringBuilder("x /storage/emulated/0/Download/Alice secret.pdf ");
+        for (int i = 0; i < 2000; i++) {
+            one.append("word").append(i).append(' ');
+        }
+        String noBreak = Scrub.tail(one.toString(), 1000);
+        assertFalse("a path is never split before scrubbing", noBreak.contains("secret.pdf"));
+        assertFalse(noBreak.contains("ice secret"));
+        assertTrue(noBreak.length() <= 1001);
+        // One long line ending in a newline (no path in it this time: a path erases its line
+        // to the end) keeps its end, not just the final break.
+        StringBuilder words = new StringBuilder();
+        for (int i = 0; i < 2000; i++) {
+            words.append("word").append(i).append(' ');
+        }
+        String endsInNewline = Scrub.tail(words + "\n", 1000);
+        assertTrue(endsInNewline, endsInNewline.length() > 100);
+        assertTrue(endsInNewline.contains("word1999"));
+    }
+
+    @Test
+    public void settingsAndSsidsLoseWhatAPersonTyped() {
+        String conf = "receive.directory=Download/Alice private stuff\n"
+                + "device.model=Alice's phone\nlog.level=debug\npower.idle_yield=true";
+        String out = com.oshare.airdrop.DiagSanitizer.sanitizeSettingsConf(conf);
+        assertFalse(out, out.contains("Alice"));
+        assertTrue(out, out.contains("log.level=debug"));
+        assertTrue(out, out.contains("power.idle_yield=true"));
+        String line = "peach_v2: BCN_RPT vdev 0 SSID:My Home WiFi BSSID:aa:bb:cc:dd:ee:ff freq 5180";
+        String s = com.oshare.airdrop.DiagSanitizer.sanitizeText(line);
+        assertFalse(s, s.contains("Home"));
+        assertFalse(s, s.contains("WiFi"));
+        assertFalse(s, s.contains("aa:bb:cc"));
+        assertTrue(s, s.contains("freq 5180"));
     }
 
     @Test
