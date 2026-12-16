@@ -46,8 +46,17 @@
 //! ```
 //!
 //! is a different program sharing the file: it predicts from the phone's own modules
-//! whether ours will load, prints `MODCHECK …` lines and exits. See
-//! `opairdrop_awdl::modcheck`.
+//! whether ours will load, prints `MODCHECK …` lines and exits (`--list` adds every
+//! failing symbol, not only the first). So is
+//!
+//! ```text
+//!   awdld abidump [--loaded /proc/modules] [--kallsyms /proc/kallsyms]
+//!         [--ref-dir DIR]... [--names FILE]... [--] [MODULE.ko]...
+//! ```
+//!
+//! which writes the same evidence down as a checksummed table (`ABIDUMP …`) for the names
+//! listed in `--names` files and imported by the modules given, so a pack can be checked
+//! against a phone offline. See `opairdrop_awdl::modcheck`.
 
 /// The app's package name, as the stack script's `APP=` spells it (a unit test keeps the
 /// two equal). The SM8850 branch installs as its own package so it can sit beside upstream.
@@ -101,14 +110,17 @@ fn main() {
 /// `awdld modcheck …` runs the module pre-check and exits before anything opens a socket:
 /// the stack script calls it while Wi-Fi still belongs to the factory driver. It lives in
 /// this binary because this binary already ships next to the modules it judges.
+/// `awdld abidump …` is its read-only sibling and is dispatched the same way, so a host
+/// build can run both.
 fn modcheck_if_asked() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("modcheck")) {
-        let code = opairdrop_awdl::modcheck::run(
-            std::env::args_os().skip(2),
-            &mut std::io::stdout().lock(),
-        );
-        std::process::exit(code);
-    }
+    let command = std::env::args_os().nth(1);
+    let run = match command.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("modcheck") => opairdrop_awdl::modcheck::run::<_, _, std::io::StdoutLock<'_>>,
+        Some("abidump") => opairdrop_awdl::modcheck::abidump::<_, _, std::io::StdoutLock<'_>>,
+        _ => return,
+    };
+    let code = run(std::env::args_os().skip(2), &mut std::io::stdout().lock());
+    std::process::exit(code);
 }
 
 /// Platform-independent CLI & control-channel parsers (compiled and unit-tested on all hosts).

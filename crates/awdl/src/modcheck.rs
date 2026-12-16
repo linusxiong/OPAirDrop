@@ -58,8 +58,43 @@
 //! broken pack, which the script refuses. With no reference module found (`refs=0`) there
 //! is no evidence either way: every import is unverified, the summary says `noverdict`
 //! and the exit is 3, which the script treats as "cannot judge", not as a pass.
+//!
+//! `--list` adds, under each failing module's line, every symbol that failed rather than
+//! only the first, one line per class, names sorted bytewise and joined by commas:
+//!
+//! ```text
+//!   MODCHECK wonder.ko fail imports=97 differ=2 missing=1 first_differ=cfg80211_rx_mgmt_ext refs=34
+//!   MODCHECK wonder.ko differ cfg80211_rx_mgmt_ext,ieee80211_rx_irqsafe
+//!   MODCHECK wonder.ko missing cnss_set_vendor_wonder_priv_data
+//! ```
+//!
+//! # `abidump`: the same evidence, written down
+//!
+//! A phone whose system no pack fits yet can still say what a pack would have to match.
+//! `awdld abidump` reads the same references (`--loaded`, `--ref-dir`, `--kallsyms`) and,
+//! for each name in `--names` files and in the imports of the modules given, prints what
+//! the phone knows about it:
+//!
+//! ```text
+//!   ABIDUMP 1 refs=34 kallsyms=complete names=3
+//!   cfg80211_rx_mgmt_ext 8d1c9a47
+//!   cnss_set_vendor_wonder_priv_data absent
+//!   kfree conflict
+//!   ABIDUMP end lines=3 crc32=0c1f2e3d
+//! ```
+//!
+//! The status is the CRC every reference agrees on (8 hex digits); `conflict` when two
+//! disagree; otherwise `present` when a reference exports the name or kallsyms lists it;
+//! otherwise `absent` when kallsyms is complete, and `unknown` when it is not. That is
+//! [`modcheck`'s](run) evidence without `--provides`, so a maintainer holding the table can
+//! reach the same verdict for any pack offline (`tools/abi-check.py`), adding the pack's
+//! own exports where `modcheck` would. Lines are sorted bytewise; the end line counts the
+//! name lines and carries the IEEE CRC-32 of every byte before it, so a table that was cut
+//! or edited on its way is recognised instead of being judged. Exit 0, or 2 with one
+//! `ABIDUMP error …` line on a bad command line, an unreadable `--names` file, module or
+//! `--loaded` list.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
@@ -72,7 +107,18 @@ const EXIT_ERROR: i32 = 2;
 const EXIT_NO_VERDICT: i32 = 3;
 
 const USAGE: &str = "usage: awdld modcheck [--loaded /proc/modules] [--kallsyms /proc/kallsyms] \
-                     [--ref-dir DIR]... [--provides MODULE.ko]... MODULE.ko...";
+                     [--ref-dir DIR]... [--provides MODULE.ko]... [--list] MODULE.ko...";
+
+const DUMP_USAGE: &str =
+    "usage: awdld abidump [--loaded /proc/modules] [--kallsyms /proc/kallsyms] \
+                          [--ref-dir DIR]... [--names FILE]... [--] [MODULE.ko]...";
+
+/// The table format `abidump` writes; bumped when a line changes meaning.
+const DUMP_VERSION: u32 = 1;
+/// More names than every pack together imports by an order of magnitude.
+const MAX_NAMES: usize = 20_000;
+/// A `--names` file is a list of symbol names, not a kallsyms.
+const MAX_NAMES_FILE: u64 = 4 << 20;
 
 // The bounds. A vendor module directory holds ~400 files, the Wi-Fi driver is 20 MB, and
 // the check runs as root on a phone just before Wi-Fi is cycled, so every read is a seek
@@ -113,8 +159,24 @@ where
     code
 }
 
+/// Runs `awdld abidump`, given the arguments after `abidump`, writes the table to `out`
+/// and returns the process exit code: 0, or 2 after one `ABIDUMP error …` line.
+///
+/// Read-only like [`run`]: it opens the reference modules, the module list and kallsyms,
+/// and nothing else.
+pub fn abidump<I, S, W>(args: I, out: &mut W) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+    W: Write,
+{
+    let code = dump(args.into_iter().map(Into::into), out);
+    let _ = out.flush();
+    code
+}
+
 fn check<W: Write>(args: impl Iterator<Item = OsString>, out: &mut W) -> i32 {
-    let options = match Options::parse(args) {
+    let options = match Options::parse(args, Mode::Check) {
         Ok(options) => options,
         Err(why) => {
             let _ = writeln!(out, "MODCHECK error usage: {}", one_line(&why));
@@ -190,11 +252,13 @@ fn check<W: Write>(args: impl Iterator<Item = OsString>, out: &mut W) -> i32 {
     for (path, module) in &checked {
         let tally = Tally::of(module, &evidence);
         passed &= tally.passes();
-        let _ = writeln!(
-            out,
-            "{}",
-            tally.line(&token(&file_label(path)), evidence.refs)
-        );
+        let label = token(&file_label(path));
+        let _ = writeln!(out, "{}", tally.line(&label, evidence.refs));
+        if options.list {
+            for line in tally.list_lines(&label) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
     }
     let no_evidence = evidence.refs == 0;
     let verdict = if no_evidence {
@@ -218,17 +282,181 @@ fn check<W: Write>(args: impl Iterator<Item = OsString>, out: &mut W) -> i32 {
     }
 }
 
+fn dump<W: Write>(args: impl Iterator<Item = OsString>, out: &mut W) -> i32 {
+    let options = match Options::parse(args, Mode::Dump) {
+        Ok(options) => options,
+        Err(why) => {
+            let _ = writeln!(out, "ABIDUMP error usage: {}", one_line(&why));
+            eprintln!("{DUMP_USAGE}");
+            return EXIT_ERROR;
+        }
+    };
+
+    let mut errors = Vec::new();
+    let mut names = BTreeSet::new();
+    for path in &options.names {
+        if let Err(err) = read_names(path, &mut names) {
+            errors.push(format!(
+                "cannot read --names {}: {err}",
+                token(&file_label(path))
+            ));
+        }
+    }
+    for path in &options.modules {
+        match read_module_file(path) {
+            Ok(module) => names.extend(module.imports.into_keys()),
+            Err(fault) => errors.push(format!("{}: {fault}", token(&file_label(path)))),
+        }
+    }
+    if names.len() > MAX_NAMES {
+        errors.push(format!("more than {MAX_NAMES} names"));
+    }
+    let loaded = match options.loaded.as_deref().map(read_loaded).transpose() {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            errors.push(format!("cannot read --loaded: {err}"));
+            None
+        }
+    };
+    if !errors.is_empty() {
+        // One line, so that a caller reading the first line gets the whole reason.
+        let _ = writeln!(out, "ABIDUMP error {}", one_line(&errors.join("; ")));
+        return EXIT_ERROR;
+    }
+
+    let references = References::gather(&options.ref_dirs, loaded.as_ref());
+    let mut kallsyms = Kallsyms::None;
+    let mut listed = HashSet::new();
+    if let Some(path) = &options.kallsyms {
+        let wanted: HashSet<&[u8]> = names
+            .iter()
+            .filter(|name| {
+                !references.crcs.contains_key(*name) && !references.exports.contains(*name)
+            })
+            .map(Vec::as_slice)
+            .collect();
+        match scan_kallsyms(path, &wanted) {
+            Ok((status, found)) => {
+                kallsyms = status;
+                // A partial table still proves that what it lists exists; only its
+                // silence means nothing.
+                listed = found;
+            }
+            Err(err) => eprintln!("awdld abidump: cannot read {}: {err}", path.display()),
+        }
+    }
+
+    let mut text = format!(
+        "ABIDUMP {DUMP_VERSION} refs={} kallsyms={} names={}\n",
+        references.modules,
+        kallsyms.label(),
+        names.len()
+    );
+    for name in &names {
+        let status = match references.crcs.get(name) {
+            Some(Some(crc)) => format!("{crc:08x}"),
+            Some(None) => "conflict".into(),
+            None if references.exports.contains(name) || listed.contains(name) => "present".into(),
+            None if kallsyms == Kallsyms::Complete => "absent".into(),
+            None => "unknown".into(),
+        };
+        text.push_str(&token(name));
+        text.push(' ');
+        text.push_str(&status);
+        text.push('\n');
+    }
+    let _ = writeln!(
+        out,
+        "{text}ABIDUMP end lines={} crc32={:08x}",
+        names.len(),
+        crc32(text.as_bytes())
+    );
+    EXIT_OK
+}
+
+/// The names in one `--names` file: one per line, `#` lines and blanks skipped, and a line
+/// that cannot be a symbol name (whitespace inside, a control character, too long) dropped
+/// rather than reported under a name it does not have.
+fn read_names(path: &Path, names: &mut BTreeSet<Vec<u8>>) -> io::Result<()> {
+    let mut raw = Vec::new();
+    File::open(path)?
+        .take(MAX_NAMES_FILE + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_NAMES_FILE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+    }
+    for line in raw.split(|&b| b == b'\n') {
+        let name = trim_ascii(line);
+        if name.is_empty()
+            || name.starts_with(b"#")
+            || name.len() > MAX_NAME
+            || name
+                .iter()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            continue;
+        }
+        names.insert(name.to_vec());
+        if names.len() > MAX_NAMES {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// `<[u8]>::trim_ascii`, which is newer than this crate's minimum Rust.
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = bytes {
+        if !first.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    while let [rest @ .., last] = bytes {
+        if !last.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    bytes
+}
+
+/// IEEE CRC-32 (reflected, polynomial 0xEDB88320), as zlib and Python's `zlib.crc32`
+/// compute it. A table this size is checked once per report, so a bitwise loop will do.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Check,
+    Dump,
+}
+
 #[derive(Debug, Default)]
 struct Options {
     loaded: Option<PathBuf>,
     kallsyms: Option<PathBuf>,
     ref_dirs: Vec<PathBuf>,
     provides: Vec<PathBuf>,
+    names: Vec<PathBuf>,
+    list: bool,
     modules: Vec<PathBuf>,
 }
 
 impl Options {
-    fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> {
+    fn parse(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<Options, String> {
         let mut options = Options::default();
         let mut files_only = false;
         while let Some(arg) = args.next() {
@@ -242,22 +470,27 @@ impl Options {
                     .map(PathBuf::from)
                     .ok_or_else(|| format!("{flag} needs a value"))
             };
-            match flag {
-                "--loaded" => set_once(&mut options.loaded, value()?, flag)?,
-                "--kallsyms" => set_once(&mut options.kallsyms, value()?, flag)?,
-                "--ref-dir" => options.ref_dirs.push(value()?),
-                "--provides" => options.provides.push(value()?),
-                "--" => files_only = true,
+            match (flag, mode) {
+                ("--loaded", _) => set_once(&mut options.loaded, value()?, flag)?,
+                ("--kallsyms", _) => set_once(&mut options.kallsyms, value()?, flag)?,
+                ("--ref-dir", _) => options.ref_dirs.push(value()?),
+                ("--provides", Mode::Check) => options.provides.push(value()?),
+                ("--list", Mode::Check) => options.list = true,
+                ("--names", Mode::Dump) => options.names.push(value()?),
+                ("--", _) => files_only = true,
                 _ if flag.starts_with('-') && flag.len() > 1 => {
                     return Err(format!("unknown option {flag}"))
                 }
                 _ => options.modules.push(arg.into()),
             }
         }
-        if options.modules.is_empty() {
-            return Err("no module to check".into());
+        match mode {
+            Mode::Check if options.modules.is_empty() => Err("no module to check".into()),
+            Mode::Dump if options.modules.is_empty() && options.names.is_empty() => {
+                Err("no --names file and no module to take names from".into())
+            }
+            _ => Ok(options),
         }
-        Ok(options)
     }
 }
 
@@ -797,11 +1030,11 @@ impl Evidence {
 struct Tally {
     imports: usize,
     verified: usize,
-    differ: usize,
-    missing: usize,
     unverified: usize,
-    first_differ: Option<Vec<u8>>,
-    first_missing: Option<Vec<u8>>,
+    /// The imports whose CRC the phone disagrees with, in name order.
+    differ: Vec<Vec<u8>>,
+    /// The imports nothing on the phone provides, in name order.
+    missing: Vec<Vec<u8>>,
 }
 
 impl Tally {
@@ -814,21 +1047,15 @@ impl Tally {
             match evidence.classify(name, crc) {
                 Class::Verified => tally.verified += 1,
                 Class::Unverified => tally.unverified += 1,
-                Class::Differ => {
-                    tally.differ += 1;
-                    tally.first_differ.get_or_insert_with(|| name.clone());
-                }
-                Class::Missing => {
-                    tally.missing += 1;
-                    tally.first_missing.get_or_insert_with(|| name.clone());
-                }
+                Class::Differ => tally.differ.push(name.clone()),
+                Class::Missing => tally.missing.push(name.clone()),
             }
         }
         tally
     }
 
     fn passes(&self) -> bool {
-        self.differ == 0 && self.missing == 0
+        self.differ.is_empty() && self.missing.is_empty()
     }
 
     fn line(&self, file: &str, refs: usize) -> String {
@@ -840,16 +1067,30 @@ impl Tally {
         }
         let mut line = format!(
             "MODCHECK {file} fail imports={} differ={} missing={}",
-            self.imports, self.differ, self.missing
+            self.imports,
+            self.differ.len(),
+            self.missing.len()
         );
-        if let Some(name) = &self.first_differ {
+        if let Some(name) = self.differ.first() {
             line.push_str(&format!(" first_differ={}", token(name)));
         }
-        if let Some(name) = &self.first_missing {
+        if let Some(name) = self.missing.first() {
             line.push_str(&format!(" first_missing={}", token(name)));
         }
         line.push_str(&format!(" refs={refs}"));
         line
+    }
+
+    /// `--list`: every failed name of a failing module, one line per class.
+    fn list_lines(&self, file: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (class, names) in [("differ", &self.differ), ("missing", &self.missing)] {
+            if !names.is_empty() {
+                let joined: Vec<String> = names.iter().map(|name| token(name)).collect();
+                lines.push(format!("MODCHECK {file} {class} {}", joined.join(",")));
+            }
+        }
+        lines
     }
 }
 
@@ -1457,5 +1698,435 @@ mod tests {
             unverified,
             vec![&b"cancel_work"[..], &b"param_get_bool"[..]]
         );
+    }
+
+    fn dump_text(args: &[&str]) -> (i32, String) {
+        let mut out = Vec::new();
+        let code = abidump(args, &mut out);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    /// The end line `abidump` would write after `body`.
+    fn end_line(body: &str, lines: usize) -> String {
+        format!(
+            "ABIDUMP end lines={lines} crc32={:08x}",
+            crc32(body.as_bytes())
+        )
+    }
+
+    #[test]
+    fn crc32_is_the_ieee_one() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn list_names_every_failing_symbol() {
+        let s = Scratch::new("list");
+        let refs = s.dir("refs");
+        s.write(
+            "refs/cnss2.ko",
+            &module(&[("kfree", 1), ("kmalloc", 2), ("a_sym", 3)], &[]),
+        );
+        let kallsyms = s.write("kallsyms", &full_kallsyms(&[]));
+        let good = s.write("good.ko", &module(&[("kfree", 1)], &[]));
+        let ours = s.write(
+            "ours.ko",
+            &module(
+                &[
+                    ("kfree", 1),
+                    ("kmalloc", 9),
+                    ("a_sym", 8),
+                    ("gone2", 2),
+                    ("gone1", 1),
+                ],
+                &[],
+            ),
+        );
+        let base = ["--kallsyms", &kallsyms, "--ref-dir", &refs];
+        let mut listed: Vec<&str> = base.to_vec();
+        listed.extend([good.as_str(), "--list", ours.as_str()]);
+        let (code, lines) = modcheck(&listed);
+        assert_eq!(code, EXIT_FAIL);
+        assert_eq!(
+            lines,
+            vec![
+                "MODCHECK good.ko ok imports=1 verified=1 unverified=0 refs=1",
+                "MODCHECK ours.ko fail imports=5 differ=2 missing=2 first_differ=a_sym first_missing=gone1 refs=1",
+                "MODCHECK ours.ko differ a_sym,kmalloc",
+                "MODCHECK ours.ko missing gone1,gone2",
+                "MODCHECK summary fail kallsyms=complete",
+            ]
+        );
+
+        // Without the flag the output is what it always was.
+        let mut plain: Vec<&str> = base.to_vec();
+        plain.extend([good.as_str(), ours.as_str()]);
+        let (code, lines) = modcheck(&plain);
+        assert_eq!(code, EXIT_FAIL);
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|l| !l.contains(" differ a_sym")));
+
+        // The flags are not shared between the two commands.
+        let (code, lines) = modcheck(&["--names", &kallsyms, &ours]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(lines[0].starts_with("MODCHECK error usage: unknown option --names"));
+        let (code, text) = dump_text(&["--list", &ours]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(text.starts_with("ABIDUMP error usage: unknown option --list"));
+    }
+
+    #[test]
+    fn abidump_writes_every_status_sorted_and_checksummed() {
+        let s = Scratch::new("dump");
+        let refs = s.dir("refs");
+        s.write(
+            "refs/a.ko",
+            &module(
+                &[("kfree", 1), ("kmalloc", 0x1234_abcd), ("both", 5)],
+                &["ref_export"],
+            ),
+        );
+        s.write("refs/b.ko", &module(&[("kfree", 1), ("both", 6)], &[]));
+        let names = s.write(
+            "names.txt",
+            b"# the bundled packs' imports\n\n  zeta_absent \r\nlisted_sym\nref_export\nbad name\n",
+        );
+        let ours = s.write(
+            "ours.ko",
+            &module(&[("kfree", 1), ("kmalloc", 7), ("both", 5)], &[]),
+        );
+        let complete = s.write("kallsyms", &full_kallsyms(&["listed_sym"]));
+        let (code, text) = dump_text(&[
+            "--kallsyms",
+            &complete,
+            "--ref-dir",
+            &refs,
+            "--names",
+            &names,
+            "--",
+            &ours,
+        ]);
+        assert_eq!(code, EXIT_OK);
+        let body = "ABIDUMP 1 refs=2 kallsyms=complete names=6\n\
+                    both conflict\n\
+                    kfree 00000001\n\
+                    kmalloc 1234abcd\n\
+                    listed_sym present\n\
+                    ref_export present\n\
+                    zeta_absent absent\n";
+        assert_eq!(text, format!("{body}{}\n", end_line(body, 6)));
+
+        // A partial table cannot call anything absent; without one nothing is listed.
+        let partial = s.write(
+            "kallsyms-partial",
+            b"ffffffc008000000 T _text\nffffffc008100000 T listed_sym\n",
+        );
+        let (_, text) = dump_text(&[
+            "--kallsyms",
+            &partial,
+            "--ref-dir",
+            &refs,
+            "--names",
+            &names,
+        ]);
+        assert!(
+            text.starts_with("ABIDUMP 1 refs=2 kallsyms=partial names=3\n"),
+            "{text}"
+        );
+        assert!(text.contains("\nlisted_sym present\n"));
+        assert!(text.contains("\nzeta_absent unknown\n"));
+        let (_, text) = dump_text(&["--ref-dir", &refs, "--names", &names]);
+        assert!(text.contains("\nlisted_sym unknown\n"));
+        assert!(text.contains("kallsyms=none"));
+    }
+
+    #[test]
+    fn abidump_without_references_still_writes_the_names() {
+        let s = Scratch::new("dump-norefs");
+        let refs = s.dir("empty");
+        let kallsyms = s.write("kallsyms", &full_kallsyms(&[]));
+        let ours = s.write("ours.ko", &module(&[("kfree", 1), ("gone", 2)], &[]));
+        let (code, text) = dump_text(&["--kallsyms", &kallsyms, "--ref-dir", &refs, &ours]);
+        assert_eq!(code, EXIT_OK);
+        let body = "ABIDUMP 1 refs=0 kallsyms=complete names=2\ngone absent\nkfree present\n";
+        assert_eq!(text, format!("{body}{}\n", end_line(body, 2)));
+    }
+
+    #[test]
+    fn abidump_errors_are_one_line() {
+        let s = Scratch::new("dump-errors");
+        let ours = s.write("ours.ko", &module(&[("kfree", 1)], &[]));
+        let broken = s.write("broken.ko", b"not a module");
+        for (args, prefix) in [
+            (vec![], "ABIDUMP error usage: no --names file"),
+            (
+                vec!["--ref-dir", "/vendor/lib/modules"],
+                "ABIDUMP error usage: no --names",
+            ),
+            (
+                vec!["--bogus", ours.as_str()],
+                "ABIDUMP error usage: unknown option --bogus",
+            ),
+            (
+                vec![ours.as_str(), "--names"],
+                "ABIDUMP error usage: --names needs a value",
+            ),
+            (
+                vec!["--names", "/nonexistent/names.txt"],
+                "ABIDUMP error cannot read --names names.txt: ",
+            ),
+            (
+                vec![broken.as_str()],
+                "ABIDUMP error broken.ko: not an ELF file",
+            ),
+            (
+                vec!["--loaded", "/nonexistent/proc/modules", ours.as_str()],
+                "ABIDUMP error cannot read --loaded: ",
+            ),
+        ] {
+            let (code, text) = dump_text(&args);
+            assert_eq!(code, EXIT_ERROR, "{args:?}");
+            assert!(text.starts_with(prefix), "{args:?}: {text}");
+            assert_eq!(text.lines().count(), 1, "{args:?}: {text}");
+        }
+    }
+
+    fn json_string(text: &str) -> String {
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    /// `tools/abi-check.py` on (exit code, stdout).
+    fn abi_check(packs: &str, input: &str) -> (i32, String) {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/abi-check.py");
+        let output = std::process::Command::new("python3")
+            .arg(script)
+            .arg("--packs")
+            .arg(packs)
+            .arg(input)
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    }
+
+    fn checker_verdicts(text: &str) -> BTreeMap<String, String> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("pack "))
+            .filter_map(|rest| rest.split_once(": "))
+            .map(|(id, verdict)| (id.to_owned(), verdict.to_owned()))
+            .collect()
+    }
+
+    /// The table a phone sends, judged offline by `tools/abi-check.py`, gives every pack
+    /// the verdict `modcheck` gives it on the phone -- and a table that was cut or edited on
+    /// its way gives none.
+    #[test]
+    fn abidump_round_trips_through_the_maintainer_script() {
+        let python = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !python {
+            eprintln!("python3 not found; skipping the abi-check.py round trip");
+            return;
+        }
+        let s = Scratch::new("roundtrip");
+        let refs = s.dir("refs");
+        s.write(
+            "refs/cnss2.ko",
+            &module(&[("kfree", 1), ("cnss_wlan_enable", 7)], &["cnss_hook"]),
+        );
+        s.write(
+            "refs/cfg80211.ko",
+            &module(&[("kmalloc", 2), ("cfg80211_rx", 0x1234_abcd)], &[]),
+        );
+        // Not loaded: a stale file that would otherwise muddy `kfree`.
+        s.write("refs/stale.ko", &module(&[("kfree", 99)], &[]));
+        let loaded = s.write(
+            "modules",
+            b"cnss2 16384 1 - Live 0x0\ncfg80211 8192 1 cnss2, Live 0x0\n",
+        );
+        let kallsyms = s.write("kallsyms", &full_kallsyms(&["memcpy"]));
+        let norefs = s.dir("norefs");
+
+        let qca_good = module(
+            &[
+                ("kfree", 1),
+                ("kmalloc", 2),
+                ("cnss_wlan_enable", 7),
+                ("memcpy", 5),
+                ("cnss_hook", 11),
+            ],
+            &["wlan_attach"],
+        );
+        let wonder = |rx_crc: u32| {
+            module(
+                &[("kfree", 1), ("wlan_attach", 3), ("cfg80211_rx", rx_crc)],
+                &[],
+            )
+        };
+        let packs = [
+            ("good", qca_good.clone(), wonder(0x1234_abcd)),
+            ("tampered", qca_good.clone(), wonder(0x1234_abce)),
+            (
+                "missing",
+                module(&[("kfree", 1), ("gone_symbol", 4)], &["wlan_attach"]),
+                wonder(0x1234_abcd),
+            ),
+        ];
+        let mut all_modules = Vec::new();
+        for (id, qca, wonder) in &packs {
+            s.write(
+                &format!("packs/{id}/pack.json"),
+                format!(
+                    "{{\"schema\": 1, \"id\": \"{id}\", \"modules\": \
+                     {{\"qca\": \"qca_cld3_peach_v2.ko.gz\", \"wonder\": \"wonder.ko\"}}}}"
+                )
+                .as_bytes(),
+            );
+            let q = s.write(&format!("packs/{id}/qca_cld3_peach_v2.ko"), qca);
+            let w = s.write(&format!("packs/{id}/wonder.ko"), wonder);
+            all_modules.push((id.to_string(), q, w));
+        }
+        let packs_dir = s.0.join("packs").to_str().unwrap().to_owned();
+        let names = s.write("pack-symbols.txt", b"extra_name\n");
+
+        for (label, refs_dir) in [("refs", refs.as_str()), ("norefs", norefs.as_str())] {
+            let mut expected = BTreeMap::new();
+            let mut failing = Vec::new();
+            for (id, qca, wonder) in &all_modules {
+                let (code, lines) = modcheck(&[
+                    "--loaded",
+                    &loaded,
+                    "--kallsyms",
+                    &kallsyms,
+                    "--ref-dir",
+                    refs_dir,
+                    "--provides",
+                    qca,
+                    "--provides",
+                    wonder,
+                    "--",
+                    qca,
+                    wonder,
+                ]);
+                let verdict = match code {
+                    EXIT_OK => "ok",
+                    EXIT_FAIL => "fail",
+                    EXIT_NO_VERDICT => "noverdict",
+                    other => panic!("modcheck {id}: exit {other}: {lines:?}"),
+                };
+                expected.insert(id.clone(), verdict.to_owned());
+                for line in &lines {
+                    for key in ["first_differ=", "first_missing="] {
+                        if let Some(at) = line.find(key) {
+                            let name = line[at + key.len()..].split(' ').next().unwrap();
+                            let class = if key == "first_differ=" {
+                                "differ"
+                            } else {
+                                "missing"
+                            };
+                            failing.push((id.clone(), format!(" {class} {name}")));
+                        }
+                    }
+                }
+            }
+            if label == "refs" {
+                assert_eq!(expected["good"], "ok");
+                assert_eq!(expected["tampered"], "fail");
+                assert_eq!(expected["missing"], "fail");
+            } else {
+                assert!(expected.values().all(|v| v == "noverdict"), "{expected:?}");
+            }
+
+            let mut args = vec![
+                "--loaded",
+                &loaded,
+                "--kallsyms",
+                &kallsyms,
+                "--ref-dir",
+                refs_dir,
+                "--names",
+                &names,
+                "--",
+            ];
+            for (_, q, w) in &all_modules {
+                args.push(q);
+                args.push(w);
+            }
+            let (code, dump) = dump_text(&args);
+            assert_eq!(code, EXIT_OK, "{dump}");
+            assert!(dump.contains("\nextra_name "));
+            let raw = s.write(&format!("dump-{label}.txt"), dump.as_bytes());
+
+            // The event as GlitchTip exports it: the table split over three extras at
+            // arbitrary points, keys out of order.
+            let (a, b) = (dump.len() / 3 + 1, 2 * dump.len() / 3 - 2);
+            let event = format!(
+                "{{\"event_id\": \"0\", \"extra\": {{\"abi_table_2\": {}, \"abi_table_1\": {}, \
+                 \"abi_table_3\": {}, \"device\": \"model=PLZ110\"}}}}",
+                json_string(&dump[a..b]),
+                json_string(&dump[..a]),
+                json_string(&dump[b..]),
+            );
+            let json = s.write(&format!("event-{label}.json"), event.as_bytes());
+
+            for input in [&raw, &json] {
+                let (code, out) = abi_check(&packs_dir, input);
+                assert_eq!(code, 0, "{out}");
+                assert_eq!(checker_verdicts(&out), expected, "{label}: {out}");
+                for (id, needle) in &failing {
+                    let section = out
+                        .split("\npack ")
+                        .find(|part| part.starts_with(&format!("{id}: ")))
+                        .unwrap_or("");
+                    assert!(section.contains(needle.as_str()), "{id} {needle}: {out}");
+                }
+            }
+        }
+
+        // An edited CRC and a table cut short are refused, not judged.
+        let dump = fs::read_to_string(s.0.join("dump-refs.txt")).unwrap();
+        assert!(dump.contains("\ncfg80211_rx 1234abcd\n"));
+        let edited = s.write(
+            "edited.txt",
+            dump.replace("\ncfg80211_rx 1234abcd\n", "\ncfg80211_rx 1234abce\n")
+                .as_bytes(),
+        );
+        let lines: Vec<&str> = dump.lines().collect();
+        let cut = s.write(
+            "cut.txt",
+            (lines[..lines.len() - 2].join("\n") + "\n").as_bytes(),
+        );
+        let gone = s.write("gone.txt", lines[..lines.len() - 3].join("\n").as_bytes());
+        for input in [&edited, &cut, &gone] {
+            let (code, out) = abi_check(&packs_dir, input);
+            assert_eq!(code, 2, "{input}: {out}");
+            assert!(out.contains("table truncated or altered"), "{out}");
+            assert!(!out.contains("pack "), "{out}");
+        }
+
+        // A report sent without root says so instead of carrying a table.
+        let no_root = s.write(
+            "no-root.json",
+            b"{\"extra\": {\"abi_table\": \"missing (no root)\"}}",
+        );
+        let (code, out) = abi_check(&packs_dir, &no_root);
+        assert_eq!(code, 3, "{out}");
+        assert!(out.contains("missing"), "{out}");
     }
 }
