@@ -5,7 +5,8 @@
   "match": {
     "board": ["canoe"],
     "soc_model": ["SM8850"],
-    "kernel": "6.12.*-android16*",
+    "model": ["PLZ110"],
+    "kernel": "6.12.*-android16-5*",
     "wifi_pci": "17cb:110e"
   },
   "devices": {
@@ -15,8 +16,9 @@
   "staged_names": "suffixed",
   "modules": {
     "qca": "qca_cld3_peach_v2.ko.gz",
-    "wonder": "wonder.ko.gz"
+    "wonder": "wonder.ko.gz",
+    "provider": "opairshare_wonder_provider.ko.gz"
   },
-  "factory_wonder": "replace",
+  "factory_wonder": "auto",
   "qca_params": ""
 }

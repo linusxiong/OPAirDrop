@@ -79,6 +79,17 @@ gz 字节已登记在 `kernel/PAYLOAD.sha256`。
 
   此外，若 DT 里已有 `google,wonder-drv-v1` 节点，`wonder_init()` 不再自建 `wonder` 平台设备，否则两个 master 会争同一个 provider。
 
+## provider（16.0.5.701 及更早的系统）
+
+15T 的 16.0.4.603 / 16.0.5.701 还没有 Google Wonder：没有原厂 `wonder.ko`，cnss2 也不导出 `cnss_set_vendor_wonder_priv_data`，我们的 qca 会以 `Unknown symbol` 被拒（2026-12-16 用户日志）。对照一加公开的 4.603 快照，qca 要用的 cnss2 导出只缺这一个。
+
+所以本包是 `factory_wonder: auto`，并带上 `opairshare_wonder_provider.ko`，做法同上游：
+
+- 有原厂 `wonder.ko`（16.0.8.300 起）：照旧替换原厂 wonder，provider 解到手机上但不加载；
+- 没有：不替换。`/proc/kallsyms` 里查不到这个钩子时先加载 provider，由它导出钩子，并建出 `qcom,cnss-vendor-wlan-wonder` 平台设备给 wonder 绑定。
+
+provider 源码就是 `kernel/source/provider/provider.c`（与上游相同），`source/0003-opairshare-provider-ddk.patch` 把它作为 DDK 模块加进 `vendor/oplus/kernel/wifi`，随 `canoe_perf_oplus_wifi_dist` 一起编出。它只导入 11 个 GKI 符号，对照原厂模块全部一致；导出 CRC `0x263061b2` 与 qca 导入的、16.0.10.500 原厂 cnss2 导出的完全相同。老系统上其余接口能不能对上由预检的 `awdld modcheck` 判定，**未实测**。
+
 ## 构建
 
 ```bash
@@ -89,6 +100,7 @@ ln -s ../soc-repo/kleaf-scripts/msm_kernel_extensions.bzl kernel_platform/build/
 # 两个补丁都在源码树根目录以 -p1 应用（0001 改 vendor/qcom/opensource/wlan，0002 改 vendor/oplus/kernel/wifi/wonder）
 patch -p1 < <OPAirDrop>/kernel/packs/canoe/source/0001-opairdrop-passthru-sm8850.patch
 patch -p1 < <OPAirDrop>/kernel/packs/canoe/source/0002-wonder-opairdrop-sm8850.patch
+patch -p1 < <OPAirDrop>/kernel/packs/canoe/source/0003-opairshare-provider-ddk.patch
 
 cd kernel_platform
 ./tools/bazel --host_jvm_args=-Xmx6g run --jobs=12 --local_resources=memory=20000 --ignore_missing_projects \

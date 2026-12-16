@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "id": "op15-kmi6",
+  "title": "OnePlus 15 (SM8850 / canoe) + WCN7851, kernel 6.12-android16-6",
+  "match": {
+    "board": ["canoe"],
+    "soc_model": ["SM8850"],
+    "model": ["PLK110", "CPH2745", "CPH2747", "CPH2749"],
+    "kernel": "6.12.*-android16-6*",
+    "wifi_pci": "17cb:110e"
+  },
+  "devices": {
+    "verified": []
+  },
+  "payload_dir": ".",
+  "staged_names": "suffixed",
+  "modules": {
+    "qca": "qca_cld3_peach_v2.ko.gz",
+    "wonder": "wonder.ko.gz"
+  },
+  "factory_wonder": "replace",
+  "qca_params": ""
+}
