@@ -58,7 +58,7 @@ public final class AppUpdater {
     public static final String REPO = "https://github.com/linusxiong/OPAirDrop";
     private static final String PLATFORM_TAG = "sm8850";
     private static final String RELEASES_API =
-            "https://api.github.com/repos/linusxiong/OPAirDrop/releases?per_page=1";
+            "https://api.github.com/repos/linusxiong/OPAirDrop/releases/latest";
     private static final int TIMEOUT_MS = 8000;
     private static final int DOWNLOAD_TIMEOUT_MS = 20000;
     private static final int MAX_REDIRECTS = 6;
@@ -168,10 +168,9 @@ public final class AppUpdater {
 
             int code = link.getResponseCode();
             if (code == 404) {
-                return Release.problem(L10n.tr(
-                        "仓库地址打不开（HTTP 404）", "無法開啟儲存庫（HTTP 404）",
-                        "Repository not found (HTTP 404)", "リポジトリにアクセスできません（HTTP 404）",
-                        "저장소에 접근할 수 없습니다(HTTP 404)"));
+                // /releases/latest skips pre-releases and drafts (a test build for one phone
+                // must not reach everyone) and answers 404 when there is no full release yet.
+                return Release.EMPTY;
             }
             if (code == 403 || code == 429) {
                 return Release.problem(L10n.fmt(
@@ -183,11 +182,10 @@ public final class AppUpdater {
                 return Release.problem("HTTP " + code);
             }
 
-            JSONArray list = new JSONArray(readAllText(link.getInputStream()));
-            if (list.length() == 0) {
+            JSONObject latest = new JSONObject(readAllText(link.getInputStream()));
+            if (latest.optBoolean("prerelease", false) || latest.optBoolean("draft", false)) {
                 return Release.EMPTY;
             }
-            JSONObject latest = list.getJSONObject(0);
             String tag = latest.optString("tag_name", "").trim();
             String name = latest.optString("name", "").trim();
             String body = latest.optString("body", "").trim();

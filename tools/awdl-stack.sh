@@ -2032,6 +2032,13 @@ dump_driver_diag() {
     pagesz="$(getconf PAGESIZE 2>/dev/null || echo unknown)"
     arch="$(uname -m 2>/dev/null || echo unknown)"
     say "DIAG_KERNEL uname=$krel pagesize=$pagesz arch=$arch"
+    # Who we are when insmod/rmmod is refused with EPERM (rc=18): a root without
+    # CAP_SYS_MODULE, modules_disabled, or a confining SELinux context. From upstream 88cdd59.
+    say "DIAG_PERM uid=$(id -u 2>/dev/null || echo ?) ctx=$(id -Z 2>/dev/null || echo ?)" \
+        "cap_eff=$(awk '/^CapEff:/ {print $2}' /proc/self/status 2>/dev/null || echo ?)" \
+        "nnp=$(awk '/^NoNewPrivs:/ {print $2}' /proc/self/status 2>/dev/null || echo ?)" \
+        "modules_disabled=$(cat /proc/sys/kernel/modules_disabled 2>/dev/null || echo ?)" \
+        "selinux=$(getenforce 2>/dev/null || echo ?)"
     ko_path="$BASE/$KO_QCA"
     if [ -f "$ko_path" ]; then
         ko_sz="$(wc -c < "$ko_path" 2>/dev/null | tr -d ' ')"
