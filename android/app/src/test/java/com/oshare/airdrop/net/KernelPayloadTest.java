@@ -269,6 +269,39 @@ public class KernelPayloadTest {
     }
 
     /**
+     * The OnePlus 15R, Ace 6T and realme Neo 8 report board canoe but are probably SM8845: they
+     * get compat packs by the board, and nothing on the chip row calls them SM8850.
+     */
+    @Test
+    public void anSm8845OnCanoeIsACompatCandidateAndIsNeverCalledSm8850() throws Exception {
+        java.io.File tsv = new java.io.File("build/kernelAssets/kernel/packs.tsv");
+        List<KernelPayload.Pack> p = KernelPayload.parse(new String(
+                java.nio.file.Files.readAllBytes(tsv.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+        String kmi6 = "6.12.69-android16-6-g5fd39602326e-ab16372235-4k";
+        List<KernelPayload.Pack> c = KernelPayload.candidates(p, "canoe", "", "SM8845", "CPH2769", kmi6, "5.2.1.144V");
+        // Compat + factory version first (modcheck then takes x9u-kmi6a17 on a 17 build).
+        assertEquals(Arrays.asList("x9u-kmi6", "x9u-kmi6a17"), ids(c).subList(0, 2));
+        for (KernelPayload.Pack q : c) {
+            assertEquals(q.id, KernelPayload.Tier.COMPAT, q.tierFor("CPH2769"));
+        }
+        assertEquals(KernelPayload.Support.COMPAT,
+                KernelPayload.support(p, "canoe", "", "SM8845", "PLR110", kmi6));
+        assertTrue(KernelPayload.autoloadPacks(c, "CPH2769", "", kmi6, "b").isEmpty());
+        // A different board with SM8845 is not ours.
+        assertEquals(KernelPayload.Support.OTHER_PLATFORM,
+                KernelPayload.support(p, "sun", "", "SM8845", "X", kmi6));
+        for (L10n.Lang lang : L10n.Lang.values()) {
+            L10n.setOverride(lang);
+            for (KernelPayload.Support s : new KernelPayload.Support[] {KernelPayload.Support.COMPAT,
+                    KernelPayload.Support.MISMATCH, KernelPayload.Support.NO_PACK_FOR_KERNEL}) {
+                String sub = KernelPayload.chipStatus(s, "SM8845 · canoe", kmi6).subtitle;
+                assertTrue(lang + " " + s + ": " + sub, sub.startsWith("SM8845 · canoe"));
+                assertFalse(lang + " " + s + ": " + sub, sub.contains("SM8850"));
+            }
+        }
+    }
+
+    /**
      * The boot autoload loads straight away only a pack verified on this model; any other pack,
      * named or compat, once it was installed by hand on this exact kernel and build.
      */

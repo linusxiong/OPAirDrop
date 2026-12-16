@@ -11,7 +11,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 一台还没有合用驱动包的 SM8850 手机，把维护者适配它要的东西自己报上来（GlitchTip），
+ * 一台还没有合用驱动包的 SM8850（或同为 {@code canoe} 平台）手机，把维护者适配它要的东西自己报上来（GlitchTip），
  * 免得再找机主要截图。
  *
  * <p># 什么时候报
@@ -23,7 +23,8 @@ import java.util.regex.Pattern;
  *       或者不用人按：启动时 root 已授权、我们的驱动没在内核里，就以 root 跑一次 {@code survey}
  *       （每个记账键只跑一次，{@link #checkFitAtStart}），没有候选的结论是 ok 就报。</li>
  * </ul>
- * 只报 SM8850 / canoe（{@link #inScope}）；别的芯片本来就不是这个分支的事，不报。没 root、
+ * 只报 SM8850 与平台名是 canoe 的手机（{@link #inScope}；一加 15R、Ace 6T、真我 Neo 8 也报 canoe，
+ * 多半是 SM8845，Wi-Fi 芯片相同）；别的芯片本来就不是这个分支的事，不报。事件标题写手机自己的 SoC。没 root、
  * 另一个驱动操作在跑、要求重启这些情况不走到这里（见 {@code CrashReporter.driverResult}）。
  *
  * <p># 报什么
@@ -186,7 +187,7 @@ public final class DeviceReport {
         return rc == 21 ? KIND_MISMATCH : rc == 22 ? KIND_NO_PACK : null;
     }
 
-    /** 只管 SM8850 / canoe。 */
+    /** 只管 SM8850 与 canoe 平台（后者也有 SM8845）。 */
     public static boolean inScope(Facts f) {
         String soc = f.soc == null ? "" : f.soc.trim().toUpperCase(Locale.US);
         String board = f.board == null ? "" : f.board.trim().toLowerCase(Locale.US);
@@ -266,6 +267,16 @@ public final class DeviceReport {
         SURVEY_GAVE_NO_TABLE.clear();
     }
 
+    /** 事件标题里的 SoC：手机自己的 {@code ro.soc.model}，读不到时平台名。 */
+    static String socOf(Facts f) {
+        String soc = f.soc == null ? "" : f.soc.trim();
+        if (!soc.isEmpty() && !"unknown".equalsIgnoreCase(soc)) {
+            return soc;
+        }
+        String board = f.board == null ? "" : f.board.trim();
+        return board.isEmpty() ? "unknown-SoC" : board;
+    }
+
     /** {@code survey} 输出里的接口表：从 {@code ABIDUMP 1 } 那行到 {@code ABIDUMP end} 那行（含）。 */
     static String abiTable(String survey) {
         if (survey == null) {
@@ -317,7 +328,7 @@ public final class DeviceReport {
         String kmi = kmi(f.kernel);
         boolean full = !table.isEmpty();
         CrashEvent e = CrashEvent.message("device-unsupported",
-                        "unsupported SM8850 phone: " + f.model + " " + kmi + " " + kind, nowMs, env)
+                        "unsupported " + socOf(f) + " phone: " + f.model + " " + kmi + " " + kind, nowMs, env)
                 .level("warning");
         e.tag("fault", "device-unsupported")
                 .tag("unsupported", kind)

@@ -436,6 +436,18 @@ public final class StackCheck {
         check("an SM8850 phone without a pack is not told it is unsupported hardware",
                 !noPack.subtitle().contains("目前仅支持"), noPack.subtitle());
         check("its notice names the kernel too", noPack.notice().contains("6.12-android16-6"), noPack.notice());
+        check("it names the phone's own SoC", noPack.subtitle().contains("SM8850"), noPack.subtitle());
+        // The OnePlus 15R / Ace 6T / realme Neo 8 report board canoe too, and are probably SM8845.
+        StackState.State sm8845 = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=22 stage=preflight detail=no driver pack for this phone:"
+                        + " board=canoe soc=SM8845 model=CPH2769"
+                        + " kernel=6.12.80-android16-7-g0-ab1-4k (packs: canoe x9u-kmi6a17 )",
+                "a1b2c3d4");
+        check("an SM8845 on canoe is told about its kernel, by its own SoC",
+                sm8845.subtitle().contains("SM8845") && sm8845.subtitle().contains("6.12-android16-7"),
+                sm8845.subtitle());
+        check("an SM8845 on canoe is never called SM8850",
+                !sm8845.subtitle().contains("SM8850") && !sm8845.notice().contains("SM8850"), sm8845.subtitle());
         StackState.State otherSoc = StackState.parse(
                 "stack failed boot=a1b2c3d4 rc=22 stage=preflight detail=no driver pack for this phone:"
                         + " board=sun soc=SM8750 model=PJZ110 kernel=6.6.66-android15-8-gabc-4k (packs: canoe )",

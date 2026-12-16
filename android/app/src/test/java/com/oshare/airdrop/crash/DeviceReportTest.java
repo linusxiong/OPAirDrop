@@ -127,6 +127,22 @@ public class DeviceReportTest {
         assertTrue(prefs.isEmpty());
     }
 
+    /** canoe but SM8845 (OnePlus 15R, Ace 6T, realme Neo 8): reported, under its own SoC. */
+    @Test
+    public void anSm8845OnCanoeIsReportedUnderItsOwnSoc() throws Exception {
+        DeviceReport.Facts f = findX9Ultra();
+        f.model = "CPH2769";
+        f.soc = "SM8845";
+        assertTrue(DeviceReport.inScope(f));
+        assertEquals(DeviceReport.Outcome.SENT_FULL, send(f, DeviceReport.KIND_NO_PACK, true, true, survey(sampleTable())));
+        String json = sent.get(0);
+        assertTrue(json, json.contains("unsupported SM8845 phone: CPH2769"));
+        assertFalse(json, json.contains("SM8850"));
+        assertTrue(json, json.contains("\"soc\":\"SM8845\""));
+        f.soc = "";
+        assertEquals("canoe", DeviceReport.socOf(f));
+    }
+
     @Test
     public void anotherSocIsNotReported() {
         DeviceReport.Facts f = findX9Ultra();

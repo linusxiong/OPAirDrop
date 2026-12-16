@@ -573,15 +573,16 @@ public final class StackState {
                             "현재 커널 버전은 지원되지 않습니다(KMI 불일치)");
                 }
                 case 22:
-                    if (noPackForPhone() && sm8850Detail(detail())) {
-                        // The right SoC; it is this kernel generation that has no pack yet.
+                    if (noPackForPhone() && canoeDetail(detail())) {
+                        // The packs' platform; it is this kernel generation that has no pack yet.
+                        // Named by the phone's own SoC: canoe is also SM8845, which is not SM8850.
                         return L10n.fmt(
-                                "这台骁龙 8 至尊版 Gen 5（SM8850）手机的内核（%s）还没有适配的驱动，暂不支持，Wi-Fi 没有被改动",
-                                "這台 Snapdragon 8 Elite Gen 5（SM8850）手機的核心（%s）尚無適配的驅動，暫不支援，Wi-Fi 未被更動",
-                                "No driver for this SM8850 phone's kernel (%s) yet; Wi-Fi was left untouched",
-                                "この SM8850 端末のカーネル（%s）に対応するドライバはまだありません。Wi-Fi は変更していません",
-                                "이 SM8850 휴대폰의 커널(%s)용 드라이버가 아직 없습니다. Wi-Fi는 변경하지 않았습니다",
-                                kernelInDetail(detail()));
+                                "这台手机（%s）的内核（%s）还没有适配的驱动，暂不支持，Wi-Fi 没有被改动",
+                                "這台手機（%s）的核心（%s）尚無適配的驅動，暫不支援，Wi-Fi 未被更動",
+                                "No driver yet for this %s phone's kernel (%s); Wi-Fi was left untouched",
+                                "この端末（%s）のカーネル（%s）に対応するドライバはまだありません。Wi-Fi は変更していません",
+                                "이 휴대폰(%s)의 커널(%s)용 드라이버가 아직 없습니다. Wi-Fi는 변경하지 않았습니다",
+                                socInDetail(detail()), kernelInDetail(detail()));
                     }
                     return L10n.fmt(
                             "%s，目前仅支持骁龙 8 至尊版 Gen 5（SM8850）+ WCN7851",
@@ -669,11 +670,25 @@ public final class StackState {
             }
         }
 
-        /** Whether an rc=22 detail names an SM8850 / canoe phone ({@code board=canoe}, {@code soc=SM8850…}). */
-        private static boolean sm8850Detail(String detail) {
+        /**
+         * Whether an rc=22 detail names a phone on the packs' platform ({@code board=canoe}, or
+         * {@code soc=SM8850…}). canoe is not only SM8850: the OnePlus 15R, Ace 6T and realme Neo 8
+         * report it too, and are probably SM8845.
+         */
+        private static boolean canoeDetail(String detail) {
             String board = extractDetailField(detail, "board").toLowerCase(java.util.Locale.ROOT);
             String soc = extractDetailField(detail, "soc").toUpperCase(java.util.Locale.ROOT);
             return "canoe".equals(board) || soc.startsWith("SM8850");
+        }
+
+        /** The phone's own SoC from a no-pack detail ({@code soc=}), else its board, else {@code ?}. */
+        private static String socInDetail(String detail) {
+            String soc = extractDetailField(detail, "soc");
+            if (!soc.isEmpty() && !"?".equals(soc)) {
+                return soc;
+            }
+            String board = extractDetailField(detail, "board");
+            return board.isEmpty() ? "?" : board;
         }
 
         /** The {@code kernel=} of a no-pack detail, short: {@code 6.12-android16-6}, else as written. */
@@ -685,7 +700,7 @@ public final class StackState {
         }
 
         private static String unsupportedHardwareNotice(String detail) {
-            if (detail != null && detail.startsWith("no driver pack for this phone") && sm8850Detail(detail)) {
+            if (detail != null && detail.startsWith("no driver pack for this phone") && canoeDetail(detail)) {
                 return L10n.fmt(
                         "这个系统的内核（%s）还没有适配的驱动",
                         "此系統的核心（%s）尚無適配的驅動",

@@ -73,6 +73,11 @@ public class BootModuleManagerTest {
                 "6.12.70-android16-6-g0-ab1-4k", BUILD, record));
         // Model unknown: nothing is verified, so the same rule.
         assertEquals("", runGuard(guard, "canoe", "SM8850", "", kmi5, BUILD, ""));
+        // canoe but SM8845 (a OnePlus 15R): the board matches, so it waits like any compat phone.
+        assertEquals(" op15-kmi6 op15-kmi6a17 t15-kmi6",
+                runGuardWait(guard, "canoe", "SM8845", "CPH2769", KMI6, BUILD, ""));
+        assertEquals("op15-kmi6a17", runGuard(guard, "canoe", "SM8845", "CPH2769", KMI6, BUILD,
+                KernelPayload.installLine("op15-kmi6a17", KMI6, BUILD)));
         // No pack for the kernel generation: no hit and nothing to wait for (the module disables itself).
         assertEquals("", runGuardWait(guard, "canoe", "SM8850", "PMA120", "6.12.80-android16-7", BUILD, ""));
     }
