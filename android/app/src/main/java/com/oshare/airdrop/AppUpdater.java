@@ -660,6 +660,20 @@ public final class AppUpdater {
     }
 
     private static void installOrRequestPermission(Activity host, Chrome chrome, File apkFile) {
+        // 只装同一个包的更新：包名不同的安装包会被系统当成另一个应用并排装上（1.0.6.3-sm8850
+        // 起本分支换了包名，旧版更新器就会这样）。两个包共用驱动与 awdld，不能同时跑。
+        android.content.pm.PackageInfo archive =
+                host.getPackageManager().getPackageArchiveInfo(apkFile.getPath(), 0);
+        if (archive == null || !host.getPackageName().equals(archive.packageName)) {
+            Log.w("OPAirDrop", "update| refused archive for " + (archive == null ? "?" : archive.packageName));
+            chrome.say(L10n.tr(
+                    "这个安装包不是本应用的更新，已取消安装",
+                    "這個安裝檔不是本應用的更新，已取消安裝",
+                    "This package is not an update for this app; install cancelled",
+                    "このパッケージは本アプリの更新ではないため、インストールを中止しました",
+                    "이 패키지는 이 앱의 업데이트가 아니어서 설치를 취소했습니다"));
+            return;
+        }
         if (host.getPackageManager().canRequestPackageInstalls()) {
             launchInstaller(host, apkFile);
             return;

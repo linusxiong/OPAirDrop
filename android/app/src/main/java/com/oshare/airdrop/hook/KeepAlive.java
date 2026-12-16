@@ -1044,7 +1044,7 @@ public final class KeepAlive {
         }
         if (SEND_ACTIVITY_SHORT.equals(cpn)
                 || SEND_ACTIVITY_FULL.equals(cpn)
-                || "com.oshare.airdrop.SendActivity".equals(cpn)) {
+                || (PKG.equals(pkg) && "com.oshare.airdrop.SendActivity".equals(cpn))) {
             return true;
         }
         return PKG.equals(pkg)

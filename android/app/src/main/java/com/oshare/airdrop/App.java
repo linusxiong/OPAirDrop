@@ -60,6 +60,8 @@ public final class App extends Application {
         Lsp.connect(this);
         // 若开启了开机自动加载模块模式，应用升级或冷启时后台比对载荷指纹并增量同步。
         com.oshare.airdrop.net.BootModuleManager.syncIfNeededAsync(this);
+        // 旧包名（1.0.6.2-sm8850 及以前）留下的开机模块：旧版卸载后它不会自清，这里收掉。
+        com.oshare.airdrop.net.BootModuleManager.cleanupLegacyModuleAsync(this);
     }
 
     @Override

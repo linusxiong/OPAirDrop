@@ -40,6 +40,42 @@
 //! It prints `TUN_READY name=... ll=...` once the tunnel has an address, and a status line
 //! every five seconds after that.
 
+/// The app's package name, as the stack script's `APP=` spells it (a unit test keeps the
+/// two equal). The SM8850 branch installs as its own package so it can sit beside upstream.
+const APP_PACKAGE: &str = "com.oshare.airdrop.sm8850";
+
+/// Whether a `/proc/<pid>/cmdline` is the app's main process: the package name exactly,
+/// NUL-terminated, so neither `…:service` processes nor a longer package name match.
+fn is_app_cmdline(cmdline: &[u8]) -> bool {
+    cmdline.len() > APP_PACKAGE.len()
+        && cmdline.starts_with(APP_PACKAGE.as_bytes())
+        && cmdline[APP_PACKAGE.len()] == 0
+}
+
+#[cfg(test)]
+mod app_identity_tests {
+    use super::{is_app_cmdline, APP_PACKAGE};
+
+    #[test]
+    fn matches_only_the_main_process_of_this_package() {
+        assert!(is_app_cmdline(b"com.oshare.airdrop.sm8850\0"));
+        assert!(!is_app_cmdline(b"com.oshare.airdrop.sm8850:remote\0"));
+        assert!(!is_app_cmdline(b"com.oshare.airdrop\0"));
+        assert!(!is_app_cmdline(b"com.oshare.airdrop.sm8850x\0"));
+        assert!(!is_app_cmdline(b""));
+    }
+
+    #[test]
+    fn agrees_with_the_stack_script() {
+        let script = include_str!("../../../../tools/awdl-stack.sh");
+        let app = script
+            .lines()
+            .find_map(|l| l.strip_prefix("APP="))
+            .expect("APP= in tools/awdl-stack.sh");
+        assert_eq!(app.trim(), APP_PACKAGE);
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn main() {
     device::run();
@@ -1565,7 +1601,7 @@ mod device {
             static APP_PID: AtomicU32 = AtomicU32::new(0);
             let is_app = |pid: &str| {
                 std::fs::read(format!("/proc/{pid}/cmdline"))
-                    .map(|c| c.starts_with(b"com.oshare.airdrop.sm8850\0"))
+                    .map(|c| crate::is_app_cmdline(&c))
                     .unwrap_or(false)
             };
             let cached = APP_PID.load(Ordering::Relaxed);

@@ -83,6 +83,9 @@ public final class HomePage {
     public View view() {
         LinearLayout body = chrome.pageBody();
 
+        if (oldForkInstalled()) {
+            body.addView(oldForkCard(), chrome.margins(6, 12));
+        }
         if (DriverSetup.driverUpdateAvailable(host)) {
             body.addView(driverUpdateCard(), chrome.margins(6, 12));
         }
@@ -102,6 +105,46 @@ public final class HomePage {
     }
 
     /** 覆盖升级后检测到内核仍运行旧版驱动时，在首页顶部给出轻量跳转提示，更新完成后自动消失。 */
+    /** 旧包名的本分支（1.0.6.2-sm8850 及以前，包名 com.oshare.airdrop、版本带 sm8850）是否还装着。 */
+    private boolean oldForkInstalled() {
+        try {
+            android.content.pm.PackageInfo old =
+                    host.getPackageManager().getPackageInfo("com.oshare.airdrop", 0);
+            return old.versionName != null && old.versionName.contains("sm8850");
+        } catch (android.content.pm.PackageManager.NameNotFoundException absent) {
+            return false;
+        }
+    }
+
+    /**
+     * 旧版还装着时的提示：两个包共用 awdld、awdltun0 与驱动，不能同时运行。点一下打开旧版的
+     * 系统应用详情页，人在那里点卸载（不需要额外权限）。上游原版的版本号不带 sm8850，不提示。
+     */
+    private View oldForkCard() {
+        LinearLayout card = chrome.rowCard();
+        TextView pill = chrome.statusPill(L10n.tr("去卸载", "去解除安裝", "Uninstall", "削除", "삭제"), S.orange);
+        LinearLayout row = chrome.featureRow(
+                IconView.PHONE,
+                L10n.tr("检测到旧版 OPAirDrop（SM8850）", "偵測到舊版 OPAirDrop（SM8850）", "Old OPAirDrop (SM8850) installed",
+                        "旧版 OPAirDrop（SM8850）を検出", "이전 OPAirDrop (SM8850) 감지됨"),
+                L10n.tr(
+                        "新旧两个版本不能同时运行，请卸载旧版",
+                        "新舊兩個版本不能同時執行，請解除安裝舊版",
+                        "The two versions can't run together; please uninstall the old one",
+                        "新旧 2 つは同時に動作できません。旧版を削除してください",
+                        "두 버전은 함께 실행할 수 없습니다. 이전 버전을 삭제하세요"),
+                pill);
+        chrome.addRow(card, row, chrome.rowHeight());
+        chrome.setRowAction(row, true, Scheme.CORNERS_ALL, () -> {
+            try {
+                host.startActivity(new android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:com.oshare.airdrop")));
+            } catch (android.content.ActivityNotFoundException ignored) {
+            }
+        });
+        return card;
+    }
+
     private View driverUpdateCard() {
         LinearLayout card = chrome.rowCard();
         TextView pill = chrome.statusPill(L10n.tr("去更新", "去更新", "Update", "更新", "업데이트"), S.accent);
@@ -777,7 +820,14 @@ public final class HomePage {
         } else {
             pill = L10n.tr("未连接", "未連線", "Inactive", "未接続", "미연결");
             pillColor = S.gray;
-            subtitle = L10n.tr("未检测到 LSPosed 框架，或模块尚未启用", "未偵測到 LSPosed 框架，或模組尚未啟用", "LSPosed framework not detected or module disabled", "LSPosed 未検出、またはモジュールが無効です", "LSPosed 프레임워크가 감지되지 않았거나 모듈이 꺼져 있습니다");
+            // LSPosed 只在本应用进程启动时把服务交过来：模块是在应用已经开着时才启用的，
+            // 不重开应用就永远检测不到（2026-12-15 实测）。提示里直接说要做什么。
+            subtitle = L10n.tr(
+                    "未检测到。启用模块后请重新打开本应用，作用域含系统框架时需重启手机",
+                    "未偵測到。啟用模組後請重新開啟本應用，作用域含系統框架時需重新啟動手機",
+                    "Not detected. After enabling the module, reopen this app; restart the phone if the scope includes System Framework",
+                    "未検出。モジュール有効化後にアプリを開き直し、スコープにシステムフレームワークを含む場合は端末を再起動してください",
+                    "감지되지 않음. 모듈을 켠 뒤 앱을 다시 열고, 범위에 시스템 프레임워크가 있으면 휴대폰을 재시작하세요");
         }
 
         TextView lspStatus = chrome.statusLabel(pill, pillColor);

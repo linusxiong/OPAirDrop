@@ -524,13 +524,62 @@ public final class BootModuleManager {
         return null;
     }
 
+    /** 上游与本分支旧版（1.0.6.2-sm8850 及以前）共用的开机模块目录。 */
+    static final String LEGACY_MODULE_DIR = "/data/adb/modules/opairdrop_boot";
+    /** 上游与本分支旧版的包名。 */
+    static final String LEGACY_PACKAGE = "com.oshare.airdrop";
+
+    /**
+     * 清理旧包名留下的开机模块。
+     *
+     * <p>旧版模块的 service.sh 用 {@code /data/app/*}{@code /*$PKG*} 判断宿主还在不在，新包名
+     * {@code com.oshare.airdrop.sm8850} 的安装目录正好匹配它：旧版卸载后，那个模块不会自清，
+     * 每次开机继续装旧驱动，和本应用的模块抢。这里只删「确实属于 com.oshare.airdrop、而这个包
+     * 已经不在」的那一个；旧包还装着（可能是上游原版）就不碰。一次 su，后台执行。
+     */
+    public static void cleanupLegacyModuleAsync(Context context) {
+        Context app = context.getApplicationContext();
+        RootInfo.Snapshot root = RootInfo.get();
+        if (!root.checked) {
+            // 冷启动时 root 往往还没探测完（实测 App.onCreate 里 granted 仍是 false，清理被跳过）：
+            // 挂到同一轮探测上，结果出来再决定。
+            RootInfo.probe(app, () -> {
+                if (RootInfo.get().granted) {
+                    runLegacyCleanup();
+                }
+            });
+            return;
+        }
+        if (root.granted) {
+            runLegacyCleanup();
+        }
+    }
+
+    private static void runLegacyCleanup() {
+        com.oshare.airdrop.AppExecutors.io().execute(() -> {
+            String cmd = "OLD=" + quote(LEGACY_MODULE_DIR) + "\n"
+                    + "[ -d \"$OLD\" ] || { echo NONE; exit 0; }\n"
+                    + "grep -qE \"^PKG='?" + LEGACY_PACKAGE.replace(".", "\\\\.") + "'?$\" \"$OLD/service.sh\" 2>/dev/null"
+                    + " || { echo FOREIGN; exit 0; }\n"
+                    + "if [ -n \"$(pm path " + LEGACY_PACKAGE + " 2>/dev/null)\" ]; then echo OLD_APP_PRESENT; exit 0; fi\n"
+                    + "touch \"$OLD/disable\"; rm -rf \"$OLD\" && echo REMOVED\n";
+            Su.Result r = Su.sh(cmd, 8_000L);
+            String out = r == null ? "" : String.valueOf(r.output).trim();
+            if (out.contains("REMOVED")) {
+                Log.i(TAG, "boot-module| removed the old-package module " + LEGACY_MODULE_DIR);
+            } else if (out.contains("OLD_APP_PRESENT")) {
+                Log.i(TAG, "boot-module| " + LEGACY_MODULE_DIR + " kept: " + LEGACY_PACKAGE + " is still installed");
+            }
+        });
+    }
+
     public static void removeModule() {
         Su.sh("rm -rf " + quote(MODULE_DIR), 5_000L);
     }
 
     private static String buildModuleProp() {
         return "id=" + MODULE_ID + "\n"
-                + "name=OPAirDrop Boot Driver\n"
+                + "name=OPAirDrop SM8850 Boot Driver\n"
                 + "version=v" + BuildConfig.VERSION_NAME + "\n"
                 + "versionCode=" + BuildConfig.VERSION_CODE + "\n"
                 + "author=いいの\n"
@@ -585,7 +634,8 @@ public final class BootModuleManager {
                 + "# 1. 若宿主 App 已被卸载，自禁并清理，避免驱动模块残留。\n"
                 + "if [ ! -d \"/data/user_de/0/$PKG\" ] && [ ! -d \"/data/data/$PKG\" ]; then\n"
                 + "  FOUND_APP=0\n"
-                + "  for d in /data/app/*/*\"$PKG\"* /data/app/*\"$PKG\"*; do\n"
+                + "  # 精确匹配「包名-」：较长的包名（如 com.oshare.airdrop.sm8850）不能冒充较短的。\n"
+                + "  for d in /data/app/*/\"$PKG\"-* /data/app/\"$PKG\"-*; do\n"
                 + "    [ -d \"$d\" ] && FOUND_APP=1 && break\n"
                 + "  done\n"
                 + "  if [ \"$FOUND_APP\" = 0 ]; then\n"

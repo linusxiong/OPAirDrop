@@ -290,6 +290,8 @@
          （设备上装着 APatch，副标题却显示「已获得 root 授权」）。
          只声明用到的包，不申请 QUERY_ALL_PACKAGES。 -->
     <queries>
+        <!-- 旧包名的本分支（1.0.6.2-sm8850 及以前）：首页提示卸载它。 -->
+        <package android:name="com.oshare.airdrop" />
         <package android:name="me.weishu.kernelsu" />
         <package android:name="com.rifsxd.ksunext" />
         <package android:name="me.bmax.apatch" />
