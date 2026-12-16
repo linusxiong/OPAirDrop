@@ -168,16 +168,26 @@ public class KernelPayloadTest {
         // ...and on 144V firmware, canoe first.
         assertEquals("canoe", KernelPayload.candidates(p, "canoe", "", "SM8850", "PLZ110", kmi5, "5.2.1.144V").get(0).id);
         assertEquals("canoe", KernelPayload.candidates(p, "canoe", "", "SM8850", "CPH2765", kmi5, "5.2.1.144V").get(0).id);
-        // A OnePlus 15 on ColorOS 17 (144V): x9u-kmi6a17 before op15-kmi6a17.
+        // A OnePlus 15 on ColorOS 17 (144V): x9u-kmi6a17 before its own 137C pack.
         List<String> op15 = ids(KernelPayload.candidates(p, "canoe", "", "SM8850", "CPH2747", kmi6, "5.2.1.144V"));
         assertEquals("x9u-kmi6a17", op15.get(0));
-        assertTrue(op15.toString(), op15.indexOf("x9u-kmi6a17") < op15.indexOf("op15-kmi6a17"));
-        // The 15 on 16.0.10.601 (137C): its own packs first.
-        assertEquals(Arrays.asList("op15-kmi6", "op15-kmi6a17"), ids(KernelPayload.candidates(
-                p, "canoe", "", "SM8850", "PLK110", kmi6, "5.2.1.137C")).subList(0, 2));
+        assertTrue(op15.toString(), op15.indexOf("x9u-kmi6a17") < op15.indexOf("op15-kmi6"));
+        // The 15 on 16.0.10.601 (137C): its own pack first.
+        assertEquals("op15-kmi6", KernelPayload.candidates(p, "canoe", "", "SM8850", "PLK110", kmi6, "5.2.1.137C").get(0).id);
+        // A tablet on a 144V 16.x build: x9u-kmi6 (the tablets' kernel tree, 144V) before the
+        // tablets' own 140W pack; on a 140W build, pad-kmi6.
+        assertEquals("x9u-kmi6", KernelPayload.candidates(p, "canoe", "", "SM8850", "OPD2513",
+                "6.12.58-android16-6-gb191ae497114-4k", "5.2.1.144V").get(0).id);
+        assertEquals("pad-kmi6", KernelPayload.candidates(p, "canoe", "", "SM8850", "OPD2511",
+                "6.12.58-android16-6-gb191ae497114-4k", "5.2.1.140W").get(0).id);
+        // The two a17 packs that could never be chosen are gone.
+        assertFalse(ids(p).contains("op15-kmi6a17"));
+        assertFalse(ids(p).contains("pad-kmi6a17"));
+        assertEquals(7, p.size());
         // Every known SM8850 model is named by x9u-kmi6a17; only canoe is tested, on the 15T.
         for (String model : new String[] {"PLK110", "CPH2745", "CPH2747", "CPH2749", "PLZ110", "PLP110",
-                "PLP120", "CPH2765", "PMA110", "PMA120", "CPH2841", "OPD2511", "OPD2513", "OPD2514"}) {
+                "PLP120", "CPH2765", "PMA110", "PMA120", "CPH2841", "OPD2511", "OPD2513", "OPD2514",
+                "RMX5200", "RMX5210"}) {
             KernelPayload.Pack x = p.stream().filter(q -> q.id.equals("x9u-kmi6a17")).findFirst().get();
             assertTrue(model, x.namesModel(model));
         }
@@ -296,6 +306,12 @@ public class KernelPayloadTest {
         assertFalse(KernelPayload.autoloadAllowed(compat, "PMA120",
                 KernelPayload.installLine("canoe", kmi6, build), kmi6, build));
         assertFalse(KernelPayload.autoloadAllowed(new ArrayList<>(), "PLZ110", record, kmi6, build));
+        // The packs whose modules the boot payload carries: exactly the ones allowed at boot.
+        assertEquals(Arrays.asList("op15-kmi6a17"), ids(KernelPayload.autoloadPacks(compat, "PMA120", record, kmi6, build)));
+        assertTrue(KernelPayload.autoloadPacks(compat, "PMA120", "", kmi6, build).isEmpty());
+        assertEquals(Arrays.asList("canoe"), ids(KernelPayload.autoloadPacks(t15k5, "PLZ110", "", kmi5, build)));
+        assertEquals(Arrays.asList("canoe", "op15-kmi5"), ids(KernelPayload.autoloadPacks(t15k5, "PLZ110",
+                KernelPayload.installLine("op15-kmi5", kmi5, build), kmi5, build)));
         assertTrue(p.get(0).verifiedFor("PLZ110"));
         assertFalse(p.get(4).verifiedFor("PLZ110"));
         assertFalse(p.get(0).verifiedFor(""));

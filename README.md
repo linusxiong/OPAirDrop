@@ -33,13 +33,15 @@
 | OPPO Find N6 | PLP110 / PLP120 / CPH2765 | ColorOS 17 | `x9u-kmi6a17` | 🧪 未实测 |
 | OPPO Find X9 Ultra | PMA110 / PMA120 / CPH2841 | 16.0.8 ～ 16.0.10 | `x9u-kmi6` | 🧪 未实测 |
 | OPPO Find X9 Ultra | PMA110 / PMA120 / CPH2841 | ColorOS 17 | `x9u-kmi6a17` | 🧪 未实测 |
-| OPPO Pad 5 Pro、一加 Pad 3 Pro、一加 Pad 4 | OPD2511 / OPD2513 / OPD2514 | 16.x | `pad-kmi6` | 🧪 未实测 |
-| OPPO Pad 5 Pro、一加 Pad 3 Pro、一加 Pad 4 | OPD2511 / OPD2513 / OPD2514 | ColorOS / OxygenOS 17 | `x9u-kmi6a17` | 🧪 未实测 |
-| 真我（realme）SM8850 机型 | 例如 RMX5200 / RMX5210 | 17.x（第 6 代内核） | `x9u-kmi6a17`（兼容包） | 🧪 未实测 |
+| OPPO Pad 5 Pro、一加 Pad 3 Pro、一加 Pad 4 | OPD2511 或 OPD2512 / OPD2513 / OPD2514 | 16.x（原厂驱动 144V） | `x9u-kmi6` | 🧪 未实测；Pad 5 Pro 没有存档固件，未离线核对 |
+| OPPO Pad 5 Pro、一加 Pad 3 Pro、一加 Pad 4 | OPD2511 或 OPD2512 / OPD2513 / OPD2514 | 16.x（原厂驱动 140W） | `pad-kmi6` | 🧪 未实测，存档里还没有这样的固件 |
+| OPPO Pad 5 Pro、一加 Pad 3 Pro、一加 Pad 4 | OPD2511 或 OPD2512 / OPD2513 / OPD2514 | ColorOS / OxygenOS 17 | `x9u-kmi6a17` | 🧪 未实测 |
+| 真我 GT8 Pro | RMX5200 / RMX5210 | 16.x | `op15-kmi5`（RMX5210 的 16.0.9.404 是 `op15-kmi6`） | 🧪 未实测 |
+| 真我 GT8 Pro | RMX5200 / RMX5210 | 17.x | `x9u-kmi6a17` | 🧪 未实测 |
 
 「驱动包」一列是 App 按存档的原厂固件离线核对出来的结果（[docs/DRIVER-PACKS.md](docs/DRIVER-PACKS.md)「现有固件的离线核对」）：装之前 App 还会在你的手机上再比对一次，对不上就不装。表里没有的系统版本，只要是同一代内核，App 也会照同样的规则去挑。专用驱动包有了实测就把对应一行改成 ✅。
 
-OPPO Find X9 和 Find X9 Pro 用的是联发科芯片，不是 SM8850，用不了。
+OPPO Find X9 和 Find X9 Pro 用的是联发科芯片，不是 SM8850，用不了。一加 15R（CPH2769）、一加 Ace 6T（PLR110）、真我 Neo 8（RMX8899）的平台名也是 `canoe`、Wi-Fi 芯片相同，但多半是骁龙 8 Gen 5（SM8845），不是 SM8850：它们能当兼容包试（装前比对、开机自动加载要先手动装成功一次、有崩溃守卫），属于没测过的额外情况，不在表里。
 
 只有标 ✅ 的组合在真机上测过，其余都是 🧪 未实测。
 

@@ -5,7 +5,7 @@
   "match": {
     "board": ["canoe"],
     "soc_model": ["SM8850"],
-    "model": ["PLK110", "CPH2745", "CPH2747", "CPH2749"],
+    "model": ["PLK110", "CPH2745", "CPH2747", "CPH2749", "RMX5200", "RMX5210"],
     "kernel": "6.12.*-android16-6*",
     "wifi_pci": "17cb:110e"
   },

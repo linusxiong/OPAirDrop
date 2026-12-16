@@ -140,6 +140,7 @@ AWDL_IF=wonder0
 # (AWDL_STACK_LIB=1) may point them at fixtures.
 if [ "${AWDL_STACK_LIB:-}" != 1 ]; then
     PROC_MODULES= PROC_KALLSYMS= STOCK_KO_DIRS= MODCHECK_REF_DIRS= SYS_PCI= BOOT_ID_FILE=
+    SYS_MODULE= BOOT_MODULE_PAYLOAD=
 fi
 PROC_MODULES=${PROC_MODULES:-/proc/modules}
 PROC_KALLSYMS=${PROC_KALLSYMS:-/proc/kallsyms}
@@ -147,6 +148,7 @@ STOCK_KO_DIRS=${STOCK_KO_DIRS:-/vendor/lib/modules /vendor_dlkm/lib/modules /sys
 MODCHECK_REF_DIRS=${MODCHECK_REF_DIRS:-/vendor_dlkm/lib/modules /vendor/lib/modules /system_dlkm/lib/modules /odm/lib/modules}
 SYS_PCI=${SYS_PCI:-/sys/bus/pci/devices}
 BOOT_ID_FILE=${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
+SYS_MODULE=${SYS_MODULE:-/sys/module}
 
 # PHY class for the AWDL data frames.
 #
@@ -531,10 +533,10 @@ boot_short() { boot_id 2>/dev/null | cut -d- -f1 | grep . || echo unknown; }
 loaded() { grep -q "^$1 " "$PROC_MODULES"; }
 # Ours vs the factory one: both are called `wonder`, only ours has `virtual_name`.
 # On sun there is no factory wonder, so this is the same as `loaded wonder`.
-our_wonder_loaded() { loaded wonder && [ -e /sys/module/wonder/parameters/virtual_name ]; }
-stock_wonder_loaded() { loaded wonder && [ ! -e /sys/module/wonder/parameters/virtual_name ]; }
+our_wonder_loaded() { loaded wonder && [ -e "$SYS_MODULE/wonder/parameters/virtual_name" ]; }
+stock_wonder_loaded() { loaded wonder && [ ! -e "$SYS_MODULE/wonder/parameters/virtual_name" ]; }
 # Ours carries the passthru_* parameters; the factory qca has none.
-our_qca_loaded() { loaded qca_cld3_peach_v2 && [ -e /sys/module/qca_cld3_peach_v2/parameters/passthru_fwtype ]; }
+our_qca_loaded() { loaded qca_cld3_peach_v2 && [ -e "$SYS_MODULE/qca_cld3_peach_v2/parameters/passthru_fwtype" ]; }
 same_boot() { [ -r "$1" ] && [ "$(cat "$1" 2>/dev/null)" = "$(boot_id)" ]; }
 mark() { boot_id > "$STATE/$1"; }
 say() { echo "$*"; }
@@ -651,6 +653,8 @@ locked() {
 APP=com.oshare.airdrop.sm8850
 APP_CLASSES=com.oshare.airdrop
 BOOT_MODULE_ID=opairdrop_sm8850_boot
+# The boot module's payload: its service.sh runs this script with BASE set to it.
+BOOT_MODULE_PAYLOAD=${BOOT_MODULE_PAYLOAD:-/data/adb/modules/$BOOT_MODULE_ID/payload}
 app_dir() { echo "/data/data/$APP/files"; }
 app_uid() { stat -c %u "/data/data/$APP" 2>/dev/null; }
 ctl_req() { echo "$(app_dir)/radio-share"; }
@@ -983,14 +987,18 @@ preflight_check() {
             say "PREFLIGHT_WARN no active Wi-Fi PCIe endpoint (pci=${_pci_list}; Wi-Fi may be off); proceeding"
         fi
     fi
-    for _ko in $KO_PROVIDER $KO_QCA $KO_MAC $KO_WONDER; do
-        if [ ! -s "$BASE/$_ko" ]; then
-            PREFLIGHT_RC=20
-            PREFLIGHT_DETAIL="missing kernel module: $_ko"
-            say "PREFLIGHT_FAILED rc=20 $PREFLIGHT_DETAIL"
-            return 20
-        fi
-    done
+    # At boot the payload carries only the packs the autoload may load, so a missing module
+    # there is a choice, not a broken install: select_pack_by_abi skips that pack.
+    if ! boot_autoload; then
+        for _ko in $KO_PROVIDER $KO_QCA $KO_MAC $KO_WONDER; do
+            if [ ! -s "$BASE/$_ko" ]; then
+                PREFLIGHT_RC=20
+                PREFLIGHT_DETAIL="missing kernel module: $_ko"
+                say "PREFLIGHT_FAILED rc=20 $PREFLIGHT_DETAIL"
+                return 20
+            fi
+        done
+    fi
     _kver=$(uname -r 2>/dev/null || true)
     _vm=$(grep -ao 'vermagic=[^ ]*' "$BASE/$KO_WONDER" 2>/dev/null | head -n 1 | sed 's/^vermagic=//')
     if [ -n "$_kver" ] && [ -n "$_vm" ] && [ "$_kver" != "$_vm" ]; then
@@ -1122,7 +1130,7 @@ loaded_qca_variant() {
 # The boot autoload (the boot module's service.sh, or the app's job after BOOT_COMPLETED)
 # rather than a person pressing install.
 boot_autoload() {
-    [ "${BOOT_AUTOLOAD:-}" = 1 ] || [ "$STATE" = "/data/adb/modules/$BOOT_MODULE_ID/payload/state" ]
+    [ "${BOOT_AUTOLOAD:-}" = 1 ] || [ "$STATE" = "$BOOT_MODULE_PAYLOAD/state" ]
 }
 
 # Whether this phone's model is in the pack's `devices.verified`: tested on a real phone
@@ -1177,13 +1185,56 @@ publish_app_file() {
 record_install() {
     _ri_line=$(install_line "$PACK_ID")
     printf '%s\n' "$_ri_line" > "$STATE/manual-install" 2>/dev/null || true
-    _ri_mod="/data/adb/modules/$BOOT_MODULE_ID/payload"
+    _ri_mod=$BOOT_MODULE_PAYLOAD
     if [ "$STATE" != "$_ri_mod/state" ] && [ -d "$_ri_mod" ]; then
         mkdir -p "$_ri_mod/state" 2>/dev/null \
             && printf '%s\n' "$_ri_line" > "$_ri_mod/state/manual-install" 2>/dev/null || true
     fi
     publish_app_file manual-install "$_ri_line"
     say "INSTALL_RECORDED $PACK_ID kernel=$PACK_HOST_KERNEL"
+    sync_boot_payload
+}
+
+# The boot module's payload holds only the modules of the packs the boot autoload may load:
+# a candidate tested on this model (`devices.verified`) or the one in the manual-install
+# record ($PACK_ID right after record_install). BootModuleManager writes the same set when
+# it deploys the module; this keeps it right after a manual install changed the record.
+# Copied from this run's BASE (the app's directory, which keeps every candidate).
+sync_boot_payload() {
+    _sp=$BOOT_MODULE_PAYLOAD
+    [ -d "$_sp" ] && [ "$BASE" != "$_sp" ] || return 0
+    _sp_keep=
+    for _sp_env in "$_sp"/pack-*.env; do
+        [ -f "$_sp_env" ] && pack_matches "$_sp_env" || continue
+        _sp_id=$(basename "$_sp_env" .env); _sp_id=${_sp_id#pack-}
+        if [ "$_sp_id" = "$PACK_ID" ] || pack_verified_for_model "$_sp_env"; then
+            # shellcheck disable=SC1090
+            _sp_keep="$_sp_keep $( . "$_sp_env"; echo "$PACK_KO_PROVIDER $PACK_KO_QCA $PACK_KO_MAC $PACK_KO_WONDER" )"
+        fi
+    done
+    for _sp_f in "$_sp"/*.ko; do
+        [ -f "$_sp_f" ] || continue
+        case " $_sp_keep " in *" ${_sp_f##*/} "*) ;; *) rm -f "$_sp_f" ;; esac
+    done
+    for _sp_ko in $_sp_keep; do
+        [ -s "$BASE/$_sp_ko" ] || continue
+        cmp -s "$BASE/$_sp_ko" "$_sp/$_sp_ko" 2>/dev/null && continue
+        cp -f "$BASE/$_sp_ko" "$_sp/$_sp_ko.new" 2>/dev/null && chmod 0644 "$_sp/$_sp_ko.new" \
+            && mv -f "$_sp/$_sp_ko.new" "$_sp/$_sp_ko" || rm -f "$_sp/$_sp_ko.new"
+    done
+    say "BOOT_PAYLOAD modules:${_sp_keep:- none}"
+}
+
+# Whether every module of a pack ($1 = env) is in this run's BASE.
+pack_modules_present() {
+    (
+        # shellcheck disable=SC1090
+        . "$1" || exit 1
+        for _ko in $PACK_KO_PROVIDER $PACK_KO_QCA $PACK_KO_MAC $PACK_KO_WONDER; do
+            [ -s "$BASE/$_ko" ] || exit 1
+        done
+        exit 0
+    )
 }
 
 # ---------------------------------------------------------------------------
@@ -1224,7 +1275,7 @@ record_install() {
 CRASH_HOLD_S=240
 CRASH_STRIKES_MAX=2
 crash_dir() {
-    _cdm="/data/adb/modules/$BOOT_MODULE_ID/payload"
+    _cdm=$BOOT_MODULE_PAYLOAD
     if [ -d "$_cdm" ]; then
         mkdir -p "$_cdm/state" 2>/dev/null
         echo "$_cdm/state"
@@ -1368,6 +1419,13 @@ select_pack_by_abi() {
             _sel_wait="${_sel_wait:+$_sel_wait }$_id"
             continue
         fi
+        # The boot module's payload carries only the packs it may load (sync_boot_payload);
+        # one whose modules are not there is not a candidate at boot, and not a fault.
+        if boot_autoload && ! pack_modules_present "$_env"; then
+            say "PACK_ABI $_id autoload skipped: its modules are not in this payload"
+            _sel_wait="${_sel_wait:+$_sel_wait }$_id"
+            continue
+        fi
         if [ "$_tier" = compat ]; then
             _why=$(compat_refusal "$_env")
             if [ -n "$_why" ]; then
@@ -1445,7 +1503,7 @@ select_pack_by_abi() {
     elif [ -n "$_sel_wait" ]; then
         # Not a failure: the boot autoload leaves these to a person. No receipt (cmd_boot).
         PREFLIGHT_RC=25
-        PREFLIGHT_DETAIL="autoload pending: $_sel_wait not verified on this model and not yet installed by hand on this kernel and system build"
+        PREFLIGHT_DETAIL="autoload pending: $_sel_wait (untested on this model and not installed by hand on this kernel and system build, or its modules are not in the boot payload)"
     else
         return 0
     fi
@@ -3292,7 +3350,7 @@ cmd_boot() {
     # (recording markers under `/data/adb/modules/opairdrop_boot/payload/state`), adopt
     # those markers into the current `$STATE` so the post-unlock app boot takes the fast
     # already-swapped path instead of misidentifying live modules as LEGACY_STACK_DETECTED.
-    _mod_state="/data/adb/modules/$BOOT_MODULE_ID/payload/state"
+    _mod_state="$BOOT_MODULE_PAYLOAD/state"
     if ! same_boot "$STATE/stack-boot" && [ "$STATE" != "$_mod_state" ] \
         && same_boot "$_mod_state/stack-boot"; then
         for _mf in stack-boot mac-swapped qca-swapped provider-added stock-wonder-removed stock-mac-path stock-qca-path stock-wonder-path stack-ko-sha wifi-before pack-chosen; do

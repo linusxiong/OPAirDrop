@@ -5,7 +5,7 @@
   "match": {
     "board": ["canoe"],
     "soc_model": ["SM8850"],
-    "model": ["OPD2511", "OPD2513", "OPD2514"],
+    "model": ["OPD2511", "OPD2512", "OPD2513", "OPD2514"],
     "kernel": "6.12.*-android16-6*",
     "wifi_pci": "17cb:110e"
   },

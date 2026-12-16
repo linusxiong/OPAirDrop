@@ -133,6 +133,68 @@ public class BootModuleManagerTest {
         return sh == null || sh.isEmpty() ? "sh" : sh;
     }
 
+    /**
+     * Deploying over a 1.0.7.1 module: its payload has every candidate, including a pack this
+     * APK no longer carries (op15-kmi6a17). Afterwards it holds the new userspace and envs and
+     * only the modules of the pack the boot autoload may load; a later sync with nothing
+     * loadable empties the modules and keeps the rest.
+     */
+    @Test
+    public void theBootPayloadKeepsOnlyTheModulesOfLoadablePacks() throws Exception {
+        File root = Files.createTempDirectory("opairdrop-payload").toFile();
+        File mod = new File(root, "mod");
+        File pay = new File(mod, "payload");
+        File src = new File(root, "src");
+        assertTrue(pay.mkdirs() && src.mkdirs() && new File(src, "state").mkdirs());
+        for (String f : new String[] {"SHA256SUMS", "awdl-stack.sh", "pack-op15-kmi6.env", "pack-op15-kmi6a17.env",
+                "qca_cld3_peach_v2.op15-kmi6.ko", "wonder.op15-kmi6.ko",
+                "qca_cld3_peach_v2.op15-kmi6a17.ko", "wonder.op15-kmi6a17.ko"}) {
+            Files.write(new File(pay, f).toPath(), "old".getBytes(StandardCharsets.UTF_8));
+        }
+        for (String f : new String[] {"SHA256SUMS", "awdl-stack.sh", "awdld", "pack-symbols.txt",
+                "pack-op15-kmi6.env", "pack-x9u-kmi6a17.env",
+                "qca_cld3_peach_v2.op15-kmi6.ko", "wonder.op15-kmi6.ko",
+                "qca_cld3_peach_v2.x9u-kmi6a17.ko", "wonder.x9u-kmi6a17.ko"}) {
+            Files.write(new File(src, f).toPath(), ("new " + f).getBytes(StandardCharsets.UTF_8));
+        }
+        Files.write(new File(src, "state/manual-install").toPath(), "pack=x9u-kmi6a17 kernel=k build=b\n"
+                .getBytes(StandardCharsets.UTF_8));
+        try {
+            String script = BootModuleManager.moduleSyncScript(mod.getPath(), pay.getPath(), src.getPath(),
+                    "id=test", "#!/system/bin/sh", java.util.Arrays.asList(
+                            "qca_cld3_peach_v2.x9u-kmi6a17.ko", "wonder.x9u-kmi6a17.ko"));
+            assertEquals("MODULE_OK", sh(script));
+            assertEquals("[SHA256SUMS, awdl-stack.sh, awdld, pack-op15-kmi6.env, pack-symbols.txt,"
+                            + " pack-x9u-kmi6a17.env, qca_cld3_peach_v2.x9u-kmi6a17.ko, state, wonder.x9u-kmi6a17.ko]",
+                    new java.util.TreeSet<>(java.util.Arrays.asList(pay.list())).toString());
+            assertEquals("new wonder.x9u-kmi6a17.ko", read(new File(pay, "wonder.x9u-kmi6a17.ko")));
+            assertEquals("pack=x9u-kmi6a17 kernel=k build=b", read(new File(pay, "state/manual-install")).trim());
+            assertTrue(new File(mod, "service.sh").isFile());
+            // Same manifest, nothing loadable any more: the modules go, the rest stays.
+            assertEquals("MODULE_OK", sh(BootModuleManager.moduleSyncScript(mod.getPath(), pay.getPath(),
+                    src.getPath(), "id=test", "#!/system/bin/sh", java.util.Collections.<String>emptyList())));
+            for (String f : pay.list()) {
+                assertFalse(f, f.endsWith(".ko"));
+            }
+            assertTrue(new File(pay, "awdl-stack.sh").isFile() && new File(pay, "pack-x9u-kmi6a17.env").isFile());
+        } finally {
+            try (java.util.stream.Stream<java.nio.file.Path> walk = Files.walk(root.toPath())) {
+                walk.sorted(java.util.Comparator.reverseOrder()).map(java.nio.file.Path::toFile).forEach(File::delete);
+            }
+        }
+    }
+
+    private static String sh(String script) throws Exception {
+        Process p = new ProcessBuilder(shell(), "-c", script).redirectErrorStream(true).start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        p.waitFor();
+        return out.trim();
+    }
+
+    private static String read(File f) throws Exception {
+        return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+    }
+
     @Test
     public void wifiChipCheckAcceptsPciOrPeachNodeWithStockKo() {
         assertTrue(BootModuleManager.isSupportedWifiChip(true, false, false));

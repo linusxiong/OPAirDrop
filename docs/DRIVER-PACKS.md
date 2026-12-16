@@ -1,6 +1,6 @@
 # 驱动包（driver packs）：一个 APK 适配多种机型
 
-> **本分支（SM8850 版）只带 SM8850（`canoe` 平台）的包**：发布的 APK 只适用于 SM8850，SM8750 请用上游原版。现有 9 个包，覆盖一加 15、15T，OPPO Find N6、Find X9 Ultra，OPPO Pad 5 Pro、一加 Pad 3 Pro、Pad 4，见下表；只有 `canoe` 在一加 15T 上实机验证过。`sun` 包在本分支里已经删除，下文提到它只是为了说明机制。
+> **本分支（SM8850 版）只带 SM8850（`canoe` 平台）的包**：发布的 APK 只适用于 SM8850，SM8750 请用上游原版。现有 7 个包，覆盖一加 15、15T，OPPO Find N6、Find X9 Ultra，OPPO Pad 5 Pro、一加 Pad 3 Pro、Pad 4，以及真我 GT8 Pro 的 17，见下表；只有 `canoe` 在一加 15T 上实机验证过。`sun` 包在本分支里已经删除，下文提到它只是为了说明机制。
 
 ## 为什么要有驱动包
 
@@ -38,13 +38,13 @@ kernel/packs/<id>/
 | --- | --- | --- | --- | --- | --- | --- |
 | `canoe` | 一加 15T（PLZ110）、OPPO Find N6（PLP110 / PLP120 / CPH2765） | `6.12.*-android16-5*` | 5.2.1.144V | provider、qca、wonder | 一加 15T | 见 [`kernel/packs/canoe/README.md`](../kernel/packs/canoe/README.md)；N6 未实测 |
 | `n6-kmi5` | OPPO Find N6、一加 15T | `6.12.*-android16-5*` | 5.2.1.140W | provider、qca、wonder | — | N6 公开源码；也给 15T 的 140W 老系统（16.0.5.70x） |
-| `op15-kmi5` | 一加 15（PLK110 / CPH2745 / CPH2747 / CPH2749） | `6.12.*-android16-5*` | 5.2.1.137C | provider、qca、wonder | — | 按官方源码编译 |
-| `op15-kmi6` | 一加 15 | `6.12.*-android16-6*` | 5.2.1.137C | qca、wonder | — | 一加 15 的 16.0.10.601 |
-| `op15-kmi6a17` | 一加 15 | `6.12.*-android16-6*` | 5.2.1.137C | qca、wonder | — | 改一个 cfg80211 CRC，见 [`kernel/packs/op15-kmi6/README.md`](../kernel/packs/op15-kmi6/README.md) |
-| `x9u-kmi6` | OPPO Find X9 Ultra（PMA110 / PMA120 / CPH2841）、一加 15T | `6.12.*-android16-6*` | 5.2.1.144V | qca、wonder | — | Find X9 Ultra 公开源码，见 [`kernel/packs/x9u-kmi6/README.md`](../kernel/packs/x9u-kmi6/README.md) |
-| `x9u-kmi6a17` | 已知的全部 SM8850 机型（一加 15、15T，Find N6、Find X9 Ultra，三款平板） | `6.12.*-android16-6*` | 5.2.1.144V | qca、wonder | — | ColorOS / OxygenOS 17 的 144V 驱动（改一个 cfg80211 CRC） |
-| `pad-kmi6` | OPPO Pad 5 Pro（OPD2511）、一加 Pad 3 Pro（OPD2513）、一加 Pad 4（OPD2514） | `6.12.*-android16-6*` | 5.2.1.140W | provider、qca、wonder | — | 平板公开源码，见 [`kernel/packs/pad-kmi6/README.md`](../kernel/packs/pad-kmi6/README.md) |
-| `pad-kmi6a17` | 同上 | `6.12.*-android16-6*` | 5.2.1.140W | provider、qca、wonder | — | 改一个 cfg80211 CRC |
+| `op15-kmi5` | 一加 15（PLK110 / CPH2745 / CPH2747 / CPH2749）、真我 GT8 Pro（RMX5200 / RMX5210） | `6.12.*-android16-5*` | 5.2.1.137C | provider、qca、wonder | — | 按官方源码编译 |
+| `op15-kmi6` | 一加 15、真我 GT8 Pro | `6.12.*-android16-6*` | 5.2.1.137C | qca、wonder | — | 一加 15 的 16.0.10.601、真我 GT8 Pro 的 16.0.9.404 |
+| `x9u-kmi6` | OPPO Find X9 Ultra（PMA110 / PMA120 / CPH2841）、一加 15T、三款平板（OPD2511 / OPD2512 / OPD2513 / OPD2514） | `6.12.*-android16-6*` | 5.2.1.144V | qca、wonder | — | Find X9 Ultra 公开源码（平板的内核源码树相同），见 [`kernel/packs/x9u-kmi6/README.md`](../kernel/packs/x9u-kmi6/README.md) |
+| `x9u-kmi6a17` | 已知的全部 SM8850 机型（一加 15、15T，Find N6、Find X9 Ultra，三款平板，真我 GT8 Pro） | `6.12.*-android16-6*` | 5.2.1.144V | qca、wonder | — | ColorOS / OxygenOS 17 的 144V 驱动，改一个 cfg80211 CRC，见 [`kernel/packs/x9u-kmi6a17/README.md`](../kernel/packs/x9u-kmi6a17/README.md) |
+| `pad-kmi6` | OPPO Pad 5 Pro（OPD2511 / OPD2512）、一加 Pad 3 Pro（OPD2513）、一加 Pad 4（OPD2514） | `6.12.*-android16-6*` | 5.2.1.140W | provider、qca、wonder | — | 平板公开源码，给 140W 的平板系统，见 [`kernel/packs/pad-kmi6/README.md`](../kernel/packs/pad-kmi6/README.md) |
+
+以前还有 `op15-kmi6a17` 与 `pad-kmi6a17`（137C / 140W 的 qca 改同一个 CRC）。离线核对里所有 Android 17 固件都是同一个 ABI 类、原厂驱动都是 144V，`x9u-kmi6a17` 对得上并且总排在它们前面，它们永远不会被选中，所以删掉了；CRC 的来龙去脉留在 `x9u-kmi6a17` 的 README。从 1.0.7.1 升级时，若本次开机加载的还是被删的包：`state/pack-chosen` 指向不存在的包会被忽略，已加载模块的指纹不属于任何现有的包，下次安装先换回原厂驱动再重新挑包；`stop` 按模块名卸载、按原厂文件装回，不需要被删的包的文件；开机模块 payload 里它的模块与 env 在下次部署时清掉。
 
 除 `canoe` 在一加 15T 上之外，所有组合都**没有实机验证**；它们的开机自动加载都要先手动装成功一次。
 
@@ -126,7 +126,7 @@ App（`KernelPayload.candidates`）、脚本（`matching_packs`）和开机守�
 3. 每一档里，`driver_version` 与本机原厂 qca 的 qcacld 版本相同的在前。于是有四组：本机包 + 同版本、其余本机包、兼容包 + 同版本、其余兼容包。原厂版本由脚本在预检时从原厂 `qca_cld3_peach_v2.ko` 文件里读（`factory_driver_version`，只读文件、不需要模块已加载）；读不到，或 App 侧（App 读不了 `/vendor_dlkm`），就按 id；
 4. 每一组内按 id。
 
-例：140W 系统（15T 的 16.0.5.70x）上 `n6-kmi5` 排在 `canoe` 前，144V 系统上反过来；ColorOS 17 的一加 15（144V）上 `x9u-kmi6a17` 排在 `op15-kmi6a17` 前。开机自动加载的规则不受顺序影响。
+例：140W 系统（15T 的 16.0.5.70x）上 `n6-kmi5` 排在 `canoe` 前，144V 系统上反过来；ColorOS 17 的一加 15（144V）上 `x9u-kmi6a17` 排在 `op15-kmi6` 前；144V 的平板 16.x 上 `x9u-kmi6` 排在 140W 的 `pad-kmi6` 前。开机自动加载的规则不受顺序影响。
 
 ### 兼容包
 
@@ -145,7 +145,8 @@ App（`KernelPayload.candidates`）、脚本（`matching_packs`）和开机守�
 - 手动安装（首页、功能页、或打开接收时自动装）装成功、AWDL 接口起来以后，脚本的 `record_install` 写一行 `pack=<id> kernel=<uname -r> build=<fingerprint>`：写进本次的 `state/manual-install`、开机模块的 `payload/state/manual-install`（模块已存在时；App 部署或重新部署模块时也会从自己的 state 拷过去），以及 App 能读的 `files/manual-install`；
 - 开机模块的 `service.sh`：命中的包里有本机型实测过的、或者那一行与本机此刻一字不差的，照常加载；否则在 `boot.log` 写 `autoload pending: …; nothing loaded` 后什么都不做地退出——不自禁，手动装成功后下次开机就能加载；
 - 没有 Root 模块管理器时的兜底（解锁后的 `BootDriverJob`）用同一条规则（`KernelPayload.autoloadAllowedForDevice`），并以 `BOOT_AUTOLOAD=1` 调脚本；
-- 脚本自己在开机路径（`BOOT_AUTOLOAD=1` 或 `BASE` 在开机模块目录里）也再查一遍：没实测过又没手动装成功过的包不会被选中；只剩这种包时以 `rc=25`（`autoload pending:`）退出，不写回执。
+- 脚本自己在开机路径（`BOOT_AUTOLOAD=1` 或 `BASE` 在开机模块目录里）也再查一遍：没实测过又没手动装成功过的包不会被选中；只剩这种包时以 `rc=25`（`autoload pending:`）退出，不写回执；
+- 开机模块的 payload 只放开机能加载的那（几）个包的模块——本机型实测过的，和手动安装记录里的那个（`BootModuleManager.moduleSyncScript` 部署时按 `KernelPayload.autoloadPacks` 放；手动安装改了记录后，脚本的 `sync_boot_payload` 当场换上）。App 自己的目录照旧放全部候选。开机时模块不在 payload 里的包直接跳过，日志写 `autoload skipped: its modules are not in this payload`，不算故障；预检也不再因为第一个候选的模块不在而报 `rc=20`。
 
 系统 OTA 之后内核或 fingerprint 变了，那一行就不再匹配，开机时又什么都不做，直到再手动装成功一次。功能页「开机自动加载驱动」那一行此时写「等一次手动安装」。
 
@@ -182,35 +183,46 @@ tools/check-stock-builds.py --builds /path/to/stock-modules --markdown
 
 **看不到的**：固件镜像里没有 `/proc/kallsyms`，所以离线时任何原厂模块都没导入、也没导出的符号只算「无法核对」，不会被判「缺失」；手机上完整的 kallsyms 仍可能因此拒绝（16.0.5.701 的 cnss2 Wonder 钩子就是这样），`provider_needed` 也只能按「有没有原厂 wonder.ko」判断。已加载的模块是按 `modules.load` 估的。也没有真的加载：结构体布局、kCFI、固件接口、内核 `insmod` 时的检查都看不到（手机上的 modcheck 同样看不到）。「开机自动加载」一列按没有手动安装记录算（只看 `devices.verified`）。
 
-2026-12-16 对 102 个固件（dash 与 mksh 跑出的结果逐字相同）汇总如下。每个固件都有包可装；除真我外，选中的都是本机包：
+2026-12-16 对存档的全部 130 个固件（dash 与 mksh 跑出的结果逐字相同）汇总如下。每个固件都有包可装，选中的包都与原厂驱动同一个 qcacld 版本：
 
 | 设备 | 型号 | 系统版本 | 内核 | 原厂 qcacld | 原厂 wonder | 选中的包 | 开机自动加载 | 固件数 |
 |---|---|---|---|---|---|---|---|---|
-| 一加 15 | CPH2745 / CPH2747 / CPH2749 / PLK110 | 16.0.0.208 ～ 16.0.5.703 | `6.12-android16-5` | 5.2.1.137C | 无 | `op15-kmi5`（本机包） | 手动装成功一次后 | 24 |
+| 一加 15 | CPH2745 / CPH2747 / CPH2749 / PLK110 | 16.0.0.208 ～ 16.0.5.703 | `6.12-android16-5` | 5.2.1.137C | 无 | `op15-kmi5`（本机包） | 手动装成功一次后 | 25 |
 | 一加 15 | CPH2745 / CPH2747 / PLK110 | 16.0.7.201 ～ 16.0.10.502 | `6.12-android16-5` | 5.2.1.137C | 有 | `op15-kmi5`（本机包） | 手动装成功一次后 | 14 |
 | 一加 15 | CPH2745 / CPH2747 | 16.0.10.601 | `6.12-android16-6` | 5.2.1.137C | 有 | `op15-kmi6`（本机包） | 手动装成功一次后 | 2 |
 | 一加 15 | CPH2745 / CPH2747 / PLK110 | 17.0.0.102 ～ 17.0.2.301 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（本机包） | 手动装成功一次后 | 10 |
 | OPPO Find N6 | CPH2765 / PLP110 / PLP120 | 16.0.10.500 | `6.12-android16-5` | 5.2.1.144V | 有 | `canoe`（本机包） | 手动装成功一次后 | 3 |
 | OPPO Find N6 | CPH2765 / PLP110 / PLP120 | 17.0.0.101 ～ 17.0.2.301 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（本机包） | 手动装成功一次后 | 9 |
+| 一加 15R | CPH2769 | 17.0.0.106 ～ 17.0.2.300 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（兼容包） | 手动装成功一次后 | 3 |
 | OPPO Find X9 Ultra | CPH2841 / PMA110 / PMA120 | 16.0.8.304 ～ 16.0.10.500 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6`（本机包） | 手动装成功一次后 | 5 |
 | OPPO Find X9 Ultra | CPH2841 / PMA110 / PMA120 | 17.0.0.101 ～ 17.0.2.300 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（本机包） | 手动装成功一次后 | 11 |
-| 一加 Pad 3 Pro | OPD2513 | 16.0.9.402 ～ 16.0.10.500 | `6.12-android16-6` | 5.2.1.144V | 有 | `pad-kmi6`（本机包） ⚠️ | 手动装成功一次后 | 2 |
+| 一加 Pad 3 Pro | OPD2513 | 16.0.9.402 ～ 16.0.10.500 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6`（本机包） | 手动装成功一次后 | 2 |
 | 一加 Pad 3 Pro | OPD2513 | 17.0.0.105 ～ 17.0.2.300 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（本机包） | 手动装成功一次后 | 3 |
-| 一加 Pad 4 | OPD2514 | 16.0.7.220 ～ 16.0.9.401 | `6.12-android16-6` | 5.2.1.144V | 有 | `pad-kmi6`（本机包） ⚠️ | 手动装成功一次后 | 3 |
+| 一加 Pad 4 | OPD2514 | 16.0.7.220 ～ 16.0.10.501 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6`（本机包） | 手动装成功一次后 | 4 |
 | 一加 Pad 4 | OPD2514 | 17.0.0.101 ～ 17.0.1.200 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（本机包） | 手动装成功一次后 | 2 |
+| 一加 Ace 6T | PLR110 | 16.0.10.500 | `6.12-android16-5` | 5.2.1.144V | 有 | `canoe`（兼容包） | 手动装成功一次后 | 1 |
+| 一加 Ace 6T | PLR110 | 17.0.0.101 ～ 17.0.2.300 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（兼容包） | 手动装成功一次后 | 3 |
 | 一加 15T | PLZ110 | 16.0.7.200 ～ 16.0.10.500 | `6.12-android16-5` | 5.2.1.144V | 有 | `canoe`（本机包） | 直接加载 | 5 |
 | 一加 15T | PLZ110 | 16.0.5.701 ～ 16.0.5.703 | `6.12-android16-5` | 5.2.1.140W | 无 | `n6-kmi5`（本机包） | 手动装成功一次后 | 2 |
 | 一加 15T | PLZ110 | 17.0.0.106 ～ 17.0.2.301 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（本机包） | 手动装成功一次后 | 4 |
-| 真我（realme） | RMX5200 | 17.0.0.106 ～ 17.0.1.201 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（兼容包） | 手动装成功一次后 | 2 |
-| 真我（realme） | RMX5210 | 17.0.1.202 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（兼容包） | 手动装成功一次后 | 1 |
+| 真我 GT8 Pro | RMX5200 / RMX5210 | 16.0.0.295 ～ 16.0.5.704 | `6.12-android16-5` | 5.2.1.137C | 无 | `op15-kmi5`（本机包） | 手动装成功一次后 | 8 |
+| 真我 GT8 Pro | RMX5200 / RMX5210 | 16.0.7.205 ～ 16.0.9.402 | `6.12-android16-5` | 5.2.1.137C | 有 | `op15-kmi5`（本机包） | 手动装成功一次后 | 5 |
+| 真我 GT8 Pro | RMX5200 / RMX5210 | 17.0.0.105 ～ 17.0.1.202 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（本机包） | 手动装成功一次后 | 4 |
+| 真我 GT8 Pro | RMX5210 | 16.0.9.404 | `6.12-android16-6` | 5.2.1.137C | 有 | `op15-kmi6`（本机包） | 手动装成功一次后 | 1 |
+| 真我 Neo 8 | RMX8899 | 16.0.9.410 ～ 16.0.10.500 | `6.12-android16-5` | 5.2.1.144V | 有 | `canoe`（兼容包） | 手动装成功一次后 | 2 |
+| 真我 Neo 8 | RMX8899 | 17.0.0.106 ～ 17.0.1.200 | `6.12-android16-6` | 5.2.1.144V | 有 | `x9u-kmi6a17`（兼容包） | 手动装成功一次后 | 2 |
 
-⚠️ 一加 Pad 3 Pro / Pad 4 的 16.x 系统：原厂 qcacld 是 **144V**，选中的 `pad-kmi6` 却是 **140W**（平板公开源码的 wlan 就是 Find N6 的 140W）；同时 144V 的 `x9u-kmi6`（平板的内核源码树与 Find X9 Ultra 相同）也对得上，但它没写平板机型，是兼容包，按「本机包在前」排在后面。这是规则本身的结果，不是选错；要让平板 16.x 优先用 144V 驱动，需要在 `x9u-kmi6` 的 `match.model` 里加上平板机型。真我（RMX5200、RMX5210）的 ColorOS 17 用 `x9u-kmi6a17` 当兼容包。OPPO Pad 5 Pro（OPD2511）还没有存档固件。
+- **与收集者自己的核对一致。** 存档目录自带的 `check-packs.sh`（另一套实现：Python 直接读 `abi.json.gz`）对同样 7 个包给出的结论，与本工具里每个固件、每个候选包的 modcheck 结论逐一相同：455 个（固件 × 内核匹配的包）组合里 171 个合用、284 个不合用，没有一处不同；它额外用原厂模块的导出 CRC 做的更严格的核对，在这 171 个合用组合里也没有发现不同。
+- 一加 Pad 3 Pro / Pad 4 的 16.x 原厂驱动是 144V，`x9u-kmi6`（平板的内核源码树与 Find X9 Ultra 相同）写了平板机型，排在 140W 的 `pad-kmi6` 前；`pad-kmi6` 只留给 140W 的平板系统，存档里还没有这样的固件。**OPPO Pad 5 Pro 没有核对过**：拿不到它的固件；公开源码写的是 OPD2511，OPPO 规格页写的是 OPD2512，两个都写进了平板所在的包。
+- 删掉 `op15-kmi6a17` 与 `pad-kmi6a17` 之前，带着它们对当时的 127 个固件跑过一遍：两个包一次都没被选中。
+- 真我 GT8 Pro（RMX5200 / RMX5210）的 16.x 与一加 15 同一类（第 5 代内核 137C；RMX5210 的 16.0.9.404 是第 6 代 137C），按 CRC 与 `op15-kmi5` / `op15-kmi6` 对得上，这两个包与 `x9u-kmi6a17` 都写了这两个机型。
+- **没测过的额外情况：平台名同为 `canoe` 的一加 15R（CPH2769）、一加 Ace 6T（PLR110）、真我 Neo 8（RMX8899）。** 它们多半是骁龙 8 Gen 5（SM8845），不是 SM8850（收集者没有核实），Wi-Fi 芯片与 ABI 类相同。挑包只看平台与内核，所以它们会拿到兼容包，上表就是结果；这与别的兼容包一样受 modcheck、「先手动装成功一次」和崩溃守卫的约束。没有写进任何包的 `match.model`；App 里芯片一行显示它们自己的 SoC，任何文字都不会把它们叫作 SM8850，上报的事件标题也写它们自己的 SoC。
 
 ## 没有合用包的手机：自动上报与离线核对
 
 为了不再找机主要截图，没有合用包的 SM8850 手机会通过崩溃报告（GlitchTip）自己报上来（`crash/DeviceReport.java`）：
 
-- **什么时候**：都不用人按安装——启动时 App 自己的候选检查就是空的（`no-pack`）；或者有候选，而 root 已经授权过、我们的驱动没在内核里、这个（ROM 版本号 + App 版本 + 随包的包）还没比对过时，启动后在后台以 root 跑一次 `survey`，没有一个候选的结论是 `ok`（`mismatch`）。比对过就记下，同一个组合不再跑；它的结论也用在首页「芯片」那一行（「不适配」），开关关着时也比对，只是不发。此外安装时预检 `rc=22`（没有合用的包）、`rc=21`（有候选但接口都对不上或无法确认）也报。只报 SM8850 / canoe；没 root、另一个驱动操作在跑、要求重启的情况不报；
+- **什么时候**：都不用人按安装——启动时 App 自己的候选检查就是空的（`no-pack`）；或者有候选，而 root 已经授权过、我们的驱动没在内核里、这个（ROM 版本号 + App 版本 + 随包的包）还没比对过时，启动后在后台以 root 跑一次 `survey`，没有一个候选的结论是 `ok`（`mismatch`）。比对过就记下，同一个组合不再跑；它的结论也用在首页「芯片」那一行（「不适配」），开关关着时也比对，只是不发。此外安装时预检 `rc=22`（没有合用的包）、`rc=21`（有候选但接口都对不上或无法确认）也报。只报 SM8850 与平台名是 `canoe` 的手机（后者包括多半是 SM8845 的一加 15R、Ace 6T、真我 Neo 8，事件标题写它们自己的 SoC）；没 root、另一个驱动操作在跑、要求重启的情况不报；
 - **报什么**：不要 root 的基本字段（机型、ROM 版本号、Android 版本、`uname -r`、SoC 与平台、随包的包和本机候选）；Root 已经授权过时再加 `awdl-stack.sh survey` 的结果：Wi-Fi 的 PCI id、已加载的原厂 qca 模块、它的 qcacld 版本与 vermagic、原厂 `wonder.ko` 在不在、cnss2 是否导出 `cnss_set_vendor_wonder_priv_data`、每个包的比对结论（`modcheck --list` 列出所有对不上与缺失的符号），以及**接口表**；
 - **接口表**：`awdld abidump --names pack-symbols.txt`，随包所有模块导入的每个符号，在手机已加载的原厂模块里是什么 CRC（或 `conflict`、`present`、`absent`、`unknown`）。约 665 个符号、19 KB，首行带版本、末行带行数与 CRC-32，截断或被改动一眼就能看出来；事件里按 8 KB 切成 `abi_table_1…N` 几个附加字段，不截断。没有 Root 时写 `abi_table=missing`，以后有了 Root 会再补一条完整的；
 - **限流与隐私**：同一个（ROM 版本号 + App 版本 + 随包的包集合）最多一条基本、一条完整报告，只有服务器收下才记为已发；照旧受每天上限约束。设置里的「崩溃报告」关掉时什么都不采、不发。不带序列号、IMEI、MAC、SSID、账号、设备名、对端名、文件名，也不带运行日志；全部过 `Scrub`。归组按「机型 + KMI 代数 + 种类（no-pack / mismatch）」，ROM 版本号与内核是标签。

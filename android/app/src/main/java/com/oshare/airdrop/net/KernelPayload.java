@@ -477,6 +477,40 @@ public final class KernelPayload {
         return false;
     }
 
+    /**
+     * 开机自动加载可以加载的那几个包（{@link #autoloadAllowed} 的逐包版本），按候选顺序：开机模块的
+     * payload 只放它们的模块。
+     */
+    static List<Pack> autoloadPacks(List<Pack> candidates, String model, String recordLine,
+            String uname, String build) {
+        List<Pack> out = new ArrayList<>();
+        for (Pack p : candidates) {
+            if (p.verifiedFor(model) || installRecorded(recordLine, p.id, uname, build)) {
+                out.add(p);
+            }
+        }
+        return out;
+    }
+
+    /** 本机的 {@link #autoloadPacks}；不调用 {@code su}。 */
+    public static List<Pack> autoloadPacksForDevice(Context context) {
+        return autoloadPacks(candidatesForDevice(context), Build.MODEL, installRecord(context),
+                System.getProperty("os.version", ""), buildId());
+    }
+
+    /** 脚本 {@code record_install} 给 App 留的那一行（{@code files/manual-install}）；没有为空串。 */
+    private static String installRecord(Context context) {
+        java.io.File f = new java.io.File(context.getFilesDir(), "manual-install");
+        if (!f.isFile()) {
+            return "";
+        }
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            return readAll(in).trim();
+        } catch (IOException ignored) {
+            return "";
+        }
+    }
+
     /** 候选里有没有在本机型上实测过的包（没有时开机自动加载要等一次手动安装）。 */
     static boolean anyVerified(List<Pack> candidates, String model) {
         for (Pack p : candidates) {
@@ -489,17 +523,7 @@ public final class KernelPayload {
 
     /** 本机的 {@link #autoloadAllowed}；读 App 私有目录里脚本留的 {@code manual-install}，不调用 {@code su}。 */
     public static boolean autoloadAllowedForDevice(Context context) {
-        String record = "";
-        java.io.File f = new java.io.File(context.getFilesDir(), "manual-install");
-        if (f.isFile()) {
-            try (InputStream in = new java.io.FileInputStream(f)) {
-                record = readAll(in).trim();
-            } catch (IOException ignored) {
-                record = "";
-            }
-        }
-        return autoloadAllowed(candidatesForDevice(context), Build.MODEL, record,
-                System.getProperty("os.version", ""), buildId());
+        return !autoloadPacksForDevice(context).isEmpty();
     }
 
     /** 与脚本 {@code install_line}、开机模块守卫同一写法。 */

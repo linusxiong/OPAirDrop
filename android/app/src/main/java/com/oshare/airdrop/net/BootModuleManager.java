@@ -772,12 +772,40 @@ public final class BootModuleManager {
         }
         String moduleProp = buildModuleProp();
         String serviceSh = buildServiceScript(app.getPackageName(), KernelPayload.bundled(app));
-        String srcDir = local.getAbsolutePath();
-        String cmd =
-                "set -e\n"
-                + "MOD=" + quote(MODULE_DIR) + "\n"
-                + "PAY=" + quote(PAYLOAD_DIR) + "\n"
-                + "SRC=" + quote(srcDir) + "\n"
+        // Only the modules of the pack(s) the boot autoload may load: a candidate tested on
+        // this model, or the one a manual install recorded. The app's own directory keeps
+        // every candidate; the payload is not a second copy of all of them.
+        java.util.Set<String> keep = new java.util.LinkedHashSet<>();
+        for (KernelPayload.Pack p : KernelPayload.autoloadPacksForDevice(app)) {
+            keep.addAll(p.modules());
+        }
+        Log.i(TAG, "boot-module| payload modules: " + (keep.isEmpty() ? "none (waiting for a manual install)" : keep));
+        String cmd = moduleSyncScript(MODULE_DIR, PAYLOAD_DIR, local.getAbsolutePath(), moduleProp, serviceSh, keep);
+        Su.Result r = Su.sh(cmd, 25_000L);
+        if (!r.ok() || !r.output.contains("MODULE_OK")) {
+            return r.output.isEmpty() ? ("exit=" + r.exit) : r.firstLine();
+        }
+        return null;
+    }
+
+    /**
+     * The root shell that (re)deploys the boot module: module.prop and service.sh always; the
+     * userspace files and every pack's env when the payload manifest changed; and the kernel
+     * modules reconciled with {@code keep} every time -- anything else in the payload goes
+     * (including the modules of a pack a newer APK no longer carries), and what is missing or
+     * different is copied from {@code src}. The manual-install record comes along too.
+     */
+    static String moduleSyncScript(String mod, String pay, String src, String moduleProp, String serviceSh,
+            java.util.Collection<String> keep) {
+        StringBuilder keepWords = new StringBuilder();
+        for (String k : keep) {
+            keepWords.append(' ').append(shellWord(k));
+        }
+        return "set -e\n"
+                + "MOD=" + quote(mod) + "\n"
+                + "PAY=" + quote(pay) + "\n"
+                + "SRC=" + quote(src) + "\n"
+                + "KEEP='" + keepWords + " '\n"
                 + "mkdir -p \"$PAY\"\n"
                 + "rm -f \"$MOD/disable\" \"$MOD/remove\"\n"
                 + "cat <<'OP_MODPROP_EOF' > \"$MOD/module.prop\"\n"
@@ -789,33 +817,35 @@ public final class BootModuleManager {
                 + "chmod 0644 \"$MOD/module.prop\"\n"
                 + "chmod 0755 \"$MOD/service.sh\"\n"
                 + "NEED_COPY=1\n"
-                + "if [ -f \"$SRC/SHA256SUMS\" ] && [ -f \"$PAY/SHA256SUMS\" ] && cmp -s \"$SRC/SHA256SUMS\" \"$PAY/SHA256SUMS\"; then\n"
-                + "  if [ -f \"$PAY/awdl-stack.sh\" ] && ls \"$PAY\"/*.ko >/dev/null 2>&1; then\n"
-                + "    NEED_COPY=0\n"
-                + "  fi\n"
+                + "if [ -f \"$SRC/SHA256SUMS\" ] && [ -f \"$PAY/SHA256SUMS\" ] && cmp -s \"$SRC/SHA256SUMS\" \"$PAY/SHA256SUMS\" \\\n"
+                + "    && [ -f \"$PAY/awdl-stack.sh\" ]; then\n"
+                + "  NEED_COPY=0\n"
                 + "fi\n"
                 + "if [ \"$NEED_COPY\" = 1 ]; then\n"
-                + "  rm -f \"$PAY\"/*.ko \"$PAY\"/pack-*.env 2>/dev/null || true\n"
-                + "  for f in awdl-stack.sh awdld wonder-ven SHA256SUMS packs.tsv; do\n"
-                + "    [ -f \"$SRC/$f\" ] && cp -f \"$SRC/$f\" \"$PAY/$f\"\n"
+                + "  rm -f \"$PAY\"/pack-*.env 2>/dev/null || true\n"
+                + "  for f in awdl-stack.sh awdld wonder-ven SHA256SUMS packs.tsv pack-symbols.txt; do\n"
+                + "    if [ -f \"$SRC/$f\" ]; then cp -f \"$SRC/$f\" \"$PAY/$f\"; fi\n"
                 + "  done\n"
-                + "  for f in \"$SRC\"/*.ko \"$SRC\"/pack-*.env; do\n"
-                + "    [ -f \"$f\" ] && cp -f \"$f\" \"$PAY/${f##*/}\"\n"
+                + "  for f in \"$SRC\"/pack-*.env; do\n"
+                + "    if [ -f \"$f\" ]; then cp -f \"$f\" \"$PAY/${f##*/}\"; fi\n"
                 + "  done\n"
                 + "  chmod 0755 \"$PAY/awdl-stack.sh\" \"$PAY/awdld\" \"$PAY/wonder-ven\" 2>/dev/null || true\n"
-                + "  chmod 0644 \"$PAY\"/*.ko \"$PAY/SHA256SUMS\" 2>/dev/null || true\n"
+                + "  chmod 0644 \"$PAY/SHA256SUMS\" 2>/dev/null || true\n"
                 + "fi\n"
+                + "for f in \"$PAY\"/*.ko; do\n"
+                + "  [ -f \"$f\" ] || continue\n"
+                + "  case \"$KEEP\" in *\" ${f##*/} \"*) ;; *) rm -f \"$f\" ;; esac\n"
+                + "done\n"
+                + "for k in $KEEP; do\n"
+                + "  [ -f \"$SRC/$k\" ] || continue\n"
+                + "  if ! cmp -s \"$SRC/$k\" \"$PAY/$k\" 2>/dev/null; then cp -f \"$SRC/$k\" \"$PAY/$k\"; chmod 0644 \"$PAY/$k\"; fi\n"
+                + "done\n"
                 // 手动装成功过的记录（脚本 record_install 写在 App 的 state 里）：模块是后来才开的、
                 // 或关掉又开（模块目录整个删过）时，从这里带过去。
                 + "if [ -f \"$SRC/state/manual-install\" ]; then\n"
                 + "  mkdir -p \"$PAY/state\" && cp -f \"$SRC/state/manual-install\" \"$PAY/state/manual-install\" || true\n"
                 + "fi\n"
                 + "echo MODULE_OK\n";
-        Su.Result r = Su.sh(cmd, 25_000L);
-        if (!r.ok() || !r.output.contains("MODULE_OK")) {
-            return r.output.isEmpty() ? ("exit=" + r.exit) : r.firstLine();
-        }
-        return null;
     }
 
     /** 上游与本分支旧版（1.0.6.2-sm8850 及以前）共用的开机模块目录。 */

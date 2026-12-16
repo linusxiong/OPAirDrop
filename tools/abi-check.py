@@ -8,10 +8,10 @@ that table back -- from a GlitchTip/Sentry event JSON, where it is split over th
 `abi_table_1`, `abi_table_2`, ..., or from a raw dump -- and gives each pack under
 `kernel/packs` the verdict `awdld modcheck` would give it on that phone:
 
-    pack op15-kmi6: fail
-      wonder.ko differ cfg80211_rx_mgmt_ext want=1a2b3c4d have=5e6f7a8b
-    pack op15-kmi6a17: ok
-    fits: op15-kmi6a17
+    pack x9u-kmi6: fail
+      qca_cld3_peach_v2.ko differ cfg80211_inform_bss_frame_data want=a8c56d7b have=bc699095
+    pack x9u-kmi6a17: ok
+    fits: x9u-kmi6a17
 
 The rules are modcheck's (crates/awdl/src/modcheck.rs), with every module of the pack
 passed as `--provides`, as `pack_modcheck` in tools/awdl-stack.sh does:

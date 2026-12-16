@@ -196,6 +196,116 @@ public class AwdlStackScriptTest {
         assertTrue(mixed, mixed.startsWith("rc=21 ") && mixed.contains("driver interface mismatch: t15"));
     }
 
+    // ------------------------------------------------------------------ the boot module's payload
+
+    /** At boot, a pack whose modules are not in the payload is skipped with a reason, never a fault. */
+    @Test
+    public void theBootPayloadOnlyOffersThePacksWhoseModulesItCarries() throws Exception {
+        pciWcn7851();
+        pack("t15", "PMA120", "6.12.*-android16-6*", "", "canoe", "SM8850", "PMA120");
+        pack("op15", "PLK110", "6.12.*-android16-6*", "");
+        fakeAwdld();
+        modcheck("t15", 0, "MODCHECK summary ok kallsyms=complete");
+        modcheck("op15", 0, "MODCHECK summary ok kallsyms=complete");
+        // The payload carries op15 (as if a manual install of it were recorded) but not t15,
+        // whose modules the first-match preflight checks used to demand: no rc=20.
+        new File(base, "qca_cld3_peach_v2.t15.ko").delete();
+        new File(base, "wonder.t15.ko").delete();
+        String pending = sh("BOOT_AUTOLOAD=1; preflight_check; r=$?; echo \"rc=$r $PREFLIGHT_DETAIL\"");
+        assertTrue(pending, pending.contains("PACK_ABI t15 autoload skipped: its modules are not in this payload"));
+        assertTrue(pending, pending.endsWith("rc=25 autoload pending: t15 op15 (untested on this model and not installed"
+                + " by hand on this kernel and system build, or its modules are not in the boot payload)"));
+        sh("use_pack \"$BASE/pack-op15.env\"; record_install >/dev/null");
+        String recorded = sh("BOOT_AUTOLOAD=1; preflight_check >/dev/null; r=$?; echo \"rc=$r pack=$PACK_ID\"");
+        assertEquals("rc=0 pack=op15", recorded);
+    }
+
+    /** A manual install brings the boot payload to the packs the autoload may load, and no more. */
+    @Test
+    public void aManualInstallLeavesOnlyLoadablePacksInTheBootPayload() throws Exception {
+        pack("t15", "PMA120", "6.12.*-android16-6*", "", "canoe", "SM8850", "PMA120");
+        pack("op15", "PLK110", "6.12.*-android16-6*", "");
+        pack("x9u", "PMA120", "6.12.*-android16-6*", "");
+        pack("kmi5", "PMA120", "6.12.*-android16-5*", "", "canoe", "SM8850", "PMA120");
+        File pay = dir(root, "modpay");
+        // What an older deploy left: every candidate, and a pack this APK no longer carries.
+        for (String f : base.list()) {
+            if (f.startsWith("pack-") || f.endsWith(".ko")) {
+                Files.copy(new File(base, f).toPath(), new File(pay, f).toPath());
+            }
+        }
+        write(new File(pay, "qca_cld3_peach_v2.gone.ko"), "old", false);
+        write(new File(base, "wonder.op15.ko"), "newer", false);
+        sh("BOOT_MODULE_PAYLOAD='" + pay + "'; use_pack \"$BASE/pack-op15.env\"; record_install >/dev/null");
+        java.util.Set<String> kos = new java.util.TreeSet<>();
+        for (String f : pay.list()) {
+            if (f.endsWith(".ko")) {
+                kos.add(f);
+            }
+        }
+        // t15: tested on this model; op15: just installed by hand. Not x9u, not another kernel's, not the gone one.
+        assertEquals("[qca_cld3_peach_v2.op15.ko, qca_cld3_peach_v2.t15.ko, wonder.op15.ko, wonder.t15.ko]", kos.toString());
+        assertEquals("newer", read(new File(pay, "wonder.op15.ko")));
+        assertTrue(new File(pay, "state/manual-install").isFile());
+    }
+
+    // ------------------------------------------------------------------ upgrade from 1.0.7.1
+
+    /**
+     * 1.0.7.1 loaded op15-kmi6a17, a pack this APK no longer carries, in this boot. Its name is
+     * still in pack-chosen and its hashes in stack-ko-sha. The new selection must not trust
+     * either, and `stop` must still put the factory drivers back while the old module is loaded.
+     */
+    @Test
+    public void anOldPackStillLoadedFromARemovedPackFallsBackAndStopStillRestores() throws Exception {
+        props.put("ro.product.model", "PLK110");
+        pack("op15-kmi6", "PLK110", "6.12.*-android16-6*", "5.2.1.137C");
+        pack("x9u-kmi6a17", "PLK110 PMA120", "6.12.*-android16-6*", "5.2.1.144V");
+        File state = dir(base, "state");
+        for (String marker : new String[] {"stack-boot", "qca-swapped", "stock-wonder-removed"}) {
+            write(new File(state, marker), "boot-0\n", false);
+        }
+        write(new File(state, "pack-chosen"), "boot op15-kmi6a17\n", false);
+        write(new File(state, "stack-ko-sha"), "aaaa:bbbb\n", false);
+        write(new File(state, "wifi-before"), "1\n", false);
+        // A small kernel: our qca and our wonder are loaded (theirs carry our parameters).
+        File sysmod = dir(root, "sysmodule");
+        dir(dir(dir(sysmod, "qca_cld3_peach_v2"), "parameters"), "passthru_fwtype");
+        dir(dir(dir(sysmod, "wonder"), "parameters"), "virtual_name");
+        modules = "qca_cld3_peach_v2 9000000 0 - Live 0x0\nwonder 100 0 - Live 0x0\n";
+        File bin = new File(root, "bin");
+        write(new File(bin, "rmmod"), "#!/bin/sh\necho \"rmmod $1\" >> '" + fake + "/kernel'\n"
+                + "grep -v \"^$1 \" \"$PROC_MODULES\" > \"$PROC_MODULES.new\"; mv \"$PROC_MODULES.new\" \"$PROC_MODULES\"\n"
+                + "[ -n \"$SYS_MODULE\" ] && [ -d \"$SYS_MODULE/$1\" ] && rm -rf \"${SYS_MODULE:?}/$1\"\nexit 0\n", true);
+        write(new File(bin, "insmod"), "#!/bin/sh\nn=$(basename \"$1\" .ko | tr - _)\n"
+                + "echo \"insmod $1\" >> '" + fake + "/kernel'\necho \"$n 1 0 - Live 0x0\" >> \"$PROC_MODULES\"\n", true);
+        write(new File(bin, "svc"), "#!/bin/sh\necho \"svc $*\" >> '" + fake + "/kernel'\n", true);
+        String out = sh("export SYS_MODULE='" + sysmod + "'; echo \"pack=$PACK_ID\"; "
+                + "adopt_pack_by_fp aaaa:bbbb; echo \"adopt=$?\"; restore_drivers; echo \"restore=$?\"; "
+                + "echo \"modules=$(cut -d' ' -f1 \"$PROC_MODULES\" | tr '\\n' ' ')\"");
+        assertTrue(out, out.startsWith("pack=op15-kmi6\n"));
+        assertTrue("the loaded modules are nobody's now: no adoption, so boot swaps", out.contains("adopt=1"));
+        assertTrue(out, out.contains("STOCK_DRIVERS_RESTORED") && out.contains("restore=0"));
+        assertTrue(out, out.endsWith("modules=qca_cld3_peach_v2 wonder"));
+        String kernel = read(new File(fake, "kernel"));
+        assertEquals("rmmod wonder\nrmmod qca_cld3_peach_v2\n"
+                + "insmod " + root + "/vendor_dlkm/qca_cld3_peach_v2.ko\n"
+                + "insmod " + root + "/vendor_dlkm/wonder.ko\nsvc wifi enable\n", kernel);
+        assertFalse(new File(sysmod, "wonder").exists());
+        // A manual-install record naming the removed pack opens nothing at boot.
+        write(new File(state, "manual-install"), KernelPayload.installLine("op15-kmi6a17", uname,
+                props.get("ro.build.fingerprint")) + "\n", false);
+        modules = "qca_cld3_peach_v2 9000000 0 - Live 0x0\n";
+        assertTrue(sh("BOOT_AUTOLOAD=1; " + SELECT).startsWith("rc=25 "));
+    }
+
+    private void pciWcn7851() throws IOException {
+        File wlan = dir(dir(root, "pci"), "0000:01:00.0");
+        write(new File(wlan, "vendor"), "0x17cb\n", false);
+        write(new File(wlan, "device"), "0x110e\n", false);
+        write(new File(wlan, "class"), "0x028000\n", false);
+    }
+
     // ------------------------------------------------------------------ crash guard
 
     /** Runs the autoload's crash guard as {@code cmd_boot} would, in boot {@code id}. */

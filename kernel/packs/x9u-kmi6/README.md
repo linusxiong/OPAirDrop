@@ -8,8 +8,10 @@
 
 | 包 | 机型 | 系统 | 内核 |
 | --- | --- | --- | --- |
-| `x9u-kmi6` | Find X9 Ultra `PMA110` / `PMA120` / `CPH2841`；一加 15T `PLZ110` | 第 6 代内核、与 OPPO 公开源码同代的系统（公开快照为 16.0.6.103，`6.12.58-android16-6`） | `6.12.*-android16-6*` |
-| `x9u-kmi6a17` | 同上 | ColorOS 17（Android 17），例如 `6.12.69-android16-6` | `6.12.*-android16-6*` |
+| `x9u-kmi6` | Find X9 Ultra `PMA110` / `PMA120` / `CPH2841`；一加 15T `PLZ110`；OPPO Pad 5 Pro `OPD2511` / `OPD2512`、一加 Pad 3 Pro `OPD2513`、一加 Pad 4 `OPD2514` | 第 6 代内核、与 OPPO 公开源码同代的系统（公开快照为 16.0.6.103，`6.12.58-android16-6`） | `6.12.*-android16-6*` |
+| `x9u-kmi6a17` | 已知的全部 SM8850 机型，见它的 [README](../x9u-kmi6a17/README.md) | ColorOS / OxygenOS 17（Android 17），例如 `6.12.69-android16-6` | `6.12.*-android16-6*` |
+
+**为什么平板也在这里。** 平板的内核源码树与 Find X9 Ultra 相同，存档的平板 16.x 固件原厂驱动是 144V（平板公开源码里的 wlan 却是 140W，那是 [`pad-kmi6`](../pad-kmi6/README.md)）。写上平板机型，144V 的平板就先用本包，只有 140W 的平板系统才轮到 `pad-kmi6`。
 
 SoC `SM8850` / `canoe`，Wi-Fi 为 WCN7851（`17cb:110e`），原厂驱动 `qca_cld3_peach_v2.ko`（qcacld `5.2.1.144V`，与 15T 同一版本线）。
 
@@ -62,9 +64,7 @@ qcacld 与 cmn 只差三个文件，都不在补丁改动的范围内：
 
 ### `x9u-kmi6a17` 改的那个 CRC
 
-与 [`op15-kmi6a17`](../op15-kmi6/README.md#op15-kmi6a17-改的那个-crc) 的做法完全相同：OPPO 公开的源码只到 6.12.58，6.12.69 的系统（ColorOS 17）里，原厂 cfg80211 导出的 `cfg80211_inform_bss_frame_data` CRC 是 `0xbc699095`，按公开源码编出来是 `0xa8c56d7b`。用 `tools/kernel/patch_crc.py` 把这一个 CRC 改掉（`__versions` 与 `__version_ext_crcs` 两张表都改，并核对旧值），二进制其余字节不变。
-
-CRC 改成一致，并不能证明背后的类型布局没变：如果 `struct cfg80211_inform_bss` 在 ColorOS 17 里真的改了，驱动会按旧布局传参。这是上游的取舍（cf77c19，PMA120 上实测），这里照用，并且只在其余导入都和手机对得上时才会被选中。
+`x9u-kmi6a17` 是本包的 qca 改一个导入 CRC（`cfg80211_inform_bss_frame_data` `0xa8c56d7b` → `0xbc699095`）得到的 ColorOS 17 版本，原因、做法与风险见 [`x9u-kmi6a17/README.md`](../x9u-kmi6a17/README.md#改的那个-crc)。
 
 ## 构建
 
