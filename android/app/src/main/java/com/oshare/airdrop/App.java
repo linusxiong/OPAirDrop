@@ -61,10 +61,12 @@ public final class App extends Application {
         // 连 LSPosed 框架的服务（异步绑定）：首页环境板块的「LSPosed 框架」行读它的
         // 版本与作用域。状态缓存在 Lsp 的静态字段里，绑定/掉线时各页自己决定重画。
         Lsp.connect(this);
-        // 若开启了开机自动加载模块模式，应用升级或冷启时后台比对载荷指纹并增量同步。
+        // 若开启了开机自动加载模块模式，应用升级或冷启时后台比对载荷指纹并增量同步；
+        // 同时兜底接管开机模块已装载的驱动（防止 ColorOS 拦截 BOOT_COMPLETED 导致首页显示「本次未装」）。
         com.oshare.airdrop.net.BootModuleManager.syncIfNeededAsync(this);
         // 旧包名（1.0.6.2-sm8850 及以前）留下的开机模块：旧版卸载后它不会自清，这里收掉。
         com.oshare.airdrop.net.BootModuleManager.cleanupLegacyModuleAsync(this);
+        com.oshare.airdrop.net.BootModuleManager.adoptOrBringUpOnStartAsync(this);
     }
 
     @Override
