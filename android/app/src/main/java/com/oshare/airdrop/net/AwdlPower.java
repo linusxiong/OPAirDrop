@@ -15,6 +15,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.hardware.display.DisplayManager;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
@@ -830,7 +831,13 @@ public final class AwdlPower {
      * respected and is not undone here.
      */
     private static boolean maybeAutoInstall(Context app, String why) {
-        if (driverReadyThisBoot(app) || DriverSetup.busy() || BootDriver.uninstalled(app)) {
+        if (driverReadyThisBoot(app)) {
+            // Up now (a manual install, or the boot module): a give-up mark from earlier in
+            // this boot no longer says anything.
+            clearAutoInstallGaveUp(app);
+            return false;
+        }
+        if (DriverSetup.busy() || BootDriver.uninstalled(app)) {
             return false;
         }
         if (autoInstallGaveUp(app, why)) {
@@ -902,13 +909,20 @@ public final class AwdlPower {
                 && SystemClock.elapsedRealtime() - failedAt < AUTO_INSTALL_RETRY_GAP_MS;
     }
 
+    private static void clearAutoInstallGaveUp(Context app) {
+        SharedPreferences prefs = app.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
+        if (prefs.contains(KEY_AUTO_INSTALL_GAVE_UP)) {
+            prefs.edit().remove(KEY_AUTO_INSTALL_GAVE_UP).apply();
+        }
+    }
+
     private static void noteAutoInstallFailure(Context app, StackState.State state) {
         lastAutoInstallFailedAt = SystemClock.elapsedRealtime();
         if (state == null || !state.present() || state.stale() || !state.failed()) {
             return;
         }
         String stage = state.stage();
-        if (!"preflight".equals(stage) && !"driver-swap".equals(stage)) {
+        if (!Policy.failedForGood(stage, state.rc(), state.kernelRefusal())) {
             return;
         }
         String here = autoInstallMark();
@@ -1292,6 +1306,21 @@ public final class AwdlPower {
 
     /** Pure policy logic for AWDL wake/sleep arbitration (unit-testable without Android Looper). */
     static final class Policy {
+        /**
+         * 同一台手机、同一个安装包上再试结果也一样的失败：预检拒绝（系统、内核、机型、冲突模块），
+         * 卸原厂驱动被拒（rc=18），以及内核点名拒绝加载我们的模块。HAL 占着（rc=10）、wonder 没注册
+         * 出 wiphy（rc=16，多半是内存碎片）这类可能是偶发的，不算，只按 10 分钟间隔限速。
+         */
+        static boolean failedForGood(String stage, int rc, String kernelRefusal) {
+            if ("preflight".equals(stage)) {
+                return true;
+            }
+            if (!"driver-swap".equals(stage)) {
+                return false;
+            }
+            return rc == 18 || (kernelRefusal != null && !kernelRefusal.isEmpty());
+        }
+
         private Policy() {}
 
         /**

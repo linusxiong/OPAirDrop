@@ -425,15 +425,36 @@ PACK_QCA_PARAMS=${PACK_QCA_PARAMS:-}
 replaces_factory_wonder() {
     case "${PACK_FACTORY_WONDER:-none}" in
         replace) return 0 ;;
-        auto) [ -n "$(find_stock_ko wonder.ko 2>/dev/null)" ] ;;
+        # A factory wonder that is loaded, or that we took out this boot, counts even if
+        # its file is not in one of the four directories find_stock_ko knows.
+        auto) [ -n "$(find_stock_ko wonder.ko 2>/dev/null)" ] || stock_wonder_loaded \
+                || same_boot "$STATE/stock-wonder-removed" ;;
         *) return 1 ;;
     esac
 }
 # Whether cnss2 lacks the Wonder hook our qca calls, so the pack's provider must
 # export it. Asked of kallsyms, as upstream does (49cb087); cnss2 stays loaded
 # across the qca swap, so the answer does not change under us.
+# Decided once per run (preflight asks first, while the factory stack is intact). An
+# unreadable kallsyms (a confined temporary root) must not read as "missing": loading
+# the provider next to a cnss2 that exports the hook fails as a duplicate export after
+# the factory qca is gone. Without kallsyms, a factory wonder.ko means the system has
+# Wonder, hence the hook.
 provider_needed() {
-    ! grep -qw cnss_set_vendor_wonder_priv_data /proc/kallsyms 2>/dev/null
+    if [ -z "${PROVIDER_NEEDED:-}" ]; then
+        if head -n 1 /proc/kallsyms >/dev/null 2>&1; then
+            if grep -qw cnss_set_vendor_wonder_priv_data /proc/kallsyms 2>/dev/null; then
+                PROVIDER_NEEDED=0
+            else
+                PROVIDER_NEEDED=1
+            fi
+        elif [ -n "$(find_stock_ko wonder.ko 2>/dev/null)" ] || stock_wonder_loaded; then
+            PROVIDER_NEEDED=0
+        else
+            PROVIDER_NEEDED=1
+        fi
+    fi
+    [ "$PROVIDER_NEEDED" = 1 ]
 }
 
 boot_id() { cat /proc/sys/kernel/random/boot_id; }
@@ -958,9 +979,22 @@ preflight_check() {
             return 21
         fi
     fi
-    select_pack_by_abi || return 21
+    select_pack_by_abi || return "$PREFLIGHT_RC"
+    # Asked now, while the factory stack is intact (see provider_needed).
+    if [ -n "$KO_PROVIDER" ]; then
+        provider_needed && say 'PREFLIGHT cnss2 lacks the Wonder hook; the provider will be loaded' || true
+    fi
     check_conflicting_modules || return 24
     return 0
+}
+
+# A refusal after this run already took a live stack down (RECOVER_WIFI is set):
+# restore_drivers ran with wifi-before=0 for the swap, so put Wi-Fi back as it was.
+wifi_back_after_refusal() {
+    [ "${RECOVER_WIFI:-}" = 1 ] || return 0
+    echo 1 > "$STATE/wifi-before" 2>/dev/null || true
+    svc wifi enable 2>/dev/null || true
+    say 'WIFI_RESTORED after a refusal'
 }
 
 # Ask awdld whether one pack's modules fit the running system: every symbol they
@@ -990,11 +1024,18 @@ pack_modcheck() {
 }
 
 # Among the packs that match this phone, take the first whose modules fit the
-# running system (`pack_modcheck`). None fits: rc=21 before anything is touched,
-# naming the first mismatched symbol of each. No verdict at all (no awdld): the
-# first match, as before this check existed.
+# running system (`pack_modcheck`). A pack that does not fit, or whose own modules are
+# missing or unreadable (exit 1 or 2), is out. A "cannot judge" answer (exit 3: no
+# factory module to compare with) only counts when no pack fits; then the first such
+# pack is taken, as before this check existed -- and so is the first match when there
+# is no awdld at all. None left: rc=21 before anything is touched, naming the first
+# mismatched symbol of each.
 select_pack_by_abi() {
     _sel_fail= _sel_nov=
+    if [ ! -x "$BASE/awdld" ]; then
+        say 'PACK_ABI no awdld; the first matching pack goes unchecked'
+        return 0
+    fi
     for _env in $(matching_packs); do
         _out=$(pack_modcheck "$_env" 2>/dev/null)
         _rc=$?
@@ -1006,16 +1047,25 @@ select_pack_by_abi() {
                 printf '%s %s\n' "$(boot_short)" "$PACK_ID" > "$STATE/pack-chosen" 2>/dev/null || true
                 say "PACK_SELECTED $PACK_ID"
                 return 0 ;;
-            1)
-                _why=$(printf '%s\n' "$_out" | sed -n 's/^MODCHECK \([^ ]*\) fail .*\(first_differ=[^ ]*\).*/\1 \2/p; s/^MODCHECK \([^ ]*\) fail .*\(first_missing=[^ ]*\).*/\1 \2/p' | head -n 1)
-                _sel_fail="${_sel_fail:+$_sel_fail; }$_id: ${_why:-mismatch}" ;;
-            *)
+            3)
                 [ -n "$_sel_nov" ] || _sel_nov=$_env ;;
+            *)
+                _why=$(printf '%s\n' "$_out" | sed -n 's/^MODCHECK \([^ ]*\) fail .*\(first_differ=[^ ]*\).*/\1 \2/p; s/^MODCHECK \([^ ]*\) fail .*\(first_missing=[^ ]*\).*/\1 \2/p' | head -n 1)
+                [ -n "$_why" ] || _why=$(printf '%s\n' "$_out" | sed -n 's/^MODCHECK error //p' | head -n 1)
+                _sel_fail="${_sel_fail:+$_sel_fail; }$_id: ${_why:-mismatch}" ;;
         esac
     done
     if [ -n "$_sel_nov" ]; then
         use_pack "$_sel_nov"
-        say "PACK_SELECTED $PACK_ID (no module check verdict)"
+        for _ko in $KO_PROVIDER $KO_QCA $KO_MAC $KO_WONDER; do
+            if [ ! -s "$BASE/$_ko" ]; then
+                PREFLIGHT_RC=20
+                PREFLIGHT_DETAIL="missing kernel module: $_ko"
+                say "PREFLIGHT_FAILED rc=20 $PREFLIGHT_DETAIL"
+                return 20
+            fi
+        done
+        say "PACK_SELECTED $PACK_ID (no factory module to compare with)"
         return 0
     fi
     [ -n "$_sel_fail" ] || return 0
@@ -2016,7 +2066,9 @@ dmesg_now() {
 # symbol is named in dmesg alone. The receipt carries the phrase so the app and
 # the crash report can show it.
 module_refusal() {
-    dmesg 2>/dev/null | awk -v t0="${1:-0}" '
+    # Without a stamp an older refusal (an earlier attempt) could be reported as this one's.
+    [ -n "${1:-}" ] || return 0
+    dmesg 2>/dev/null | awk -v t0="$1" '
         {
             s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s)
             if (s + 0 <= t0 + 0) next
@@ -2783,6 +2835,23 @@ boot_receipt() {
 # The two differences from `start` are in the header. What is added here is the
 # third thing a caller without a shell needs: an answer on disk, at every exit,
 # including the ones that only produce a protocol number.
+# Switch to the matching pack whose qca + wonder hashes are $1, and remember it.
+adopt_pack_by_fp() {
+    for _env in $(matching_packs); do
+        _fp=$( ( . "$_env" || exit 1
+                 _p=$(sha256sum "$BASE/$PACK_KO_QCA" 2>/dev/null | awk '{print $1}')
+                 _w=$(sha256sum "$BASE/$PACK_KO_WONDER" 2>/dev/null | awk '{print $1}')
+                 [ -n "$_p" ] && [ -n "$_w" ] && printf '%s:%s' "$_p" "$_w" ) )
+        if [ -n "$_fp" ] && [ "$_fp" = "$1" ]; then
+            use_pack "$_env"
+            printf '%s %s\n' "$(boot_short)" "$PACK_ID" > "$STATE/pack-chosen" 2>/dev/null || true
+            say "PACK_ADOPTED $PACK_ID (it is the one loaded)"
+            return 0
+        fi
+    done
+    return 1
+}
+
 ko_fingerprint() {
     _p=$(sha256sum "$BASE/$KO_QCA" 2>/dev/null | awk '{print $1}')
     _w=$(sha256sum "$BASE/$KO_WONDER" 2>/dev/null | awk '{print $1}')
@@ -2846,7 +2915,7 @@ cmd_boot() {
     _mod_state="/data/adb/modules/$BOOT_MODULE_ID/payload/state"
     if ! same_boot "$STATE/stack-boot" && [ "$STATE" != "$_mod_state" ] \
         && same_boot "$_mod_state/stack-boot"; then
-        for _mf in stack-boot mac-swapped qca-swapped provider-added stock-wonder-removed stock-mac-path stock-qca-path stock-wonder-path stack-ko-sha wifi-before; do
+        for _mf in stack-boot mac-swapped qca-swapped provider-added stock-wonder-removed stock-mac-path stock-qca-path stock-wonder-path stack-ko-sha wifi-before pack-chosen; do
             [ -f "$_mod_state/$_mf" ] && cp -f "$_mod_state/$_mf" "$STATE/$_mf" 2>/dev/null || true
         done
         say "ADOPTED_BOOT_MODULE_STATE from=$_mod_state"
@@ -2854,6 +2923,11 @@ cmd_boot() {
     if same_boot "$STATE/stack-boot"; then
         _cur_fp=$(cat "$STATE/stack-ko-sha" 2>/dev/null || cat "$(app_dir)/stack-ko-sha" 2>/dev/null || true)
         _new_fp=$(ko_fingerprint || true)
+        # The loaded stack may be another candidate than the first match (chosen by an
+        # earlier run's preflight, possibly the boot module's): that is not an update.
+        if [ -n "$_cur_fp" ] && [ "$_cur_fp" != "$_new_fp" ] && adopt_pack_by_fp "$_cur_fp"; then
+            _new_fp=$_cur_fp
+        fi
         if [ -n "$_new_fp" ] && [ "$_cur_fp" != "$_new_fp" ]; then
             RECOVER_WIFI=$(wifi_state 2>/dev/null || echo 1)
             say "DRIVER_UPDATE_DETECTED loaded=${_cur_fp:-legacy} target=$_new_fp; swapping to new kernel modules (wifi=$RECOVER_WIFI)"
@@ -2932,6 +3006,7 @@ cmd_boot() {
     # Before the cold path below may unload a live wonder: if it is a third party's,
     # it is not ours to unload.
     if ! check_conflicting_modules; then
+        wifi_back_after_refusal
         stop_guard || true
         rm -f "$STATE/boot-running"
         boot_receipt "$PREFLIGHT_RC" preflight "$PREFLIGHT_DETAIL"
@@ -2965,12 +3040,14 @@ cmd_boot() {
         if [ "$m" = wonder ] && ! our_wonder_loaded; then continue; fi
         if loaded "$m"; then
             say "unexpected live module $m; a stack is up without a marker for this boot"
+            wifi_back_after_refusal
             boot_receipt 3 precondition "module $m is live and there is no marker for this boot"
             return 3
         fi
     done
 
     if ! preflight_check; then
+        wifi_back_after_refusal
         stop_guard || true
         rm -f "$STATE/boot-running"
         boot_receipt "$PREFLIGHT_RC" preflight "$PREFLIGHT_DETAIL"

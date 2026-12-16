@@ -12,6 +12,20 @@ public class AwdlPowerTest {
     // now, bleWakeUntil, idleHeld。idleHeld=false 时与改动前的判据一致（busy 拆成两项）。
 
     @Test
+    public void onlyRepeatableFailuresStopAutoInstallForTheBoot() {
+        org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("preflight", 21, ""));
+        org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("preflight", 24, ""));
+        org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("driver-swap", 18, ""));
+        org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("driver-swap", 12,
+                "unknown symbol cnss_set_vendor_wonder_priv_data in qca_cld3_peach_v2"));
+        // The HAL holding the driver, or wonder without a wiphy: may pass on the next try.
+        org.junit.Assert.assertFalse(AwdlPower.Policy.failedForGood("driver-swap", 10, ""));
+        org.junit.Assert.assertFalse(AwdlPower.Policy.failedForGood("driver-swap", 16, ""));
+        org.junit.Assert.assertFalse(AwdlPower.Policy.failedForGood("driver-swap", 12, ""));
+        org.junit.Assert.assertFalse(AwdlPower.Policy.failedForGood("wifi", 4, ""));
+    }
+
+    @Test
     public void activeTransferAlwaysStaysAwakeEvenWithHotspotOrScreenOff() {
         assertTrue(AwdlPower.Policy.shouldKeepAwake(true, true, true, false, false, false, true, 1000, 0, false));
     }

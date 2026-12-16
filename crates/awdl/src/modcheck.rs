@@ -54,9 +54,10 @@
 //! ```
 //!
 //! Exit 0 when every module passes, 1 when one fails, 2 (with `MODCHECK error …` lines
-//! and no summary) when there is no verdict: a bad command line, or a module of ours that
-//! cannot be read. `refs=0` passes everything, because with no evidence there is nothing
-//! to refuse on; the script reads it as "no verdict".
+//! and no summary) on a bad command line or a module of ours that cannot be read -- a
+//! broken pack, which the script refuses. With no reference module found (`refs=0`) there
+//! is no evidence either way: every import is unverified, the summary says `noverdict`
+//! and the exit is 3, which the script treats as "cannot judge", not as a pass.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -68,6 +69,7 @@ use std::path::{Path, PathBuf};
 const EXIT_OK: i32 = 0;
 const EXIT_FAIL: i32 = 1;
 const EXIT_ERROR: i32 = 2;
+const EXIT_NO_VERDICT: i32 = 3;
 
 const USAGE: &str = "usage: awdld modcheck [--loaded /proc/modules] [--kallsyms /proc/kallsyms] \
                      [--ref-dir DIR]... [--provides MODULE.ko]... MODULE.ko...";
@@ -194,13 +196,22 @@ fn check<W: Write>(args: impl Iterator<Item = OsString>, out: &mut W) -> i32 {
             tally.line(&token(&file_label(path)), evidence.refs)
         );
     }
-    let verdict = if passed { "ok" } else { "fail" };
+    let no_evidence = evidence.refs == 0;
+    let verdict = if no_evidence {
+        "noverdict"
+    } else if passed {
+        "ok"
+    } else {
+        "fail"
+    };
     let _ = writeln!(
         out,
         "MODCHECK summary {verdict} kallsyms={}",
         kallsyms.label()
     );
-    if passed {
+    if no_evidence {
+        EXIT_NO_VERDICT
+    } else if passed {
         EXIT_OK
     } else {
         EXIT_FAIL
@@ -1337,12 +1348,12 @@ mod tests {
             "/nonexistent/vendor/lib/modules",
             &ours,
         ]);
-        assert_eq!(code, EXIT_OK);
+        assert_eq!(code, EXIT_NO_VERDICT);
         assert_eq!(
             lines,
             vec![
                 "MODCHECK ours.ko ok imports=2 verified=0 unverified=2 refs=0",
-                "MODCHECK summary ok kallsyms=complete",
+                "MODCHECK summary noverdict kallsyms=complete",
             ]
         );
     }
