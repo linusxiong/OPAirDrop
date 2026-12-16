@@ -39,6 +39,15 @@
 //!
 //! It prints `TUN_READY name=... ll=...` once the tunnel has an address, and a status line
 //! every five seconds after that.
+//!
+//! ```text
+//!   awdld modcheck [--loaded /proc/modules] [--kallsyms /proc/kallsyms]
+//!         [--ref-dir DIR]... [--provides MODULE.ko]... MODULE.ko...
+//! ```
+//!
+//! is a different program sharing the file: it predicts from the phone's own modules
+//! whether ours will load, prints `MODCHECK …` lines and exits. See
+//! `opairdrop_awdl::modcheck`.
 
 /// The app's package name, as the stack script's `APP=` spells it (a unit test keeps the
 /// two equal). The SM8850 branch installs as its own package so it can sit beside upstream.
@@ -78,13 +87,28 @@ mod app_identity_tests {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn main() {
+    modcheck_if_asked();
     device::run();
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn main() {
+    modcheck_if_asked();
     eprintln!("awdld: this binary needs AF_PACKET and a TUN device; build it for Android or Linux");
     std::process::exit(1);
+}
+
+/// `awdld modcheck …` runs the module pre-check and exits before anything opens a socket:
+/// the stack script calls it while Wi-Fi still belongs to the factory driver. It lives in
+/// this binary because this binary already ships next to the modules it judges.
+fn modcheck_if_asked() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("modcheck")) {
+        let code = opairdrop_awdl::modcheck::run(
+            std::env::args_os().skip(2),
+            &mut std::io::stdout().lock(),
+        );
+        std::process::exit(code);
+    }
 }
 
 /// Platform-independent CLI & control-channel parsers (compiled and unit-tested on all hosts).

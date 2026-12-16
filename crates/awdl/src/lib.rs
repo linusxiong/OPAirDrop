@@ -44,6 +44,10 @@
 //! as root, started by the app rather than inside it. The app keeps the protocol: it
 //! listens on `8770` at the far end of the tunnel, where it does not have to know that a
 //! radio is involved.
+//!
+//! The same binary answers one question before any of that starts: [`modcheck`] reads
+//! the phone's own modules to predict whether ours will load, because the kernel only
+//! says no after the factory Wi-Fi driver is already gone.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
@@ -53,6 +57,7 @@ pub mod frame;
 pub mod gro;
 pub mod link;
 pub mod mac;
+pub mod modcheck;
 pub mod rxseq;
 pub mod schedule;
 
