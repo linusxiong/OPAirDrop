@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "id": "pad-kmi6a17",
+  "title": "OPPO Pad 5 Pro / OnePlus Pad 3 Pro / Pad 4 (SM8850 / canoe) + WCN7851, kernel 6.12-android16-6, ColorOS 17 cfg80211",
+  "match": {
+    "board": ["canoe"],
+    "soc_model": ["SM8850"],
+    "model": ["OPD2511", "OPD2513", "OPD2514"],
+    "kernel": "6.12.*-android16-6*",
+    "wifi_pci": "17cb:110e"
+  },
+  "devices": {
+    "verified": []
+  },
+  "payload_dir": ".",
+  "staged_names": "suffixed",
+  "modules": {
+    "qca": "qca_cld3_peach_v2.ko.gz",
+    "wonder": "wonder.ko.gz",
+    "provider": "opairshare_wonder_provider.ko.gz"
+  },
+  "factory_wonder": "auto",
+  "qca_params": ""
+}
