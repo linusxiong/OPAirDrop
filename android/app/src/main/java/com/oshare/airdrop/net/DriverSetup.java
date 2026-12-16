@@ -349,6 +349,29 @@ public final class DriverSetup {
         return runRuntime("watch", context);
     }
 
+    /**
+     * {@code awdl-stack.sh survey} as root: how the factory Wi-Fi stack looks to the driver
+     * packs (each pack's modcheck verdict with every mismatched symbol, and the ABI table).
+     * Read-only -- no lock, no module loaded or unloaded, Wi-Fi untouched -- and it is the
+     * caller's job to ask only when root has already been granted. Returns the lines from
+     * {@code SURVEY 1} on, or {@code null} when it did not run.
+     */
+    public static String survey(Context context) {
+        Result r = runRuntime("survey", context, null);
+        if (r.code() != 0) {
+            return null;
+        }
+        StringBuilder out = new StringBuilder();
+        boolean begun = false;
+        for (String line : r.lines()) {
+            begun |= line.startsWith("SURVEY 1");
+            if (begun) {
+                out.append(line).append('\n');
+            }
+        }
+        return begun ? out.toString() : null;
+    }
+
     /** Conservative 5G scan-blindness check & self-healing reload (no-op when 5G is healthy). */
     public static Result heal5g(Context context) {
         return runRuntime("heal-5g", context, "heal-5g");
@@ -763,7 +786,7 @@ public final class DriverSetup {
             String name = e.getKey();
             String hash = e.getValue();
             // 驱动包描述跟脚本一起更新：脚本按它们挑模块文件名。
-            boolean packMeta = "packs.tsv".equals(name)
+            boolean packMeta = "packs.tsv".equals(name) || "pack-symbols.txt".equals(name)
                     || (name.startsWith("pack-") && name.endsWith(".env"));
             if (!"awdld".equals(name) && !"awdl-stack.sh".equals(name) && !packMeta) {
                 continue;

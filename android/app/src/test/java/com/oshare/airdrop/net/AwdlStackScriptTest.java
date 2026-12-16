@@ -180,6 +180,44 @@ public class AwdlStackScriptTest {
         assertEquals("rc=0 pack=t15 tier=named", sh("BOOT_AUTOLOAD=1; " + SELECT));
     }
 
+    // ------------------------------------------------------------------ survey
+
+    @Test
+    public void surveyReportsTheFactoryDriverEveryPackAndTheTable() throws Exception {
+        pack("op15-kmi6", "PLK110", "6.12.*-android16-6*", "5.2.1.137C");
+        pack("t15-kmi5", "PMA120", "6.12.*-android16-5*", "");
+        pack("sun", "PJZ110", "6.6.*-android15*", "", "sun", "SM8750");
+        new File(base, "qca_cld3_peach_v2.t15-kmi5.ko").delete();
+        fakeAwdld();
+        modcheck("op15-kmi6", 1, "MODCHECK wonder.op15-kmi6.ko fail imports=97 differ=2 missing=0"
+                + " first_differ=a refs=34\nMODCHECK wonder.op15-kmi6.ko differ a,b\nMODCHECK summary fail kallsyms=complete");
+        write(new File(fake, "abidump.out"), "ABIDUMP 1 refs=34 kallsyms=complete names=1\nkfree 1a2b3c4d\n"
+                + "ABIDUMP end lines=1 crc32=00000000\n", false);
+        write(new File(base, "pack-symbols.txt"), "kfree\n", false);
+        // The WCN7851 endpoint, and a PCIe root port that stays visible with Wi-Fi off.
+        File wlan = dir(dir(root, "pci"), "0000:01:00.0");
+        write(new File(wlan, "vendor"), "0x17cb\n", false);
+        write(new File(wlan, "device"), "0x110e\n", false);
+        write(new File(wlan, "class"), "0x028000\n", false);
+        File port = dir(new File(root, "pci"), "0000:00:00.0");
+        write(new File(port, "vendor"), "0x17cb\n", false);
+        write(new File(port, "device"), "0x0111\n", false);
+        write(new File(port, "class"), "0x060400\n", false);
+        String out = sh("cmd_survey");
+        assertTrue(out, out.startsWith("SURVEY 1\n"));
+        assertTrue(out, out.contains("SURVEY wifi pci=17cb:110e loaded_qca=qca_cld3_peach_v2 stock_qca=qca_cld3_peach_v2.ko"
+                + " driver_version=5.2.1.144V vermagic=6.12.69-android16-6-o-g1-4k factory_wonder=yes wonder_hook=missing"));
+        assertTrue(out, out.contains("SURVEY pack op15-kmi6 tier=compat kernel=6.12.*-android16-6* driver_version=5.2.1.137C verdict=fail"));
+        assertTrue(out, out.contains("PACK_ABI op15-kmi6 MODCHECK wonder.op15-kmi6.ko differ a,b"));
+        assertTrue(out, out.contains("SURVEY pack t15-kmi5 tier=other-kernel kernel=6.12.*-android16-5* driver_version=- verdict=not-unpacked"));
+        assertTrue(out, out.contains("SURVEY pack sun tier=other-platform"));
+        assertTrue(out, out.contains("ABIDUMP 1 refs=34 kallsyms=complete names=1\nkfree 1a2b3c4d\nABIDUMP end"));
+        assertTrue(out, out.trim().endsWith("SURVEY end"));
+        assertTrue("survey asks for every symbol", calls().contains("modcheck --list"));
+        assertTrue(calls().contains("abidump --loaded"));
+        assertTrue(calls().contains("--names " + base + "/pack-symbols.txt"));
+    }
+
     // ------------------------------------------------------------------ fixtures
 
     private static final String SELECT = "select_pack_by_abi >/dev/null; r=$?; "
@@ -254,6 +292,7 @@ public class AwdlStackScriptTest {
         env.put("PROC_KALLSYMS", new File(root, "kallsyms").getPath());
         env.put("STOCK_KO_DIRS", new File(root, "vendor_dlkm").getPath());
         env.put("MODCHECK_REF_DIRS", new File(root, "vendor_dlkm").getPath());
+        env.put("SYS_PCI", new File(root, "pci").getPath());
         env.put("PATH", new File(root, "bin").getPath() + File.pathSeparator + env.get("PATH"));
         env.remove("PACK");
         env.remove("BOOT_AUTOLOAD");

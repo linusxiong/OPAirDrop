@@ -33,8 +33,8 @@
 # back. The swapped drivers are valid; rolling back there costs Wi-Fi for a
 # problem that lives above them.
 #
-# Usage: awdl-stack.sh start | boot [name] | stop | status | link | share | exclusive
-#        | watch | guard
+# Usage: awdl-stack.sh start | boot [name] | stop | status | survey | link | share
+#        | exclusive | watch | guard
 #   start      full sequence; idempotent while the boot id matches
 #   boot       the same sequence, for the app to run on itself (no `am
 #              force-stop`, daemon started at the end, receipt written to
@@ -42,6 +42,8 @@
 #              to the daemon as `--name`, default its hostname
 #   stop       unload and restore the factory drivers
 #   status     what is loaded, what the link looks like
+#   survey     how the factory Wi-Fi stack looks to the driver packs (read-only;
+#              see `cmd_survey`)
 #   link       step 4 only (the drivers are already in place)
 #   share      give the radio back to Wi-Fi without touching the link
 #   exclusive  take it away again (the default state after `start`)
@@ -137,12 +139,13 @@ AWDL_IF=wonder0
 # live. Fixed on a phone; only a test that sources this file for its functions
 # (AWDL_STACK_LIB=1) may point them at fixtures.
 if [ "${AWDL_STACK_LIB:-}" != 1 ]; then
-    PROC_MODULES= PROC_KALLSYMS= STOCK_KO_DIRS= MODCHECK_REF_DIRS=
+    PROC_MODULES= PROC_KALLSYMS= STOCK_KO_DIRS= MODCHECK_REF_DIRS= SYS_PCI=
 fi
 PROC_MODULES=${PROC_MODULES:-/proc/modules}
 PROC_KALLSYMS=${PROC_KALLSYMS:-/proc/kallsyms}
 STOCK_KO_DIRS=${STOCK_KO_DIRS:-/vendor/lib/modules /vendor_dlkm/lib/modules /system/lib/modules /odm/lib/modules}
 MODCHECK_REF_DIRS=${MODCHECK_REF_DIRS:-/vendor_dlkm/lib/modules /vendor/lib/modules /system_dlkm/lib/modules /odm/lib/modules}
+SYS_PCI=${SYS_PCI:-/sys/bus/pci/devices}
 
 # PHY class for the AWDL data frames.
 #
@@ -372,6 +375,16 @@ pack_matches() {
         [ -n "$PACK_KERNEL" ] || exit 0
         # shellcheck disable=SC2254  # the glob comes from pack.json on purpose
         case "$PACK_HOST_KERNEL" in $PACK_KERNEL) exit 0 ;; esac
+        exit 1
+    )
+}
+# Board or SoC alone, for `survey` to tell "another kernel" from "another platform".
+pack_platform_matches() {
+    (
+        # shellcheck disable=SC1090
+        . "$1" || exit 1
+        for _b in $PACK_BOARD; do [ "$_b" = "$PACK_HOST_BOARD" ] && exit 0; done
+        for _s in $PACK_SOC; do [ "$_s" = "$PACK_HOST_SOC" ] && exit 0; done
         exit 1
     )
 }
@@ -1051,7 +1064,8 @@ wifi_back_after_refusal() {
 # what the kernel checks at insmod -- after the factory driver is gone and Wi-Fi
 # has dropped -- asked beforehand from files alone. Prints awdld's MODCHECK
 # lines; returns 0 fits, 1 does not, 2 broken (no awdld, a missing module), 3 no
-# verdict (no factory module to compare with).
+# verdict (no factory module to compare with). `$2 = --list` also names every
+# mismatched and missing symbol, for `survey`.
 pack_modcheck() {
     (
         # shellcheck disable=SC1090
@@ -1064,7 +1078,7 @@ pack_modcheck() {
             _prov="$_prov --provides $BASE/$_ko"
         done
         # shellcheck disable=SC2086  # one argument per word; no path here has spaces
-        "$BASE/awdld" modcheck --loaded "$PROC_MODULES" --kallsyms "$PROC_KALLSYMS" \
+        "$BASE/awdld" modcheck ${2:-} --loaded "$PROC_MODULES" --kallsyms "$PROC_KALLSYMS" \
             $(modcheck_ref_args) $_prov -- $_mods
     )
 }
@@ -3895,6 +3909,82 @@ cmd_heal_5g() {
     fi
 }
 
+# `survey`: how this phone's Wi-Fi stack looks to the driver packs, for diagnostics and
+# for the report an unsupported SM8850 phone sends, so that a pack can be built and
+# checked for it without the phone (docs/DRIVER-PACKS.md). Read-only: no lock, no module
+# loaded or unloaded, Wi-Fi untouched. Root, to read the factory modules and kallsyms.
+#
+#   SURVEY 1
+#   SURVEY wifi pci=17cb:110e loaded_qca=qca_cld3_peach_v2 stock_qca=... driver_version=5.2.1.144V
+#          vermagic=... factory_wonder=yes|no wonder_hook=exported|missing|unknown
+#   SURVEY pack <id> tier=named|compat|other-kernel|other-platform kernel=<glob>
+#          driver_version=<v|-> verdict=ok|fail|noverdict|error|not-unpacked
+#   PACK_ABI <id> MODCHECK ...    every mismatched and missing symbol (`modcheck --list`)
+#   ABIDUMP ...                   the factory's CRC for every symbol a bundled pack imports
+#   SURVEY end
+cmd_survey() {
+    [ "$(id -u)" = 0 ] || die 'must run as root'
+    PACK=
+    say 'SURVEY 1'
+    _sv_pci=
+    for _pdev in "$SYS_PCI"/*; do
+        [ -r "$_pdev/vendor" ] && [ -r "$_pdev/device" ] || continue
+        _pv=$(cat "$_pdev/vendor" 2>/dev/null)
+        _pd=$(cat "$_pdev/device" 2>/dev/null)
+        _pc=$(cat "$_pdev/class" 2>/dev/null)
+        # Network-class endpoints only; root ports stay visible with Wi-Fi off.
+        case "$_pc" in 0x02*) _sv_pci="${_sv_pci:+$_sv_pci,}${_pv#0x}:${_pd#0x}" ;; esac
+    done
+    # shellcheck disable=SC2086  # one directory per word
+    _sv_stock=$(for _d in $STOCK_KO_DIRS; do ls "$_d"/qca_cld3*.ko 2>/dev/null; done \
+        | sed 's|.*/||' | sort -u | tr '\n' ',' | sed 's/,$//')
+    _sv_ko=$(find_stock_ko qca_cld3_peach_v2.ko 2>/dev/null || true)
+    factory_driver_version
+    _sv_vm=
+    [ -n "$_sv_ko" ] && _sv_vm=$(grep -ao 'vermagic=[^ ]*' "$_sv_ko" 2>/dev/null | head -n 1 | sed 's/^vermagic=//')
+    _sv_fw=no
+    [ -n "$(find_stock_ko wonder.ko 2>/dev/null)" ] && _sv_fw=yes
+    _sv_hook=unknown
+    if head -n 1 "$PROC_KALLSYMS" >/dev/null 2>&1; then
+        _sv_hook=missing
+        grep -qw cnss_set_vendor_wonder_priv_data "$PROC_KALLSYMS" 2>/dev/null && _sv_hook=exported
+    fi
+    _sv_lq=$(loaded_qca_variant)
+    say "SURVEY wifi pci=${_sv_pci:-none} loaded_qca=${_sv_lq:-none} stock_qca=${_sv_stock:-none} driver_version=${FACTORY_DRV_VER:-unknown} vermagic=${_sv_vm:-unknown} factory_wonder=$_sv_fw wonder_hook=$_sv_hook"
+    for _env in "$BASE"/pack-*.env; do
+        [ -f "$_env" ] || continue
+        _id=$(basename "$_env" .env); _id=${_id#pack-}
+        if pack_matches "$_env"; then
+            _tier=compat
+            pack_names_model "$_env" && _tier=named
+        elif pack_platform_matches "$_env"; then
+            _tier=other-kernel
+        else
+            _tier=other-platform
+        fi
+        _sv_meta=$( PACK_DRIVER_VERSION=; . "$_env"; printf '%s %s' "${PACK_KERNEL:-*}" "${PACK_DRIVER_VERSION:--}" )
+        _sv_out=$(pack_modcheck "$_env" --list 2>/dev/null)
+        case $? in
+            0) _v=ok ;;
+            1) _v=fail ;;
+            3) _v=noverdict ;;
+            *) case "$_sv_out" in *'MODCHECK error missing '*) _v=not-unpacked ;; *) _v=error ;; esac ;;
+        esac
+        say "SURVEY pack $_id tier=$_tier kernel=${_sv_meta% *} driver_version=${_sv_meta##* } verdict=$_v"
+        [ "$_v" = not-unpacked ] || printf '%s\n' "$_sv_out" \
+            | while IFS= read -r _l; do [ -n "$_l" ] && say "PACK_ABI $_id $_l"; done
+    done
+    if [ -x "$BASE/awdld" ] && [ -s "$BASE/pack-symbols.txt" ]; then
+        # shellcheck disable=SC2046  # one argument per word; no path here has spaces
+        "$BASE/awdld" abidump --loaded "$PROC_MODULES" --kallsyms "$PROC_KALLSYMS" \
+            $(modcheck_ref_args) --names "$BASE/pack-symbols.txt" 2>/dev/null \
+            || say "ABIDUMP error rc=$?"
+    else
+        say 'ABIDUMP missing no awdld or pack-symbols.txt'
+    fi
+    say 'SURVEY end'
+}
+
 # 会动驱动栈的入口都包在 `locked` 里（见文件开头「驱动栈互斥锁」）。换驱动的入口最多等
 # 30 秒，等的多半是一次唤醒或休眠；休眠/唤醒只等 3 秒，撞上的若是装/卸驱动，它跑完自然
 # 会把链路摆好，等下去没有意义。只读的 status，以及自己是循环的 guard/watch 不加锁。
@@ -3918,10 +4008,11 @@ case "${1:-status}" in
     share) cmd_share ;;
     exclusive) cmd_exclusive ;;
     status) cmd_status ;;
+    survey) cmd_survey ;;
     guard) cmd_guard ;;
     watch) cmd_watch ;;
     *)
-        echo 'Usage: awdl-stack.sh start|boot|stop|sleep|wake|link|heal-5g|share|exclusive|status|guard|watch'
+        echo 'Usage: awdl-stack.sh start|boot|stop|sleep|wake|link|heal-5g|share|exclusive|status|survey|guard|watch'
         exit 2
         ;;
 esac

@@ -347,6 +347,47 @@ public final class CrashEvent {
         return this;
     }
 
+    /**
+     * 一段不能截断的长文本（例如驱动接口表，截掉一截整张表就作废），先整体脱敏，再按
+     * {@code chunk} 个字符切成 {@code <prefix>_1}、{@code <prefix>_2}…… 几个附加字段，尽量在换行处切。
+     * 按编号顺序原样拼回就是脱敏后的全文。返回用了几个字段。
+     */
+    public int extraChunks(String prefix, String text, int chunk) {
+        String s = Scrub.full(text);
+        if (s.isEmpty() || chunk <= 0) {
+            return 0;
+        }
+        int n = 0;
+        int at = 0;
+        while (at < s.length()) {
+            int end = Math.min(s.length(), at + chunk);
+            if (end < s.length()) {
+                int nl = s.lastIndexOf('\n', end - 1);
+                if (nl >= at + chunk / 2) {
+                    end = nl + 1;
+                }
+            }
+            extra.put(prefix + "_" + (++n), s.substring(at, end));
+            at = end;
+        }
+        return n;
+    }
+
+    /** 已经放进去的附加字段（单测用）。 */
+    Object extra(String key) {
+        return extra.get(key);
+    }
+
+    /** 已经放进去的标签（单测用）。 */
+    String tagValue(String key) {
+        return tags.get(key);
+    }
+
+    /** 顶层字段，如 {@code level}、{@code fingerprint}、{@code breadcrumbs}（单测用）。 */
+    Object field(String key) {
+        return root.get(key);
+    }
+
     /** 让同一类故障归成一组（不同 rc/阶段分开），而不是按每次不同的消息文本各成一组。 */
     public CrashEvent fingerprint(String... parts) {
         List<Object> list = new ArrayList<>();

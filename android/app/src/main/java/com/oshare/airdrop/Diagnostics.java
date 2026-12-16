@@ -310,6 +310,7 @@ public final class Diagnostics {
                 .append(" | pagesize=").append(safePageSize())
                 .append(" | abi=").append(Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "?")
                 .append('\n');
+        sb.append("SoC/驱动包: ").append(packLine(app)).append('\n');
         sb.append("LSPosed: ").append(Lsp.framework()
                 ? ("已激活 (scoped=" + Lsp.scoped() + ")")
                 : "未激活")
@@ -322,6 +323,28 @@ public final class Diagnostics {
         sb.append("Wi-Fi 规格: ").append(describeWifi(app)).append('\n');
         sb.append("蜂窝/网络: ").append(describeNetwork(app)).append('\n');
         return sb.toString();
+    }
+
+    /**
+     * 芯片与随包驱动包对这台机器的看法（不要 root）：SoC、{@code support}（OTHER_PLATFORM /
+     * NO_PACK_FOR_KERNEL / SUPPORTED / COMPAT）与候选包及档位。原厂驱动版本与每个包的接口比对
+     * 要 root，在诊断包的 {@code survey} 一节里。
+     */
+    private static String packLine(Context app) {
+        try {
+            StringBuilder out = new StringBuilder(com.oshare.airdrop.net.KernelPayload.socLabel());
+            out.append(" | support=").append(com.oshare.airdrop.net.KernelPayload.supportForDevice(app))
+                    .append(" | candidates=");
+            List<String> tiers = new ArrayList<>();
+            for (com.oshare.airdrop.net.KernelPayload.Pack p
+                    : com.oshare.airdrop.net.KernelPayload.candidatesForDevice(app)) {
+                tiers.add(p.id + "(" + p.tierFor(Build.MODEL).name().toLowerCase(Locale.US) + ")");
+            }
+            out.append(tiers.isEmpty() ? "none" : String.join(",", tiers));
+            return out.toString();
+        } catch (RuntimeException unavailable) {
+            return "?";
+        }
     }
 
     private static String describeWifi(Context app) {

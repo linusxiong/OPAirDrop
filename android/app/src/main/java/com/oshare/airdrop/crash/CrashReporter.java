@@ -8,6 +8,8 @@ import com.oshare.airdrop.Diagnostics;
 import com.oshare.airdrop.Log;
 import com.oshare.airdrop.StackState;
 import com.oshare.airdrop.hook.Lsp;
+import com.oshare.airdrop.net.DriverSetup;
+import com.oshare.airdrop.net.KernelPayload;
 import com.oshare.airdrop.net.RootInfo;
 import com.oshare.airdrop.net.Su;
 
@@ -57,7 +59,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  *       {@link ApplicationExitInfo} 里读墓碑和线程转储；</li>
  *   <li>严重故障：驱动装不上、AWDL 连续唤醒失败被暂停、{@code awdld} 在链路还在时死掉
  *       （由 {@code awdl-stack.sh} 的看护循环在 {@code files/} 里留一张 {@code fault-*.txt}）、
- *       以及几处「不该走到这里」的异常兜底。</li>
+ *       以及几处「不该走到这里」的异常兜底；</li>
+ *   <li>还没有合用驱动包的 SM8850 手机的机型、系统版本与 Wi-Fi 驱动接口表（{@link DeviceReport}，
+ *       有自己的去重与内容范围）。</li>
  * </ul>
  *
  * <p># 不发什么
@@ -272,6 +276,8 @@ public final class CrashReporter {
      * </ul>
      * 不报：没 root / 授权失效 / 另一个驱动操作在跑（{@code problem} 非空）、机型或内核不支持
      * （{@code preflight}）、上次残留要求重启（{@code precondition}）——这些是环境，不是故障。
+     * 其中 rc=21（有候选包但接口都对不上）与 rc=22（没有合用的包）交给 {@link DeviceReport}：
+     * 它只管 SM8850，报的是适配要的东西，不是故障。
      */
     public static void driverResult(int code, String problem, StackState.State state,
                                     List<String> output) {
@@ -286,12 +292,11 @@ public final class CrashReporter {
         if (state != null && !state.stale() && state.failed()) {
             String stage = state.stage();
             int rc = state.rc();
-            if (rc == 21) {
-                // Not a bug, but the census the driver packs need: which systems (KMI
-                // generation, ROM build) people run that no bundled pack serves yet.
-                severe("driver-unsupported", "no driver for this system: " + state.detail(),
-                        "receipt: " + state.line(),
-                        state.unsupportedKind());
+            String unsupported = DeviceReport.kindForFailure(problem, rc, stage);
+            if (unsupported != null) {
+                // Not a bug, but the census the driver packs need: an SM8850 phone that no
+                // bundled pack serves, with what it takes to build one (DeviceReport).
+                deviceReport(unsupported, "receipt: " + state.line());
                 return;
             }
             if ("preflight".equals(stage) || "precondition".equals(stage)
@@ -394,8 +399,164 @@ public final class CrashReporter {
             scanFaultFiles(true);
             scanLastKmsg(true);
             flush();
+            // Before root is known the check waits for the probe the app runs anyway
+            // (onRootKnown): a report sent now would be a basic one followed by a full one.
+            if (RootInfo.get().checked) {
+                deviceReportCheck();
+            }
         } catch (Throwable failed) {
             android.util.Log.w(TAG, "crash-report| startup scan failed", failed);
+        }
+    }
+
+    // ------------------------------------------------------------------ 没有合用驱动包的 SM8850 手机
+
+    /**
+     * {@link RootInfo} 的一轮探测结束时调用（授权与否都调）：探测是 App 自己本来就要跑的，
+     * 这里只借它的结果，从不为了上报去探测或弹授权框。
+     */
+    public static void onRootKnown() {
+        if (app == null || !enabled(app)) {
+            return;
+        }
+        AppExecutors.io().execute(() -> {
+            try {
+                deviceReportCheck();
+            } catch (Throwable failed) {
+                android.util.Log.w(TAG, "crash-report| device report check failed", failed);
+            }
+        });
+    }
+
+    /**
+     * 不按安装也知道的那一种：本机连一个候选包都没有（{@link DeviceReport#KIND_NO_PACK}）。
+     * 此前只发过基本报告的（当时没有 root），有 root 之后补一条完整的，种类照旧。
+     */
+    private static void deviceReportCheck() {
+        if (app == null || !enabled(app)) {
+            return;
+        }
+        if (KernelPayload.candidatesForDevice(app).isEmpty()) {
+            deviceReportNow(DeviceReport.KIND_NO_PACK, "");
+            return;
+        }
+        String earlier = DeviceReport.basicKind(deviceFacts(), deviceStore());
+        if (earlier != null && RootInfo.get().granted) {
+            deviceReportNow(earlier, "");
+        }
+    }
+
+    /** 在后台跑 {@link #deviceReportNow}。 */
+    private static void deviceReport(String kind, String receipt) {
+        if (app == null || !enabled(app)) {
+            return;
+        }
+        AppExecutors.io().execute(() -> {
+            try {
+                deviceReportNow(kind, receipt);
+            } catch (Throwable failed) {
+                android.util.Log.w(TAG, "crash-report| device report failed", failed);
+            }
+        });
+    }
+
+    private static void deviceReportNow(String kind, String receipt) {
+        Context c = app;
+        if (c == null) {
+            return;
+        }
+        DeviceReport.Outcome outcome = DeviceReport.maybeSend(enabled(c), deviceFacts(), kind, receipt,
+                RootInfo.get().granted, () -> DriverSetup.survey(c), deviceStore(),
+                CrashReporter::sendNow, System.currentTimeMillis());
+        if (outcome != DeviceReport.Outcome.DUPLICATE && outcome != DeviceReport.Outcome.OUT_OF_SCOPE) {
+            Log.i(TAG, "crash-report| device report " + kind + ": " + outcome);
+        }
+    }
+
+    private static DeviceReport.Facts deviceFacts() {
+        DeviceReport.Facts f = new DeviceReport.Facts();
+        Context c = app;
+        f.manufacturer = Build.MANUFACTURER;
+        f.brand = Build.BRAND;
+        f.model = Build.MODEL;
+        f.device = Build.DEVICE;
+        f.build = prop("ro.build.display.id");
+        f.android = Build.VERSION.RELEASE;
+        f.sdk = Build.VERSION.SDK_INT;
+        f.kernel = uname();
+        f.soc = Build.SOC_MODEL;
+        f.board = prop("ro.board.platform");
+        f.appId = c != null ? c.getPackageName() : "";
+        f.appVersion = BuildConfig.VERSION_NAME;
+        f.appBuild = String.valueOf(BuildConfig.VERSION_CODE);
+        f.environment = BuildConfig.DEBUG ? "debug" : "release";
+        if (c != null) {
+            for (KernelPayload.Pack p : KernelPayload.bundled(c)) {
+                f.packs.add(p.id);
+            }
+            List<String> tiers = new ArrayList<>();
+            for (KernelPayload.Pack p : KernelPayload.candidatesForDevice(c)) {
+                tiers.add(p.id + ":" + p.tierFor(Build.MODEL).name().toLowerCase(Locale.US));
+            }
+            f.candidates = String.join(" ", tiers);
+        }
+        return f;
+    }
+
+    private static final String KEY_DEVICE_REPORT = "device_report.";
+
+    private static DeviceReport.Store deviceStore() {
+        SharedPreferences p = prefs(app);
+        return new DeviceReport.Store() {
+            @Override
+            public String get(String key) {
+                return p.getString(KEY_DEVICE_REPORT + key, null);
+            }
+
+            @Override
+            public void put(String key, String value) {
+                p.edit().putString(KEY_DEVICE_REPORT + key, value).apply();
+            }
+        };
+    }
+
+    /**
+     * 发一条事件，不进待发目录：{@link DeviceReport} 的内容下次随时能重采，失败了不记为已发、
+     * 下次再来就是。每天的总上限、429 退避与离线判断与 {@link #flushOnce} 相同。
+     */
+    private static boolean sendNow(String body) {
+        Context c = app;
+        if (c == null || dsn == null || !enabled(c)) {
+            return false;
+        }
+        SharedPreferences p = prefs(c);
+        long now = System.currentTimeMillis();
+        if (now < p.getLong(KEY_RETRY_AT, 0L) || !online()) {
+            return false;
+        }
+        if (!takeDailyBudget(p)) {
+            return false;
+        }
+        String client = "opairdrop-android/" + BuildConfig.VERSION_NAME;
+        try {
+            Sentry.Response r = Sentry.post(dsn, body, client, TIMEOUT_MS, true);
+            if (r.code == 400 || r.code == 413 || r.code == 415) {
+                r = Sentry.post(dsn, body, client, TIMEOUT_MS, false);
+            }
+            if (r.accepted()) {
+                return true;
+            }
+            if (r.code == 429) {
+                p.edit().putLong(KEY_RETRY_AT, now + Math.max(r.retryAfterMs, 60_000L)).apply();
+            }
+            if (!r.rejectedForGood()) {
+                giveBackDailyBudget(p);
+            }
+            Log.i(TAG, "crash-report| device report not taken: http " + r.code);
+            return false;
+        } catch (IOException | RuntimeException offline) {
+            giveBackDailyBudget(p);
+            return false;
         }
     }
 
@@ -956,6 +1117,7 @@ public final class CrashReporter {
             putTail(extra, "daemon_hans_log", c.daemonLogs.get("hans.log"), 4 * 1024);
             putTail(extra, "pstore", c.pstore, 16 * 1024);
             putTail(extra, "settings", c.settings, 4 * 1024);
+            putTail(extra, "pack_survey", c.survey, 8 * 1024);
             extra.put("context_collected", CrashEvent.iso(System.currentTimeMillis())
                     + (c.rootOk ? "" : " (no root: snapshot only)"));
             return event.toString();

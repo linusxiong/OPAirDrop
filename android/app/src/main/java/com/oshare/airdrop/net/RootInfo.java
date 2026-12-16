@@ -113,6 +113,9 @@ public final class RootInfo {
                 } catch (Throwable ignored) {
                 }
                 cached = new Snapshot(true, granted, manager[0], manager[1]);
+                // The unsupported-device report waits for this answer instead of asking su
+                // itself (it never causes a root prompt).
+                com.oshare.airdrop.crash.CrashReporter.onRootKnown();
             } finally {
                 synchronized (PROBE_LOCK) {
                     probing = false;

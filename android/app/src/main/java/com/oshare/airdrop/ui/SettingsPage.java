@@ -528,7 +528,8 @@ public final class SettingsPage {
 
         card.addView(chrome.divider(), chrome.insetDivider());
 
-        // 崩溃报告：只发崩溃与严重故障（驱动装不上、守护进程死掉），默认打开，可关。
+        // 崩溃报告：崩溃与严重故障（驱动装不上、守护进程死掉），以及还没有合用驱动的 SM8850
+        // 手机的机型、系统版本与 Wi-Fi 驱动接口表（crash/DeviceReport），默认打开，可关。
         boolean reportOn = CrashReporter.enabled(host);
         LinearLayout reportTrailing = chrome.row();
         reportTrailing.setGravity(Gravity.CENTER_VERTICAL);
@@ -544,11 +545,11 @@ public final class SettingsPage {
                 IconView.SHIELD,
                 L10n.tr("崩溃报告", "當機報告", "Crash reports", "クラッシュレポート", "충돌 보고"),
                 L10n.tr(
-                        "仅上传崩溃与严重故障，已脱敏，不含文件与设备名",
-                        "僅上傳當機與嚴重故障，已去識別化，不含檔案與裝置名稱",
-                        "Only crashes and severe faults, redacted; no files or device names",
-                        "クラッシュと重大な障害のみ送信（匿名化、ファイル名・端末名なし）",
-                        "충돌과 심각한 오류만 전송(익명화, 파일·기기 이름 제외)"),
+                        "上传崩溃与严重故障；暂不支持的 SM8850 手机另发机型、系统版本与 Wi-Fi 驱动接口表。已脱敏，不含文件与设备名",
+                        "上傳當機與嚴重故障；暫不支援的 SM8850 手機另傳機型、系統版本與 Wi-Fi 驅動介面表。已去識別化，不含檔案與裝置名稱",
+                        "Crashes and severe faults; on an SM8850 phone that is not supported yet, also its model, system version and Wi-Fi driver interface table. Redacted; no files or device names",
+                        "クラッシュと重大な障害を送信。未対応の SM8850 端末では機種・システムバージョン・Wi-Fi ドライバのインターフェース表も送信（匿名化、ファイル名・端末名なし）",
+                        "충돌과 심각한 오류를 전송합니다. 아직 지원되지 않는 SM8850 기기는 모델, 시스템 버전, Wi-Fi 드라이버 인터페이스 표도 전송합니다(익명화, 파일·기기 이름 제외)"),
                 reportTrailing);
         chrome.addRow(card, reportRow, chrome.rowHeight());
         chrome.setRowAction(reportRow, true, Scheme.CORNERS_BOTTOM, () -> {

@@ -187,6 +187,14 @@ public final class DiagBundle {
             probePool.shutdown();
         }
         snapshot.append(probe.snapshotSection);
+        // How the factory Wi-Fi stack looks to each driver pack: factory driver version,
+        // every pack's modcheck verdict with all mismatched symbols, and the ABI table that
+        // `tools/abi-check.py` checks a new pack against. Read-only; only with root granted.
+        if (probe.rootOk) {
+            String survey = com.oshare.airdrop.net.DriverSetup.survey(app);
+            snapshot.append("===== 驱动包比对 (awdl-stack.sh survey) =====\n")
+                    .append(survey == null ? "未能运行\n" : survey);
+        }
 
         byte[] zipBytes = buildZipBytes(
                 snapshot.toString(),
@@ -408,6 +416,8 @@ public final class DiagBundle {
     public static final class ReportContext {
         public final boolean rootOk;
         public final String snapshot;
+        /** {@code awdl-stack.sh survey} without its ABI table (that one is for unsupported phones only). */
+        public final String survey;
         public final String dmesg;
         public final Map<String, String> daemonLogs;
         public final String pstore;
@@ -415,8 +425,14 @@ public final class DiagBundle {
 
         ReportContext(boolean rootOk, String snapshot, String dmesg, Map<String, String> daemonLogs,
                       String pstore, String settings) {
+            this(rootOk, snapshot, dmesg, daemonLogs, pstore, settings, "");
+        }
+
+        ReportContext(boolean rootOk, String snapshot, String dmesg, Map<String, String> daemonLogs,
+                      String pstore, String settings, String survey) {
             this.rootOk = rootOk;
             this.snapshot = snapshot;
+            this.survey = survey == null ? "" : survey;
             this.dmesg = dmesg;
             this.daemonLogs = daemonLogs;
             this.pstore = pstore;
@@ -479,8 +495,33 @@ public final class DiagBundle {
         }
         RootProbe probe = probeRootDetails(app);
         snapshot.append(summarizeRootModules(probe.snapshotSection));
+        String survey = probe.rootOk ? withoutAbiTable(com.oshare.airdrop.net.DriverSetup.survey(app)) : "";
         return new ReportContext(probe.rootOk, snapshot.toString(), probe.dmesgSection,
-                probe.daemonLogs, probe.pstoreSection, settingsText);
+                probe.daemonLogs, probe.pstoreSection, settingsText, survey);
+    }
+
+    /** A survey without its {@code ABIDUMP} block: ~20 KB that a driver failure report does not need. */
+    static String withoutAbiTable(String survey) {
+        if (survey == null) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(Math.min(survey.length(), 16 * 1024));
+        boolean inTable = false;
+        for (String line : survey.split("\n", -1)) {
+            if (line.startsWith("ABIDUMP 1 ")) {
+                inTable = true;
+                out.append("ABIDUMP (table omitted)\n");
+                continue;
+            }
+            if (inTable) {
+                inTable = !line.startsWith("ABIDUMP end");
+                continue;
+            }
+            if (!line.isEmpty()) {
+                out.append(line).append('\n');
+            }
+        }
+        return out.toString();
     }
 
     private static final class RootProbe {

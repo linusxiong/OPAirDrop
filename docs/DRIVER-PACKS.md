@@ -89,7 +89,9 @@ kernel/packs/<id>/
 1. **构建时**，由 `android/app/build.gradle` 的 `stageKernelAssets` 完成：
    1. 读每个 `kernel/packs/*/pack.json`，校验字段；
    2. 把模块解压为 APK 里的文件名；
-   3. 为每个包生成 `assets/kernel/pack-<id>.env`（给脚本）和一行 `assets/kernel/packs.tsv`（给 App），再统一写进 `SHA256SUMS`。
+   3. 为每个包生成 `assets/kernel/pack-<id>.env`（给脚本）和一行 `assets/kernel/packs.tsv`（给 App）；
+   4. 把所有包的模块导入的符号名去重排好，写进 `assets/kernel/pack-symbols.txt`（给 `awdld abidump`，见下文「没有合用包的手机」）；
+   5. 最后统一写进 `SHA256SUMS`。
 
    文件名冲突、缺模块、id 重复、字段里有引号或换行时，构建直接失败。
 2. **App 侧**，由 `KernelPayload.candidatesForDevice()` 读 `packs.tsv`，按下文「挑包顺序」找出本机的全部候选包并排好，不需要 root：
@@ -141,6 +143,27 @@ App（`KernelPayload.candidates`）、脚本（`matching_packs`）和开机守�
 
 一加 15 的海外 16.0.10.601 与 ColorOS 17 机型相同、KMI 都是 `android16-6`，只在 cfg80211 的一个导出 CRC 上不同，所以有 `op15-kmi6` 与 `op15-kmi6a17` 两个包。两个都解到手机上，`select_pack_by_abi` 挑对得上的那个。
 
+## 没有合用包的手机：自动上报与离线核对
+
+为了不再找机主要截图，没有合用包的 SM8850 手机会通过崩溃报告（GlitchTip）自己报上来（`crash/DeviceReport.java`）：
+
+- **什么时候**：启动时 App 自己的候选检查就是空的（没人按安装也会报）；或者安装时预检 `rc=22`（没有合用的包）、`rc=21`（有候选但接口都对不上或无法确认）。只报 SM8850 / canoe；没 root、另一个驱动操作在跑、要求重启的情况不报；
+- **报什么**：不要 root 的基本字段（机型、ROM 版本号、Android 版本、`uname -r`、SoC 与平台、随包的包和本机候选）；Root 已经授权过时再加 `awdl-stack.sh survey` 的结果：Wi-Fi 的 PCI id、已加载的原厂 qca 模块、它的 qcacld 版本与 vermagic、原厂 `wonder.ko` 在不在、cnss2 是否导出 `cnss_set_vendor_wonder_priv_data`、每个包的比对结论（`modcheck --list` 列出所有对不上与缺失的符号），以及**接口表**；
+- **接口表**：`awdld abidump --names pack-symbols.txt`，随包所有模块导入的每个符号，在手机已加载的原厂模块里是什么 CRC（或 `conflict`、`present`、`absent`、`unknown`）。约 665 个符号、19 KB，首行带版本、末行带行数与 CRC-32，截断或被改动一眼就能看出来；事件里按 8 KB 切成 `abi_table_1…N` 几个附加字段，不截断。没有 Root 时写 `abi_table=missing`，以后有了 Root 会再补一条完整的；
+- **限流与隐私**：同一个（ROM 版本号 + App 版本 + 随包的包集合）最多一条基本、一条完整报告，只有服务器收下才记为已发；照旧受每天上限约束。设置里的「崩溃报告」关掉时什么都不采、不发。不带序列号、IMEI、MAC、SSID、账号、设备名、对端名、文件名，也不带运行日志；全部过 `Scrub`。归组按「机型 + KMI 代数 + 种类（no-pack / mismatch）」，ROM 版本号与内核是标签。
+
+维护者拿到一条事件后，把 GlitchTip 里事件的 JSON 存下来，对仓库里所有包离线核对：
+
+```sh
+tools/abi-check.py event.json                    # 默认核对 kernel/packs 下的每个包
+tools/abi-check.py --packs /path/to/packs event.json
+GLITCHTIP_TOKEN=… tools/abi-check.py --fetch <事件 JSON 的 URL>
+```
+
+它按与 `awdld modcheck` 相同的规则给出每个包 `ok`、`fail`（列出每个 `differ <符号> want=… have=…` 和 `missing <符号>`）或 `noverdict`，最后一行 `fits: …`。表被截断或改动时直接拒绝（退出码 2），不给结论。新编的包放进 `--packs` 指向的目录就能先对着真实用户的系统验一遍，再决定发不发。
+
+在自己手机上看同样的东西：`su -c 'BASE=/data/data/com.oshare.airdrop.sm8850/files/kernel sh $BASE/awdl-stack.sh survey'`（只读：不拿锁、不装卸模块、不碰 Wi-Fi）。导出的诊断包里也有这一节。
+
 ## 加一个新机型
 
 前提：Wi-Fi 是 **WCN7851**（PCI `17cb:110e`，原厂驱动 `qca_cld3_peach_v2.ko`）。
@@ -149,7 +172,7 @@ App（`KernelPayload.candidates`）、脚本（`matching_packs`）和开机守�
 2. 把 `kernel/source/` 的改动三方合并进去。base 是 SM8750 原始树，theirs 是 SM8750 + overlay，ours 是新机型的树。原厂已有同样的 Google passthru 代码时，保留原厂版本。合并时要留意：
    - 固件差异，例如 GNG2.0 要求 vdev start 前已有 BSS peer、第 7 个 TDLS peer 会触发固件断言；
    - 原厂是否已带 wonder、provider、minstrel。
-3. 编出 `qca_cld3_peach_v2.ko` 和 `wonder.ko`，然后做 ABI 核对：用 `tools/kernel/module_abi.py` 对比手机上原厂模块的 `__versions`。共有符号的 CRC 必须全部一致；新增的导入，要在原厂其他模块或 `abi.stg` 里找到相同的 CRC。拿不到原厂模块时，`awdld modcheck` 会在用户手机上做同样的核对，对不上就不装。
+3. 编出 `qca_cld3_peach_v2.ko` 和 `wonder.ko`，然后做 ABI 核对：用 `tools/kernel/module_abi.py` 对比手机上原厂模块的 `__versions`。共有符号的 CRC 必须全部一致；新增的导入，要在原厂其他模块或 `abi.stg` 里找到相同的 CRC。拿不到原厂模块、但有那台机器的上报事件时，用 `tools/abi-check.py` 对它的接口表核对；都没有时，`awdld modcheck` 会在用户手机上做同样的核对，对不上就不装。
 4. 处理并登记模块：
    1. `llvm-strip --strip-debug`；
    2. `gzip -9 -n`，放进 `kernel/packs/<id>/`；

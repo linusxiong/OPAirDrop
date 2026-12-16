@@ -206,6 +206,68 @@ def sha256 = { File file ->
 // changes with every `cargo build`. A stale hash would make the on-device `sha256sum -c`
 // refuse a payload that is in fact the one just built — and the script would then load the
 // previous daemon, which is the failure mode this whole task exists to make impossible.
+// The names a kernel module imports, from `__versions` (64-byte records: CRC, then a
+// 56-byte name) and the extended `__version_ext_names` table: the same two sections
+// `awdld modcheck` reads. Only section headers and those two tables are touched.
+def moduleImports = { File ko ->
+    byte[] b = ko.bytes
+    def le = java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    if (b.length < 64 || b[0] != 0x7f || b[1] != 0x45 || b[2] != 0x4c || b[3] != 0x46
+            || b[4] != 2 || b[5] != 1) {
+        throw new GradleException("${ko.name}: not a little-endian ELF64 module")
+    }
+    long shoff = le.getLong(0x28)
+    int shentsize = le.getShort(0x3a) & 0xffff
+    int shnum = le.getShort(0x3c) & 0xffff
+    int shstrndx = le.getShort(0x3e) & 0xffff
+    if (shentsize != 64 || shnum == 0 || shstrndx >= shnum || shoff + (long) shnum * 64 > b.length) {
+        throw new GradleException("${ko.name}: unexpected section table")
+    }
+    def section = { int i ->
+        int at = (int) (shoff + i * 64L)
+        long off = le.getLong(at + 24)
+        long size = le.getLong(at + 32)
+        if (off + size > b.length) {
+            throw new GradleException("${ko.name}: truncated section ${i}")
+        }
+        [name: le.getInt(at), type: le.getInt(at + 4), off: (int) off, size: (int) size]
+    }
+    def names = section(shstrndx)
+    def cstr = { int from, int limit ->
+        int end = from
+        while (end < limit && b[end] != 0) {
+            end++
+        }
+        new String(b, from, end - from, 'UTF-8')
+    }
+    Set<String> out = new TreeSet<>()
+    (0..<shnum).each { int i ->
+        def s = section(i)
+        if (s.type == 8) {
+            return
+        }
+        String sname = cstr(names.off + s.name, names.off + names.size)
+        if (sname == '__versions') {
+            for (int r = s.off; r + 64 <= s.off + s.size; r += 64) {
+                String n = cstr(r + 8, r + 64)
+                if (n) {
+                    out << n
+                }
+            }
+        } else if (sname == '__version_ext_names') {
+            int p = s.off
+            while (p < s.off + s.size) {
+                String n = cstr(p, s.off + s.size)
+                if (n) {
+                    out << n
+                }
+                p += n.getBytes('UTF-8').length + 1
+            }
+        }
+    }
+    out
+}
+
 // Out-of-tree driver packs: `-PextraDriverPacks=/path/to/packs[:/another]` (docs/DRIVER-PACKS.md).
 def extraPackDirs = ((project.findProperty('extraDriverPacks') ?: '') as String)
         .split(File.pathSeparator).findAll { it }.collect { new File(it).canonicalFile }
@@ -268,6 +330,9 @@ def stageKernelAssets = tasks.register('stageKernelAssets') {
         }
         Set<String> seenIds = []
         List<String> index = ['# id\tboards\tsoc_models\tkernel_glob\tfactory_wonder\tqca\twonder\tprovider\tmac80211\tqca_params\ttitle\tmodels\tdriver_version']
+        // Every symbol any pack's modules import: `awdld abidump --names` reports the factory
+        // CRC of each, so an unsupported phone's report can be checked against a new pack.
+        SortedSet<String> packSymbols = new TreeSet<>()
         packs.each { pack ->
             def json = pack.json
             String id = pack.id
@@ -355,9 +420,14 @@ def stageKernelAssets = tasks.register('stageKernelAssets') {
             index << [id, boards, socs, kernelGlob, factoryWonder, staged.qca, staged.wonder,
                       staged.provider ?: '', staged.mac80211 ?: '', qcaParams, title, models,
                       driverVersion].join('\t')
+            staged.values().each { String name -> packSymbols.addAll(moduleImports(new File(dir, name))) }
             logger.lifecycle("driver pack ${id}: ${staged.values().join(', ')}")
         }
         new File(dir, 'packs.tsv').text = index.join('\n') + '\n'
+        if (packSymbols.isEmpty()) {
+            throw new GradleException("no imported symbols found in the driver packs' modules")
+        }
+        new File(dir, 'pack-symbols.txt').text = packSymbols.join('\n') + '\n'
         [new File(kernelSrc, 'wonder-ven'), stackScript, awdld].each { File source ->
             new File(dir, source.name).withOutputStream { out ->
                 source.withInputStream { input -> input.transferTo(out) }

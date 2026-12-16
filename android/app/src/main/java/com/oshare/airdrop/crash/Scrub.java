@@ -64,6 +64,15 @@ public final class Scrub {
         return scrub(raw.length() > MAX_FIELD * 4 ? raw.substring(0, MAX_FIELD * 4) : raw);
     }
 
+    /**
+     * The rules of {@link #text} without its length cap, for text that is then split over
+     * several extras ({@link CrashEvent#extraChunks}) rather than cut: scrubbing chunk by
+     * chunk would miss a pattern that straddles two of them.
+     */
+    public static String full(String raw) {
+        return raw == null || raw.isEmpty() ? "" : scrub(raw);
+    }
+
     /** The rules of {@link #text} without its length cap. */
     private static String scrub(String raw) {
         String s = DiagSanitizer.sanitizeText(raw);
