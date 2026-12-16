@@ -938,7 +938,7 @@ preflight_check() {
     _pci_wifi_seen=0
     _pci_match=0
     _pci_list=
-    for _pdev in /sys/bus/pci/devices/*; do
+    for _pdev in "$SYS_PCI"/*; do
         [ -r "$_pdev/vendor" ] && [ -r "$_pdev/device" ] || continue
         _pv=$(cat "$_pdev/vendor" 2>/dev/null || true)
         _pd=$(cat "$_pdev/device" 2>/dev/null || true)
