@@ -254,6 +254,124 @@ public class DeviceReportTest {
         }
     }
 
+    // ------------------------------------------------------------------ tap-free check at start
+
+    static String fitSurvey(String table, String... packs) throws Exception {
+        StringBuilder s = new StringBuilder("SURVEY 1\nSURVEY wifi pci=17cb:110e loaded_qca=qca_cld3_peach_v2 ours=no"
+                + " stock_qca=qca_cld3_peach_v2.ko driver_version=5.2.1.144V vermagic=x factory_wonder=yes"
+                + " wonder_hook=exported\n");
+        for (String p : packs) {
+            s.append(p).append('\n');
+        }
+        return s.append(table).append("SURVEY end\n").toString();
+    }
+
+    private DeviceReport.Fit atStart(DeviceReport.Facts f, boolean enabled, boolean root, boolean ours,
+            String survey) {
+        return DeviceReport.checkFitAtStart(enabled, f, root, ours, () -> {
+            surveys++;
+            return survey;
+        }, store, transport, 1_765_000_000_000L);
+    }
+
+    @Test
+    public void theFitOfASurveyIsJudgedOnThisPhonesCandidatesOnly() throws Exception {
+        String t = sampleTable();
+        assertEquals(DeviceReport.Fit.MISMATCH, DeviceReport.fitOf(fitSurvey(t,
+                "SURVEY pack op15-kmi6 tier=compat kernel=6.12.*-android16-6* driver_version=- verdict=fail",
+                "SURVEY pack op15-kmi6a17 tier=compat kernel=6.12.*-android16-6* driver_version=- verdict=noverdict",
+                "SURVEY pack canoe tier=other-kernel kernel=6.12.*-android16-5* driver_version=- verdict=ok")));
+        assertEquals(DeviceReport.Fit.FITS, DeviceReport.fitOf(fitSurvey(t,
+                "SURVEY pack op15-kmi6 tier=compat kernel=6.12.*-android16-6* driver_version=- verdict=fail",
+                "SURVEY pack op15-kmi6a17 tier=named kernel=6.12.*-android16-6* driver_version=- verdict=ok")));
+        assertEquals("no candidate lines", DeviceReport.Fit.UNKNOWN, DeviceReport.fitOf(fitSurvey(t,
+                "SURVEY pack canoe tier=other-kernel kernel=6.12.*-android16-5* driver_version=- verdict=fail")));
+        assertEquals("our own driver in the kernel", DeviceReport.Fit.UNKNOWN, DeviceReport.fitOf(fitSurvey(t,
+                "SURVEY pack x tier=compat kernel=* driver_version=- verdict=fail").replace("ours=no", "ours=yes")));
+        assertEquals(DeviceReport.Fit.UNKNOWN, DeviceReport.fitOf(null));
+    }
+
+    /** No tap: root granted, our driver out of the kernel, a key not checked yet -- one survey, one report. */
+    @Test
+    public void candidatesThatAllFailAreReportedWithoutATap() throws Exception {
+        DeviceReport.Facts f = findX9Ultra();
+        f.kernel = "6.12.69-android16-6-g5fd39602326e-ab16372235-4k";
+        String mismatch = fitSurvey(sampleTable(),
+                "SURVEY pack op15-kmi6 tier=compat kernel=6.12.*-android16-6* driver_version=- verdict=fail",
+                "SURVEY pack op15-kmi6a17 tier=compat kernel=6.12.*-android16-6* driver_version=- verdict=fail");
+        assertEquals(DeviceReport.Fit.MISMATCH, atStart(f, true, true, false, mismatch));
+        assertEquals(1, surveys);
+        assertEquals(1, sent.size());
+        assertTrue(sent.get(0), sent.get(0).contains("\"unsupported\":\"mismatch\""));
+        assertTrue(sent.get(0), sent.get(0).contains("\"report\":\"full\""));
+        assertTrue(sent.get(0), sent.get(0).contains("\"kmi\":\"android16-6\""));
+        // Checked for this key: no second survey, no second report.
+        assertEquals(DeviceReport.Fit.UNKNOWN, atStart(f, true, true, false, mismatch));
+        assertEquals(1, surveys);
+        assertEquals(1, sent.size());
+        // A new ROM build is a new key: asked again.
+        f.build = "PMA120_16.0.10.300(CN01)";
+        assertEquals(DeviceReport.Fit.MISMATCH, atStart(f, true, true, false, mismatch));
+        assertEquals(2, sent.size());
+    }
+
+    @Test
+    public void aFittingCandidateSendsNothing() throws Exception {
+        DeviceReport.Facts f = findX9Ultra();
+        String fits = fitSurvey(sampleTable(),
+                "SURVEY pack op15-kmi6a17 tier=compat kernel=6.12.*-android16-6* driver_version=- verdict=ok");
+        assertEquals(DeviceReport.Fit.FITS, atStart(f, true, true, false, fits));
+        assertTrue(sent.isEmpty());
+        assertEquals(DeviceReport.Fit.UNKNOWN, atStart(f, true, true, false, fits));
+        assertEquals(1, surveys);
+    }
+
+    @Test
+    public void theTapFreeCheckNeedsRootOurDriverOutAndAnSm8850() throws Exception {
+        DeviceReport.Facts f = findX9Ultra();
+        String mismatch = fitSurvey(sampleTable(),
+                "SURVEY pack op15-kmi6 tier=compat kernel=* driver_version=- verdict=fail");
+        assertEquals(DeviceReport.Fit.UNKNOWN, atStart(f, true, false, false, mismatch));
+        assertEquals(DeviceReport.Fit.UNKNOWN, atStart(f, true, true, true, mismatch));
+        assertEquals("no su without root, none with our driver loaded", 0, surveys);
+        // Our driver came up between the receipt and the survey: no verdict, not marked checked.
+        assertEquals(DeviceReport.Fit.UNKNOWN, atStart(f, true, true, false, mismatch.replace("ours=no", "ours=yes")));
+        assertEquals(1, surveys);
+        assertEquals(DeviceReport.Fit.MISMATCH, atStart(f, true, true, false, mismatch));
+        assertEquals(2, surveys);
+        DeviceReport.Facts other = findX9Ultra();
+        other.soc = "SM8750";
+        other.board = "sun";
+        assertEquals(DeviceReport.Fit.UNKNOWN, atStart(other, true, true, false, mismatch));
+        assertEquals(2, surveys);
+        assertEquals(1, sent.size());
+    }
+
+    @Test
+    public void withTheSwitchOffTheCheckStillDrivesTheChipRowButSendsNothing() throws Exception {
+        DeviceReport.Facts f = findX9Ultra();
+        String mismatch = fitSurvey(sampleTable(),
+                "SURVEY pack op15-kmi6 tier=compat kernel=* driver_version=- verdict=fail");
+        assertEquals(DeviceReport.Fit.MISMATCH, atStart(f, false, true, false, mismatch));
+        assertTrue(sent.isEmpty());
+        assertEquals(DeviceReport.Fit.UNKNOWN, atStart(f, false, true, false, mismatch));
+    }
+
+    @Test
+    public void aFailedUploadAtStartIsTriedAgainNextStart() throws Exception {
+        DeviceReport.Facts f = findX9Ultra();
+        String mismatch = fitSurvey(sampleTable(),
+                "SURVEY pack op15-kmi6 tier=compat kernel=* driver_version=- verdict=fail");
+        serverTakesIt = false;
+        assertEquals(DeviceReport.Fit.MISMATCH, atStart(f, true, true, false, mismatch));
+        assertTrue(sent.isEmpty());
+        serverTakesIt = true;
+        assertEquals(DeviceReport.Fit.MISMATCH, atStart(f, true, true, false, mismatch));
+        assertEquals(1, sent.size());
+        assertEquals(2, surveys);
+        assertEquals(DeviceReport.Fit.UNKNOWN, atStart(f, true, true, false, mismatch));
+    }
+
     // ------------------------------------------------------------------ fixtures
 
     /**

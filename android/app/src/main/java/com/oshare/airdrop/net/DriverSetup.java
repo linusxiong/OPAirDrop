@@ -305,6 +305,7 @@ public final class DriverSetup {
                 AwdlPower.evaluate(context);
             }
             if (answered) {
+                rememberFit(context, result);
                 RootInfo.probe(context, null);
                 // 装不上（且不是没 root、机型不支持这类环境原因）才上报；判据在 CrashReporter 里。
                 CrashReporter.driverResult(result.code(), result.problem(), result.state(),
@@ -316,6 +317,23 @@ public final class DriverSetup {
             if (answered) {
                 RUNNING.set(false);
             }
+        }
+    }
+
+    /**
+     * What an install says about the bundled drivers on this system, for the home page's chip
+     * row: a driver that came up fits; an rc=21 that found every pack's interface mismatched
+     * (not merely unverifiable) does not.
+     */
+    private static void rememberFit(Context context, Result result) {
+        StackState.State st = result.state();
+        if (st == null || !st.present() || st.stale()) {
+            return;
+        }
+        if (result.code() == 0 && !st.failed()) {
+            KernelPayload.rememberFit(context, true);
+        } else if (st.failed() && st.rc() == 21 && !st.interfaceUnverified()) {
+            KernelPayload.rememberFit(context, false);
         }
     }
 

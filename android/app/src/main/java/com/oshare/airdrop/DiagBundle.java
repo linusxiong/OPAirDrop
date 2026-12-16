@@ -416,8 +416,6 @@ public final class DiagBundle {
     public static final class ReportContext {
         public final boolean rootOk;
         public final String snapshot;
-        /** {@code awdl-stack.sh survey} without its ABI table (that one is for unsupported phones only). */
-        public final String survey;
         public final String dmesg;
         public final Map<String, String> daemonLogs;
         public final String pstore;
@@ -425,14 +423,8 @@ public final class DiagBundle {
 
         ReportContext(boolean rootOk, String snapshot, String dmesg, Map<String, String> daemonLogs,
                       String pstore, String settings) {
-            this(rootOk, snapshot, dmesg, daemonLogs, pstore, settings, "");
-        }
-
-        ReportContext(boolean rootOk, String snapshot, String dmesg, Map<String, String> daemonLogs,
-                      String pstore, String settings, String survey) {
             this.rootOk = rootOk;
             this.snapshot = snapshot;
-            this.survey = survey == null ? "" : survey;
             this.dmesg = dmesg;
             this.daemonLogs = daemonLogs;
             this.pstore = pstore;
@@ -495,13 +487,12 @@ public final class DiagBundle {
         }
         RootProbe probe = probeRootDetails(app);
         snapshot.append(summarizeRootModules(probe.snapshotSection));
-        String survey = probe.rootOk ? withoutAbiTable(com.oshare.airdrop.net.DriverSetup.survey(app)) : "";
         return new ReportContext(probe.rootOk, snapshot.toString(), probe.dmesgSection,
-                probe.daemonLogs, probe.pstoreSection, settingsText, survey);
+                probe.daemonLogs, probe.pstoreSection, settingsText);
     }
 
     /** A survey without its {@code ABIDUMP} block: ~20 KB that a driver failure report does not need. */
-    static String withoutAbiTable(String survey) {
+    public static String withoutAbiTable(String survey) {
         if (survey == null) {
             return "";
         }

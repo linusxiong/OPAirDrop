@@ -4135,7 +4135,9 @@ cmd_survey() {
         grep -qw cnss_set_vendor_wonder_priv_data "$PROC_KALLSYMS" 2>/dev/null && _sv_hook=exported
     fi
     _sv_lq=$(loaded_qca_variant)
-    say "SURVEY wifi pci=${_sv_pci:-none} loaded_qca=${_sv_lq:-none} stock_qca=${_sv_stock:-none} driver_version=${FACTORY_DRV_VER:-unknown} vermagic=${_sv_vm:-unknown} factory_wonder=$_sv_fw wonder_hook=$_sv_hook"
+    _sv_ours=no
+    our_qca_loaded && _sv_ours=yes
+    say "SURVEY wifi pci=${_sv_pci:-none} loaded_qca=${_sv_lq:-none} ours=$_sv_ours stock_qca=${_sv_stock:-none} driver_version=${FACTORY_DRV_VER:-unknown} vermagic=${_sv_vm:-unknown} factory_wonder=$_sv_fw wonder_hook=$_sv_hook"
     for _env in "$BASE"/pack-*.env; do
         [ -f "$_env" ] || continue
         _id=$(basename "$_env" .env); _id=${_id#pack-}

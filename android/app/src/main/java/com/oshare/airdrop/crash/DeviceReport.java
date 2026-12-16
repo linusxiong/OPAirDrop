@@ -19,7 +19,9 @@ import java.util.regex.Pattern;
  * <ul>
  *   <li>{@link #KIND_NO_PACK}：随包没有哪个包对得上这台机器的平台与内核——启动时 App 自己的
  *       候选检查就是空的（还没人按安装），或者脚本预检 {@code rc=22}；</li>
- *   <li>{@link #KIND_MISMATCH}：有候选，但没有一个通过 {@code awdld modcheck}（预检 {@code rc=21}）。</li>
+ *   <li>{@link #KIND_MISMATCH}：有候选，但没有一个通过 {@code awdld modcheck}——预检 {@code rc=21}，
+ *       或者不用人按：启动时 root 已授权、我们的驱动没在内核里，就以 root 跑一次 {@code survey}
+ *       （每个记账键只跑一次，{@link #checkFitAtStart}），没有候选的结论是 ok 就报。</li>
  * </ul>
  * 只报 SM8850 / canoe（{@link #inScope}）；别的芯片本来就不是这个分支的事，不报。没 root、
  * 另一个驱动操作在跑、要求重启这些情况不走到这里（见 {@code CrashReporter.driverResult}）。
@@ -56,6 +58,62 @@ public final class DeviceReport {
      * 字符串有长度修剪，8 KB 在已知的上限以内；表大约 19 KB（665 个符号），切成 3 段。
      */
     static final int CHUNK = 8 * 1024;
+
+    /** 启动时那次比对的结论。 */
+    public enum Fit { FITS, MISMATCH, UNKNOWN }
+
+    /**
+     * 一份 {@code survey} 对本机候选包（{@code tier=named|compat}）的结论：有一个 {@code verdict=ok}
+     * 就是合用；有候选却没有一个 ok 是对不上；没有候选行、没跑成、或者我们的驱动正在内核里
+     * （{@code ours=yes}：拿自己比自己不算数）都是不知道。
+     */
+    public static Fit fitOf(String survey) {
+        if (survey == null || survey.isEmpty() || survey.contains(" ours=yes")) {
+            return Fit.UNKNOWN;
+        }
+        boolean any = false;
+        for (String line : survey.split("\n")) {
+            if (!line.startsWith("SURVEY pack ")
+                    || !(line.contains(" tier=named ") || line.contains(" tier=compat "))) {
+                continue;
+            }
+            any = true;
+            if (line.contains(" verdict=ok")) {
+                return Fit.FITS;
+            }
+        }
+        return any ? Fit.MISMATCH : Fit.UNKNOWN;
+    }
+
+    /**
+     * 不用人按就知道有候选、却一个都对不上的手机：启动时 root 已经授权过、我们的驱动没在内核里、
+     * 这个记账键还没比对过，就跑一次 {@code survey}。真跑出结论才记下「比对过」；对不上时报
+     * {@link #KIND_MISMATCH}（开关开着时；发送失败就不记，下次启动再比对、再发）。结论也回给调用方，
+     * 首页「芯片」那一行据此说「和这个系统版本对不上」。比对本身只在本机，开关关着也做，什么都不发。
+     */
+    public static synchronized Fit checkFitAtStart(boolean enabled, Facts f, boolean rootGranted,
+            boolean ourDriverLoaded, RootSurvey survey, Store store, Transport transport, long nowMs) {
+        if (!inScope(f) || !rootGranted || ourDriverLoaded || survey == null) {
+            return Fit.UNKNOWN;
+        }
+        String checked = "checked." + dedupKey(f);
+        if (store.get(checked) != null) {
+            return Fit.UNKNOWN;
+        }
+        String text = survey.run();
+        Fit fit = fitOf(text);
+        if (fit == Fit.UNKNOWN) {
+            return fit;
+        }
+        if (fit == Fit.MISMATCH && enabled) {
+            Outcome sent = maybeSend(true, f, KIND_MISMATCH, "", true, () -> text, store, transport, nowMs);
+            if (sent == Outcome.FAILED) {
+                return fit;
+            }
+        }
+        store.put(checked, fit.name());
+        return fit;
+    }
 
     /** 结果，单测与日志用。 */
     public enum Outcome { OFF, OUT_OF_SCOPE, DUPLICATE, SENT_BASIC, SENT_FULL, FAILED }

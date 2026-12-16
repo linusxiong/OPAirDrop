@@ -337,7 +337,7 @@ public class AwdlStackScriptTest {
         write(new File(port, "class"), "0x060400\n", false);
         String out = sh("cmd_survey");
         assertTrue(out, out.startsWith("SURVEY 1\n"));
-        assertTrue(out, out.contains("SURVEY wifi pci=17cb:110e loaded_qca=qca_cld3_peach_v2 stock_qca=qca_cld3_peach_v2.ko"
+        assertTrue(out, out.contains("SURVEY wifi pci=17cb:110e loaded_qca=qca_cld3_peach_v2 ours=no stock_qca=qca_cld3_peach_v2.ko"
                 + " driver_version=5.2.1.144V vermagic=6.12.69-android16-6-o-g1-4k factory_wonder=yes wonder_hook=missing"));
         assertTrue(out, out.contains("SURVEY pack op15-kmi6 tier=compat kernel=6.12.*-android16-6* driver_version=5.2.1.137C verdict=fail"));
         assertTrue(out, out.contains("PACK_ABI op15-kmi6 MODCHECK wonder.op15-kmi6.ko differ a,b"));

@@ -295,17 +295,32 @@ public final class KernelPayload {
         /** 有为本机机型编的包。 */
         SUPPORTED,
         /** 只有为别的机型编的包：可以试，安装前先和系统比对。 */
-        COMPAT
+        COMPAT,
+        /** 有候选包，但启动时以 root 比对过：没有一个和这个系统版本的原厂驱动接口对得上。 */
+        MISMATCH
     }
 
+    /** 同下，不知道比对结果。 */
     static Support support(List<Pack> packs, String platform, String socName, String socModel,
             String model, String uname) {
+        return support(packs, platform, socName, socModel, model, uname, null);
+    }
+
+    /**
+     * {@code fits}：启动时那次比对（{@link #rememberFit}）的结论，{@code false} 是候选全都对不上，
+     * {@code null} 是没比对过。
+     */
+    static Support support(List<Pack> packs, String platform, String socName, String socModel,
+            String model, String uname, Boolean fits) {
         if (platformCandidates(packs, platform, socName, socModel).isEmpty()) {
             return Support.OTHER_PLATFORM;
         }
         List<Pack> all = candidates(packs, platform, socName, socModel, model, uname);
         if (all.isEmpty()) {
             return Support.NO_PACK_FOR_KERNEL;
+        }
+        if (Boolean.FALSE.equals(fits)) {
+            return Support.MISMATCH;
         }
         return all.get(0).namesModel(model) ? Support.SUPPORTED : Support.COMPAT;
     }
@@ -314,7 +329,44 @@ public final class KernelPayload {
     public static Support supportForDevice(Context context) {
         return support(bundled(context), systemProperty("ro.board.platform"),
                 systemProperty("ro.vendor.qti.soc_name"), Build.SOC_MODEL, Build.MODEL,
-                System.getProperty("os.version", ""));
+                System.getProperty("os.version", ""), rememberedFit(context));
+    }
+
+    private static final String FIT_PREFS = "driver_packs";
+    private static final String KEY_FIT = "fit";
+
+    /**
+     * 比对结论对哪一种情形有效：ROM 版本号、App 版本与随包的包。换了任何一样都要重新比对
+     * （与 {@code DeviceReport} 的记账键同样的三样）。
+     */
+    static String fitKey(String romBuild, int appVersionCode, List<Pack> packs) {
+        List<String> ids = new ArrayList<>();
+        for (Pack p : packs) {
+            ids.add(p.id);
+        }
+        Collections.sort(ids);
+        return romBuild + "|" + appVersionCode + "|" + String.join(",", ids);
+    }
+
+    private static String fitKey(Context context) {
+        return fitKey(systemProperty("ro.build.display.id"), com.oshare.airdrop.BuildConfig.VERSION_CODE,
+                bundled(context));
+    }
+
+    /** 记下启动时那次以 root 跑的比对（{@code awdl-stack.sh survey}）：有没有候选包对得上。 */
+    public static void rememberFit(Context context, boolean fits) {
+        context.getSharedPreferences(FIT_PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_FIT, fitKey(context) + "\t" + (fits ? "fits" : "mismatch")).apply();
+    }
+
+    /** 当前情形下记过的比对结论；没比对过（或 ROM、App、包变了）为 {@code null}。 */
+    public static Boolean rememberedFit(Context context) {
+        String v = context.getSharedPreferences(FIT_PREFS, Context.MODE_PRIVATE).getString(KEY_FIT, "");
+        int tab = v.lastIndexOf('\t');
+        if (tab < 0 || !v.substring(0, tab).equals(fitKey(context))) {
+            return null;
+        }
+        return "fits".equals(v.substring(tab + 1));
     }
 
     /** 首页「芯片」那一行：胶囊文字、副标题，以及胶囊该用的颜色档。 */
@@ -332,8 +384,9 @@ public final class KernelPayload {
     }
 
     /**
-     * 四种情形各一句，五种语言（{@code L10n}）：不是 SM8850；是 SM8850 但这一代内核还没有包
-     * （报出内核）；有本机机型的包；只有兼容包（可以试，装前先比对）。{@code soc} 是
+     * 五种情形各一句，五种语言（{@code L10n}）：不是 SM8850；是 SM8850 但这一代内核还没有包
+     * （报出内核）；有本机机型的包；只有兼容包（可以试，装前先比对）；比对过、驱动和这个系统
+     * 版本对不上。{@code soc} 是
      * {@link #socLabel()}，{@code uname} 是 {@code uname -r}。纯函数，单测直接覆盖。
      */
     public static ChipStatus chipStatus(Support support, String soc, String uname) {
@@ -356,6 +409,15 @@ public final class KernelPayload {
                                 "%s · untested on this model; checked against the system before installing",
                                 "%s · この機種は未検証。導入前にシステムと照合します",
                                 "%s · 이 기종은 미검증, 설치 전에 시스템과 대조합니다", shown));
+            case MISMATCH:
+                return new ChipStatus("bad",
+                        com.oshare.airdrop.L10n.tr("不适配", "不適配", "Doesn't fit", "不適合", "맞지 않음"),
+                        com.oshare.airdrop.L10n.fmt(
+                                "%s · 随包驱动和这个系统版本对不上，暂不支持",
+                                "%s · 隨附驅動與此系統版本不相符，暫不支援",
+                                "%s · the bundled drivers do not fit this system version yet",
+                                "%s · 同梱ドライバがこのシステムバージョンに合いません（未対応）",
+                                "%s · 내장 드라이버가 이 시스템 버전과 맞지 않습니다(미지원)", shown));
             case NO_PACK_FOR_KERNEL:
                 return new ChipStatus("bad",
                         com.oshare.airdrop.L10n.tr("暂不支持", "暫不支援", "Not yet", "未対応", "아직 미지원"),

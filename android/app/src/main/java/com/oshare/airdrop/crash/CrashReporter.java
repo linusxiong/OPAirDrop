@@ -417,7 +417,7 @@ public final class CrashReporter {
      * 这里只借它的结果，从不为了上报去探测或弹授权框。
      */
     public static void onRootKnown() {
-        if (app == null || !enabled(app)) {
+        if (app == null) {
             return;
         }
         AppExecutors.io().execute(() -> {
@@ -434,17 +434,39 @@ public final class CrashReporter {
      * 此前只发过基本报告的（当时没有 root），有 root 之后补一条完整的，种类照旧。
      */
     private static void deviceReportCheck() {
-        if (app == null || !enabled(app)) {
+        Context c = app;
+        if (c == null) {
             return;
         }
-        if (KernelPayload.candidatesForDevice(app).isEmpty()) {
-            deviceReportNow(DeviceReport.KIND_NO_PACK, "");
+        if (KernelPayload.candidatesForDevice(c).isEmpty()) {
+            if (enabled(c)) {
+                deviceReportNow(DeviceReport.KIND_NO_PACK, "");
+            }
+            return;
+        }
+        // Candidates, but do any fit? Asked once per ROM build + app version + pack set, with
+        // root already granted and our driver out of the kernel; the answer also drives the
+        // home page's chip row. Only a mismatch is sent, and only with the switch on.
+        DeviceReport.Fit fit = DeviceReport.checkFitAtStart(enabled(c), deviceFacts(),
+                RootInfo.get().granted, ourDriverLoaded(c), () -> DriverSetup.survey(c), deviceStore(),
+                CrashReporter::sendNow, System.currentTimeMillis());
+        if (fit != DeviceReport.Fit.UNKNOWN) {
+            KernelPayload.rememberFit(c, fit == DeviceReport.Fit.FITS);
+            Log.i(TAG, "crash-report| bundled drivers vs this system: " + fit);
+        }
+        if (!enabled(c)) {
             return;
         }
         String earlier = DeviceReport.basicKind(deviceFacts(), deviceStore());
         if (earlier != null && RootInfo.get().granted) {
             deviceReportNow(earlier, "");
         }
+    }
+
+    /** Whether our driver is in the kernel this boot, by the app's own receipt. */
+    private static boolean ourDriverLoaded(Context c) {
+        StackState.State s = StackState.read(c.getFilesDir());
+        return s.present() && !s.stale() && !s.failed();
     }
 
     /** 在后台跑 {@link #deviceReportNow}。 */
@@ -815,6 +837,7 @@ public final class CrashReporter {
         Arrays.sort(files, Comparator.comparingLong(File::lastModified));
         String client = "opairdrop-android/" + BuildConfig.VERSION_NAME;
         DiagBundle.ReportContext[] context = new DiagBundle.ReportContext[1];
+        String[] survey = new String[1];
         for (File f : files) {
             if (now - f.lastModified() > MAX_AGE_MS) {
                 //noinspection ResultOfMethodCallIgnored
@@ -833,7 +856,7 @@ public final class CrashReporter {
                 f.delete();
                 continue;
             }
-            String body = withContext(queued, context);
+            String body = withContext(queued, context, survey);
             Sentry.Response r;
             try {
                 r = Sentry.post(dsn, body, client, TIMEOUT_MS, true);
@@ -1095,8 +1118,11 @@ public final class CrashReporter {
      * 守护日志、pstore、配置），每段先脱敏再截尾。一次 flush 只采一次（{@code holder}），
      * 已经补过的事件不再补。原生崩溃这类下次启动才发的事件，现场是「发送时」的，所以带上
      * {@code context_collected} 时间，看的人能分清。
+     *
+     * <p>驱动装不上的那几种（{@link #DRIVER_FAULTS}）再加上 {@code awdl-stack.sh survey}（不含接口
+     * 表）：每个包的比对结论与原厂驱动版本。别的事件不加——为一次界面崩溃跑几秒 {@code su} 不值。
      */
-    private static String withContext(String body, DiagBundle.ReportContext[] holder) {
+    private static String withContext(String body, DiagBundle.ReportContext[] holder, String[] survey) {
         try {
             JSONObject event = new JSONObject(body);
             JSONObject extra = event.optJSONObject("extra");
@@ -1118,7 +1144,14 @@ public final class CrashReporter {
             putTail(extra, "daemon_hans_log", c.daemonLogs.get("hans.log"), 4 * 1024);
             putTail(extra, "pstore", c.pstore, 16 * 1024);
             putTail(extra, "settings", c.settings, 4 * 1024);
-            putTail(extra, "pack_survey", c.survey, 8 * 1024);
+            JSONObject tags = event.optJSONObject("tags");
+            String fault = tags == null ? "" : tags.optString("fault", "");
+            if (DRIVER_FAULTS.contains(fault) && c.rootOk) {
+                if (survey[0] == null) {
+                    survey[0] = DiagBundle.withoutAbiTable(DriverSetup.survey(app));
+                }
+                putTail(extra, "pack_survey", survey[0], 8 * 1024);
+            }
             extra.put("context_collected", CrashEvent.iso(System.currentTimeMillis())
                     + (c.rootOk ? "" : " (no root: snapshot only)"));
             return event.toString();
@@ -1128,6 +1161,10 @@ public final class CrashReporter {
             return body;
         }
     }
+
+    /** The events about a driver that did not come up: the ones a pack survey helps explain. */
+    private static final Set<String> DRIVER_FAULTS = new HashSet<>(Arrays.asList(
+            "driver-failed", "driver-partial", "driver-no-receipt"));
 
     private static void putTail(JSONObject extra, String key, String text, int max) throws JSONException {
         if (text != null && !text.trim().isEmpty()) {

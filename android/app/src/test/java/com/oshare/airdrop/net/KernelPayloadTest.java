@@ -148,7 +148,7 @@ public class KernelPayloadTest {
     }
 
     @Test
-    public void supportHasFourStates() {
+    public void supportHasFiveStates() {
         List<KernelPayload.Pack> p = KernelPayload.parse(TSV_15);
         assertEquals(KernelPayload.Support.OTHER_PLATFORM,
                 KernelPayload.support(p, "sun", "", "SM8750", "PJZ110", "6.6.66-android15-8"));
@@ -162,10 +162,22 @@ public class KernelPayloadTest {
         assertEquals(KernelPayload.Support.COMPAT, KernelPayload.support(
                 KernelPayload.parse(TSV_15.substring(0, TSV_15.indexOf("t15-kmi6"))),
                 "canoe", "", "SM8850", "PLZ110", "6.12.69-android16-6-g5fd39602326e-ab16372235-4k"));
+        // The tap-free check at start found that no candidate fits: it says so instead.
+        assertEquals(KernelPayload.Support.MISMATCH,
+                KernelPayload.support(p, "canoe", "", "SM8850", "PMA120", "6.12.69-android16-6", false));
+        assertEquals(KernelPayload.Support.MISMATCH,
+                KernelPayload.support(p, "canoe", "", "SM8850", "PLZ110", "6.12.38-android16-5", false));
+        assertEquals(KernelPayload.Support.COMPAT,
+                KernelPayload.support(p, "canoe", "", "SM8850", "PMA120", "6.12.69-android16-6", true));
+        // A verdict means nothing where there are no candidates.
+        assertEquals(KernelPayload.Support.NO_PACK_FOR_KERNEL,
+                KernelPayload.support(p, "canoe", "", "SM8850", "PMA120", "6.12.80-android16-7", false));
+        assertEquals("roms|1|a,b", KernelPayload.fitKey("roms", 1, KernelPayload.parse(
+                "b\tx\tX\t*\tnone\tq.ko\tw.ko\t\t\t\tt\na\tx\tX\t*\tnone\tq2.ko\tw2.ko\t\t\t\tt\n")));
     }
 
     @Test
-    public void theChipRowSaysFourDifferentThingsInEveryLanguage() {
+    public void theChipRowSaysFiveDifferentThingsInEveryLanguage() {
         String kernel = "6.12.80-android16-7-g0123456789ab-ab1-4k";
         for (L10n.Lang lang : L10n.Lang.values()) {
             L10n.setOverride(lang);
@@ -178,8 +190,8 @@ public class KernelPayloadTest {
                 subtitles.add(c.subtitle);
                 pills.add(c.pill);
             }
-            assertEquals(lang + ": four sentences", 4, subtitles.size());
-            assertEquals(lang + ": four pills", 4, pills.size());
+            assertEquals(lang + ": five sentences", 5, subtitles.size());
+            assertEquals(lang + ": five pills", 5, pills.size());
             // Only the other-platform state may say "for SM8850 only".
             for (KernelPayload.Support s : KernelPayload.Support.values()) {
                 String sub = KernelPayload.chipStatus(s, "SM8850 · canoe", kernel).subtitle;
@@ -195,6 +207,9 @@ public class KernelPayloadTest {
         assertEquals("warn", KernelPayload.chipStatus(KernelPayload.Support.COMPAT, "SM8850", "").tone);
         assertEquals("bad", KernelPayload.chipStatus(KernelPayload.Support.NO_PACK_FOR_KERNEL, "SM8850", "").tone);
         assertEquals("bad", KernelPayload.chipStatus(KernelPayload.Support.OTHER_PLATFORM, "SM8750", "").tone);
+        assertEquals("bad", KernelPayload.chipStatus(KernelPayload.Support.MISMATCH, "SM8850", "").tone);
+        assertEquals("SM8850 · canoe · 随包驱动和这个系统版本对不上，暂不支持", KernelPayload.chipStatus(
+                KernelPayload.Support.MISMATCH, "SM8850 · canoe", kernel).subtitle);
         assertEquals("SM8850 · canoe · 内核 6.12-android16-7 暂未适配", KernelPayload.chipStatus(
                 KernelPayload.Support.NO_PACK_FOR_KERNEL, "SM8850 · canoe", kernel).subtitle);
         assertNotEquals("", KernelPayload.chipStatus(KernelPayload.Support.COMPAT, "", "").subtitle);

@@ -98,7 +98,7 @@ kernel/packs/<id>/
 2. **App 侧**，由 `KernelPayload.candidatesForDevice()` 读 `packs.tsv`，按下文「挑包顺序」找出本机的全部候选包并排好，不需要 root：
    - `DriverSetup.unpack()` 只解压候选包的 `.ko`，别的包的模块不落盘，以前留下的也会清掉；
    - "有新驱动"的指纹按候选包的 qca + wonder 计算，脚本选中其中任何一个都算最新；
-   - 首页「芯片」一行按 `KernelPayload.support()` 分四种说法：不是 SM8850（本版只适用于 SM8850）；是 SM8850 但这一代内核还没有包（报出内核，例如 `6.12-android16-7`）；有本机包（支持）；只有兼容包（可尝试，安装前先和系统比对）；
+   - 首页「芯片」一行按 `KernelPayload.support()` 分五种说法：不是 SM8850（本版只适用于 SM8850）；是 SM8850 但这一代内核还没有包（报出内核，例如 `6.12-android16-7`）；有本机包（支持）；只有兼容包（可尝试，安装前先和系统比对）；有候选、但启动时已以 root 比对过、一个都对不上（不适配，见下文「没有合用包的手机」）；
    - 开机自动加载前的校验、以及开机模块 `service.sh` 的守卫，都由全部包生成。没有命中任何包时，模块自行禁用；命中的包都没在本机型上实测过时见下文「开机自动加载」。
 3. **脚本侧**，`awdl-stack.sh` 遍历 `$BASE/pack-*.env`，用同一规则找候选包（`matching_packs`），然后设置 `KO_QCA`、`KO_WONDER`、`KO_PROVIDER`、`KO_MAC`。预检的最后一步 `select_pack_by_abi` 按顺序再按接口挑一次：
    - 对每个候选包跑 `awdld modcheck`：包里每个模块导入的每个符号，CRC 必须和手机上**已加载**的原厂模块导入同一符号时的 CRC 一致（已加载说明内核认它），而且符号必须存在（`/proc/kallsyms`、原厂模块或包里别的模块提供）。这正是 `insmod` 时内核要查的东西，只是提前在动 Wi-Fi 之前、只看文件就查完；
@@ -160,7 +160,7 @@ App（`KernelPayload.candidates`）、脚本（`matching_packs`）和开机守�
 
 为了不再找机主要截图，没有合用包的 SM8850 手机会通过崩溃报告（GlitchTip）自己报上来（`crash/DeviceReport.java`）：
 
-- **什么时候**：启动时 App 自己的候选检查就是空的（没人按安装也会报）；或者安装时预检 `rc=22`（没有合用的包）、`rc=21`（有候选但接口都对不上或无法确认）。只报 SM8850 / canoe；没 root、另一个驱动操作在跑、要求重启的情况不报；
+- **什么时候**：都不用人按安装——启动时 App 自己的候选检查就是空的（`no-pack`）；或者有候选，而 root 已经授权过、我们的驱动没在内核里、这个（ROM 版本号 + App 版本 + 随包的包）还没比对过时，启动后在后台以 root 跑一次 `survey`，没有一个候选的结论是 `ok`（`mismatch`）。比对过就记下，同一个组合不再跑；它的结论也用在首页「芯片」那一行（「不适配」），开关关着时也比对，只是不发。此外安装时预检 `rc=22`（没有合用的包）、`rc=21`（有候选但接口都对不上或无法确认）也报。只报 SM8850 / canoe；没 root、另一个驱动操作在跑、要求重启的情况不报；
 - **报什么**：不要 root 的基本字段（机型、ROM 版本号、Android 版本、`uname -r`、SoC 与平台、随包的包和本机候选）；Root 已经授权过时再加 `awdl-stack.sh survey` 的结果：Wi-Fi 的 PCI id、已加载的原厂 qca 模块、它的 qcacld 版本与 vermagic、原厂 `wonder.ko` 在不在、cnss2 是否导出 `cnss_set_vendor_wonder_priv_data`、每个包的比对结论（`modcheck --list` 列出所有对不上与缺失的符号），以及**接口表**；
 - **接口表**：`awdld abidump --names pack-symbols.txt`，随包所有模块导入的每个符号，在手机已加载的原厂模块里是什么 CRC（或 `conflict`、`present`、`absent`、`unknown`）。约 665 个符号、19 KB，首行带版本、末行带行数与 CRC-32，截断或被改动一眼就能看出来；事件里按 8 KB 切成 `abi_table_1…N` 几个附加字段，不截断。没有 Root 时写 `abi_table=missing`，以后有了 Root 会再补一条完整的；
 - **限流与隐私**：同一个（ROM 版本号 + App 版本 + 随包的包集合）最多一条基本、一条完整报告，只有服务器收下才记为已发；照旧受每天上限约束。设置里的「崩溃报告」关掉时什么都不采、不发。不带序列号、IMEI、MAC、SSID、账号、设备名、对端名、文件名，也不带运行日志；全部过 `Scrub`。归组按「机型 + KMI 代数 + 种类（no-pack / mismatch）」，ROM 版本号与内核是标签。
@@ -174,6 +174,8 @@ GLITCHTIP_TOKEN=… tools/abi-check.py --fetch <事件 JSON 的 URL>
 ```
 
 它按与 `awdld modcheck` 相同的规则给出每个包 `ok`、`fail`（列出每个 `differ <符号> want=… have=…` 和 `missing <符号>`）或 `noverdict`，最后一行 `fits: …`。表被截断或改动时直接拒绝（退出码 2），不给结论。新编的包放进 `--packs` 指向的目录就能先对着真实用户的系统验一遍，再决定发不发。
+
+别的崩溃报告不带 `survey`；只有驱动没装起来的那几种（`driver-failed`、`driver-partial`、`driver-no-receipt`）带一份不含接口表的，为一次界面崩溃跑几秒 `su` 不值。
 
 在自己手机上看同样的东西：`su -c 'BASE=/data/data/com.oshare.airdrop.sm8850/files/kernel sh $BASE/awdl-stack.sh survey'`（只读：不拿锁、不装卸模块、不碰 Wi-Fi）。导出的诊断包里也有这一节。
 
