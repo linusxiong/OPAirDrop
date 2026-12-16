@@ -164,6 +164,16 @@ def copyRustSo = tasks.register('copyRustSo', Copy) {
 
 tasks.named('preBuild').configure {
     dependsOn copyRustSo
+    // The check in copyRustSo's doFirst never runs when the library is missing: Gradle skips a
+    // Copy task whose only source does not exist (NO-SOURCE) before any action runs, and the
+    // build then packs an APK without the library. preBuild has no inputs, so this always runs.
+    doFirst {
+        if (!rustSo.isFile()) {
+            throw new GradleException(
+                    "the Rust library is missing: ${rustSo}\n" +
+                    "build it first: cargo build --release --target ${rustTarget} -p opairdrop-ffi")
+        }
+    }
 }
 
 // SHA-256 as lowercase hex. Used for the payload manifest, which is what the app checks its
