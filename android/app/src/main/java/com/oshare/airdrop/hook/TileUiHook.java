@@ -5,6 +5,7 @@ import com.oshare.airdrop.L10n;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.ServiceConnection;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
@@ -15,9 +16,12 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.Message;
+import android.os.Messenger;
 import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
@@ -51,6 +55,14 @@ public final class TileUiHook {
     private static final String TARGET_SPEC = "custom(com.oshare.airdrop/.AirdropTile)";
     private static final String ACTION_SET_MODE = "com.oshare.airdrop.ACTION_SET_RECEIVE_MODE";
     private static final String RECEIVER_CLASS = "com.oshare.airdrop.ReceiveModeReceiver";
+    /** 面板送模式的绑定通道（见应用里的 ReceiveModeService）。 */
+    private static final String MODE_SERVICE_CLASS = "com.oshare.airdrop.ReceiveModeService";
+    /** 与 ReceiveModeService.MSG_SET_MODE 一致。 */
+    private static final int MSG_SET_MODE = 1;
+    /** 绑定迟迟连不上时，等这么久就改发广播。 */
+    private static final long BIND_TIMEOUT_MS = 3_000L;
+    /** 消息送出后再保持绑定这么久，让应用在解冻状态下把它处理完。 */
+    private static final long UNBIND_DELAY_MS = 1_500L;
     private static final String MAIN_ACTIVITY_CLASS = "com.oshare.airdrop.MainActivity";
 
     private static final String HANDLER_CLASS =
@@ -301,11 +313,78 @@ public final class TileUiHook {
         return intent;
     }
 
-    private static void dispatchMode(Context context, String mode) {
+    /**
+     * 把面板选中的模式送进应用。
+     *
+     * <p>先绑定应用的 ReceiveModeService 再用 Messenger 送：ColorOS 的后台冻结对绑定会立刻解冻
+     * 应用，对广播只会延迟投递（选项点了不生效，旧指令过后才到还会盖掉新操作）。绑定失败或
+     * {@link #BIND_TIMEOUT_MS} 内连不上，才退回广播；广播带时间戳，应用会丢掉积压过久的旧指令。
+     */
+    private static void deliverMode(Context context, String mode) {
+        final long at = System.currentTimeMillis();
+        final boolean[] done = new boolean[1];
+        final ServiceConnection[] holder = new ServiceConnection[1];
+        final Runnable unbind = () -> {
+            try {
+                context.unbindService(holder[0]);
+            } catch (Throwable ignored) {
+            }
+        };
+        holder[0] = new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder binder) {
+                if (done[0]) {
+                    return;
+                }
+                done[0] = true;
+                try {
+                    Message msg = Message.obtain(null, MSG_SET_MODE);
+                    Bundle data = new Bundle();
+                    data.putString("mode", mode);
+                    data.putLong("at", at);
+                    msg.setData(data);
+                    new Messenger(binder).send(msg);
+                } catch (Throwable t) {
+                    Log.w(TAG, "面板模式经绑定送达失败，改发广播：" + t);
+                    dispatchMode(context, mode, at);
+                }
+                MAIN.postDelayed(unbind, UNBIND_DELAY_MS);
+            }
+
+            @Override
+            public void onServiceDisconnected(ComponentName name) {
+            }
+        };
+        boolean bound = false;
+        try {
+            Intent intent = new Intent();
+            intent.setComponent(new ComponentName(PKG, MODE_SERVICE_CLASS));
+            bound = context.bindService(intent, holder[0], Context.BIND_AUTO_CREATE);
+        } catch (Throwable t) {
+            Log.w(TAG, "绑定面板模式通道失败：" + t);
+        }
+        if (!bound) {
+            done[0] = true;
+            unbind.run();
+            dispatchMode(context, mode, at);
+            return;
+        }
+        MAIN.postDelayed(() -> {
+            if (!done[0]) {
+                done[0] = true;
+                Log.w(TAG, "面板模式通道 " + BIND_TIMEOUT_MS + " ms 内没连上，改发广播");
+                unbind.run();
+                dispatchMode(context, mode, at);
+            }
+        }, BIND_TIMEOUT_MS);
+    }
+
+    private static void dispatchMode(Context context, String mode, long at) {
         try {
             Intent intent = new Intent(ACTION_SET_MODE);
             intent.setComponent(new ComponentName(PKG, RECEIVER_CLASS));
             intent.putExtra("mode", mode);
+            intent.putExtra("at", at);
             intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             context.sendBroadcast(intent);
         } catch (Throwable t) {
@@ -419,7 +498,7 @@ public final class TileUiHook {
             row1.setOnClickListener(v -> {
                 cachedOn = true;
                 cachedUntilMs = System.currentTimeMillis() + 10L * 60_000L;
-                dispatchMode(context, "EVERYONE_10M");
+                deliverMode(context, "EVERYONE_10M");
                 render();
                 scheduleNextTick();
             });
@@ -444,7 +523,7 @@ public final class TileUiHook {
             row2.setOnClickListener(v -> {
                 cachedOn = false;
                 cachedUntilMs = 0L;
-                dispatchMode(context, "OFF");
+                deliverMode(context, "OFF");
                 render();
                 MAIN.removeCallbacks(tick);
             });

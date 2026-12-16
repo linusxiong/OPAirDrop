@@ -163,6 +163,12 @@
              广播由 SystemUI 进程里的 TileUiHook 发出，所以必须导出；但不能谁都能发：
              否则任何 App 一条广播就能把接收打开成「所有人（10 分钟）」。
              STATUS_BAR_SERVICE 是签名级权限，SystemUI 持有，普通 App 拿不到。 -->
+        <!-- 控制中心展开面板送模式的通道：绑定会让后台冻结立刻解冻本应用，广播不会（见 ReceiveModeService）。 -->
+        <service
+            android:name=".ReceiveModeService"
+            android:exported="true"
+            android:permission="android.permission.STATUS_BAR_SERVICE" />
+
         <receiver
             android:name=".ReceiveModeReceiver"
             android:exported="true"
