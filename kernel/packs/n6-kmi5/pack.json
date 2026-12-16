@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "id": "n6-kmi5",
+  "title": "OPPO Find N6 (SM8850 / canoe) + WCN7851, kernel 6.12-android16-5",
+  "match": {
+    "board": ["canoe"],
+    "soc_model": ["SM8850"],
+    "model": ["PLP110", "PLP120", "CPH2765", "PLZ110"],
+    "kernel": "6.12.*-android16-5*",
+    "wifi_pci": "17cb:110e"
+  },
+  "devices": {
+    "verified": []
+  },
+  "payload_dir": ".",
+  "staged_names": "suffixed",
+  "modules": {
+    "qca": "qca_cld3_peach_v2.ko.gz",
+    "wonder": "wonder.ko.gz",
+    "provider": "opairshare_wonder_provider.ko.gz"
+  },
+  "factory_wonder": "auto",
+  "qca_params": ""
+}

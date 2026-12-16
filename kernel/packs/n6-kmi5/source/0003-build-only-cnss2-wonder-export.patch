@@ -1,0 +1,33 @@
+diff --git a/vendor/qcom/opensource/wlan/platform/cnss2/main.c b/vendor/qcom/opensource/wlan/platform/cnss2/main.c
+index 351d383b..72ee1be4 100755
+--- a/vendor/qcom/opensource/wlan/platform/cnss2/main.c
++++ b/vendor/qcom/opensource/wlan/platform/cnss2/main.c
+@@ -7913,6 +7913,17 @@ static void __exit cnss_exit(void)
+ 	cnss_debug_deinit();
+ }
+ 
++/* OPAirDrop, build only: this cnss2 is never shipped. It exports the Wonder hook
++ * with the 16.0.8.300 prototype only so that modpost records the import CRC in
++ * qca_cld3_peach_v2.ko. On the phone the hook comes from a newer cnss2 or from
++ * opairshare_wonder_provider.ko (same prototype, same CRC).
++ */
++int cnss_set_vendor_wonder_priv_data(const void *priv_data)
++{
++	return -EOPNOTSUPP;
++}
++EXPORT_SYMBOL(cnss_set_vendor_wonder_priv_data);
++
+ module_init(cnss_initialize);
+ module_exit(cnss_exit);
+ 
+diff --git a/vendor/qcom/opensource/wlan/platform/inc/cnss2.h b/vendor/qcom/opensource/wlan/platform/inc/cnss2.h
+index 235bbb8a..a886b5b4 100644
+--- a/vendor/qcom/opensource/wlan/platform/inc/cnss2.h
++++ b/vendor/qcom/opensource/wlan/platform/inc/cnss2.h
+@@ -372,5 +372,6 @@ extern void cnss_get_cpumask_for_wlan_tx_comp_interrupts(struct device *dev,
+ 							 unsigned int *cpumask);
+ extern int cnss_set_cxpc(struct device *dev, enum cxpc_status arg);
+ extern int cnss_pci_get_iova_info(struct device *dev, u64 *addr, u64 *size);
++extern int cnss_set_vendor_wonder_priv_data(const void *priv_data);
+ 
+ #endif /* _NET_CNSS2_H */

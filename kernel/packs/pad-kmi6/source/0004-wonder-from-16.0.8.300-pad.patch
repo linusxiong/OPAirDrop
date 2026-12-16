@@ -1,0 +1,244 @@
+diff --git a/vendor/oplus/kernel/wifi/oplus_local_modules.bzl b/vendor/oplus/kernel/wifi/oplus_local_modules.bzl
+index 97832cdf..d93c2d65 100755
+--- a/vendor/oplus/kernel/wifi/oplus_local_modules.bzl
++++ b/vendor/oplus/kernel/wifi/oplus_local_modules.bzl
+@@ -1,5 +1,6 @@
+-load("//build/kernel/kleaf:kernel.bzl", "ddk_headers")
+-load("//build/kernel/oplus:oplus_modules_define.bzl", "define_oplus_ddk_module", "bazel_support_platform", "oplus_ddk_get_kernel_version")
++load("//build/kernel/kleaf:kernel.bzl", "checkpatch", "ddk_headers", "ddk_module")
++load("//build/kernel/oplus:oplus_modules_define.bzl", "oplus_ddk_get_target", "define_oplus_ddk_module",
++ "oplus_ddk_get_kernel_version", "bazel_support_platform", "oplus_ddk_get_variant")
+ load("//build/kernel/oplus:oplus_modules_dist.bzl", "ddk_copy_to_dist_dir")
+ 
+ def version_compare(v1, v2):
+@@ -45,6 +46,33 @@ def define_oplus_local_modules():
+         includes = ["."],
+     )
+ 
++    # QCOM-only: used to form labels into //soc-repo:{target}_{variant}/... (not present on MTK).
++    wonder_ko_deps = []
++    if bazel_support_platform == "qcom":
++        _KERNEL_BUILD_VARIANT = "{}_{}".format(oplus_ddk_get_target(), oplus_ddk_get_variant())
++        wonder_ko_deps = [
++            "//soc-repo:{}/net/wireless/cfg80211".format(_KERNEL_BUILD_VARIANT),
++            "//soc-repo:{}/net/mac80211/mac80211".format(_KERNEL_BUILD_VARIANT),
++        ]
++
++    define_oplus_ddk_module(
++        name = "wonder",
++        srcs = native.glob([
++            "**/*.h",
++            "wonder/band_config.c",
++            "wonder/debugfs.c",
++            "wonder/mac80211.c",
++            "wonder/mac80211_txs.c",
++            "wonder/main.c",
++            "wonder/nl80211_ven_cmd.c",
++            "wonder/ssr.c",
++            "wonder/wondertap.c",
++        ]),
++        out = "wonder.ko",
++        ko_deps = wonder_ko_deps,
++        includes = ["."],
++    )
++
+     #only for MTK platform, and kernel >= 6.10
+     #compiling of version will be failed without mentioned rule
+     #for lower kernel version of MTK, use Makefile instead
+@@ -77,6 +105,7 @@ def define_oplus_local_modules():
+             "oplus_wifi_wsa",
+             "oplus_wificapcenter",
+             "oplus_wifi_swtp",
++            "wonder",
+         ]
+ 
+     else :
+@@ -85,14 +114,16 @@ def define_oplus_local_modules():
+             "oplus_connectivity_sla",
+             "oplus_wifi_wsa",
+             "oplus_wificapcenter",
++            "wonder",
+         ]
+ 
+     ddk_headers(
+         name = "config_headers",
+-        hdrs  = native.glob([
++        hdrs = native.glob([
+             "**/*.h",
+-        ]),
+-        includes = ["."],
++        ]) + [
++            "wonder/Makefile.include",
++        ],
+     )
+ 
+     ddk_copy_to_dist_dir(
+diff --git a/vendor/oplus/kernel/wifi/wonder/BUILD.bazel b/vendor/oplus/kernel/wifi/wonder/BUILD.bazel
+deleted file mode 100644
+index 701f0359..00000000
+--- a/vendor/oplus/kernel/wifi/wonder/BUILD.bazel
++++ /dev/null
+@@ -1,9 +0,0 @@
+-package(
+-    default_visibility = [
+-        "//visibility:public",
+-    ],
+-)
+-
+-load(":oplus_local_modules.bzl", "define_oplus_local_modules")
+-
+-define_oplus_local_modules()
+diff --git a/vendor/oplus/kernel/wifi/wonder/debugfs.c b/vendor/oplus/kernel/wifi/wonder/debugfs.c
+index 61f77bfe..4b2aed04 100755
+--- a/vendor/oplus/kernel/wifi/wonder/debugfs.c
++++ b/vendor/oplus/kernel/wifi/wonder/debugfs.c
+@@ -7,6 +7,7 @@
+ #define LOG_MODULE_NAME "debugfs"
+ 
+ #include <linux/debugfs.h>
++#include <linux/err.h>
+ #include <linux/netdevice.h>
+ #include <linux/uaccess.h>
+ 
+@@ -14,6 +15,7 @@
+ #include "wonder_log.h"
+ #include "mac80211.h"
+ 
++#ifdef CONFIG_DEBUG_FS
+ static struct dentry *wonder_debugfs_root;
+ 
+ static ssize_t wonder_force_stop_tx_write(struct file *file,
+@@ -70,4 +72,14 @@ int wonder_debugfs_init(void *wonder)
+ void wonder_debugfs_exit(void)
+ {
+ 	debugfs_remove_recursive(wonder_debugfs_root);
+-}
+\ No newline at end of file
++}
++#else /* !CONFIG_DEBUG_FS */
++int wonder_debugfs_init(void *wonder)
++{
++	return 0;
++}
++
++void wonder_debugfs_exit(void)
++{
++}
++#endif /* CONFIG_DEBUG_FS */
+diff --git a/vendor/oplus/kernel/wifi/wonder/main.c b/vendor/oplus/kernel/wifi/wonder/main.c
+index 09467e0b..b9f4a55d 100755
+--- a/vendor/oplus/kernel/wifi/wonder/main.c
++++ b/vendor/oplus/kernel/wifi/wonder/main.c
+@@ -37,7 +37,7 @@ static int wonder_ver_match_table[WONDER_VERSION_MAX][WONDER_MAX_COMPAT_VERSIONS
+ 	{ WONDER_VERSION_1_4, -1 },
+ 	{ WONDER_VERSION_1_4_1, WONDER_VERSION_1_4, -1 },
+ 	{ WONDER_VERSION_1_5, WONDER_VERSION_1_4, WONDER_VERSION_1_4_1, -1 },
+-		{ WONDER_VERSION_1_5_1, WONDER_VERSION_1_4, WONDER_VERSION_1_5, -1 },
++	{ WONDER_VERSION_1_5_1, WONDER_VERSION_1_4, WONDER_VERSION_1_5, WONDER_VERSION_1_4_1 },
+ };
+ 
+ static bool wonder_ver_can_support(enum wondertap_ver slave, enum wondertap_ver master)
+diff --git a/vendor/oplus/kernel/wifi/wonder/oplus_local_modules.bzl b/vendor/oplus/kernel/wifi/wonder/oplus_local_modules.bzl
+deleted file mode 100755
+index 0ae1d488..00000000
+--- a/vendor/oplus/kernel/wifi/wonder/oplus_local_modules.bzl
++++ /dev/null
+@@ -1,98 +0,0 @@
+-# SPDX-License-Identifier: GPL-2.0-or-later
+-
+-# Google Wonder WiFi Virtual Device driver.
+-load("//build/kernel/kleaf:kernel.bzl", "checkpatch", "ddk_headers", "ddk_module")
+-load("//build/kernel/oplus:oplus_modules_define.bzl", "oplus_ddk_get_target", "define_oplus_ddk_module", "bazel_support_platform", "oplus_ddk_get_variant")
+-load("//build/kernel/oplus:oplus_modules_dist.bzl", "ddk_copy_to_dist_dir")
+-
+-def define_oplus_local_modules():
+-    checkpatch(
+-        name = "checkpatch",
+-        checkpatch_pl = "//common:scripts/checkpatch.pl",
+-    )
+-
+-    if bazel_support_platform == "qcom" :
+-
+-        _KERNEL_BUILD_VARIANT = "{}_{}".format(oplus_ddk_get_target(), oplus_ddk_get_variant())
+-
+-        ddk_module(
+-            name = "wonder",
+-            srcs = native.glob([
+-                "**/*.h",
+-            ]) + [
+-                "band_config.c",
+-                "mac80211.c",
+-                "mac80211_txs.c",
+-                "main.c",
+-                "nl80211_ven_cmd.c",
+-                "ssr.c",
+-                "wondertap.c",
+-            ],
+-            out = "wonder.ko",
+-            conditional_srcs = {
+-                "CONFIG_DEBUG_FS": {
+-                    True: [
+-                        "debugfs.c",
+-                    ],
+-                },
+-            },
+-            # Resolve exported symbols from cfg80211/mac80211 during modpost by pulling in their Module.symvers.
+-            # These modules are generated under //soc-repo:{target}_{variant}/... by the QCOM registry.
+-            deps = select({
+-                "//build/kernel/kleaf:socrepo_true": [
+-                    "//soc-repo:{}/net/wireless/cfg80211".format(_KERNEL_BUILD_VARIANT),
+-                    "//soc-repo:{}/net/mac80211/mac80211".format(_KERNEL_BUILD_VARIANT),
+-                ],
+-                "//conditions:default": [],
+-            }),
+-            kernel_build = "//common:kernel_aarch64",
+-        )
+-
+-        ddk_headers(
+-            name = "wonder_headers",
+-            hdrs = native.glob([
+-                "**/*.h",
+-            ]) + [
+-                "Makefile.include",
+-            ],
+-        )
+-    else :
+-        define_oplus_ddk_module(
+-            name = "wonder",
+-            srcs = native.glob([
+-                "**/*.h",
+-            ]) + [
+-                "band_config.c",
+-                "mac80211.c",
+-                "mac80211_txs.c",
+-                "main.c",
+-                "nl80211_ven_cmd.c",
+-                "ssr.c",
+-                "wondertap.c",
+-            ],
+-            out = "wonder.ko",
+-            conditional_srcs = {
+-                "CONFIG_DEBUG_FS": {
+-                    True: [
+-                        "debugfs.c",
+-                    ],
+-                },
+-            },
+-        )
+-
+-        ddk_headers(
+-            name = "wonder_headers",
+-            hdrs = native.glob([
+-                "include/**/*.h",
+-            ]) + [
+-                "Makefile.include",
+-            ],
+-            includes = [
+-                "include",
+-            ],
+-        )
+-
+-        ddk_copy_to_dist_dir(
+-            name = "oplus_wonder",
+-            module_list = ["wonder"],
+-        )
