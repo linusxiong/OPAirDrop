@@ -1623,11 +1623,21 @@ select_pack_by_abi() {
 #    so nothing tries it again behind them. A restart clears it: the marker names the boot.
 DRIVER_STOP_RC=26
 DRIVER_BUSY_RC=27
-STOP_DRAIN_TRIES_SLEEP=${STOP_DRAIN_TRIES_SLEEP:-6}
+# 4 s: the driver's own ADDBA responses and unfinished frames can hold the counter for up to
+# ~1.5 s during a transfer (kernel/packs/fixes/README.md); longer than this is a stuck frame.
+STOP_DRAIN_TRIES_SLEEP=${STOP_DRAIN_TRIES_SLEEP:-8}
 STOP_DRAIN_TRIES_STOP=${STOP_DRAIN_TRIES_STOP:-30}
 BUSY_REPORT_TRIES=3
 BUSY_REPORT_SPAN_S=120
 STOP_RETAINED_PARAM=${STOP_RETAINED_PARAM:-opairshare_wondertap_retained}
+# Drivers with kernel/packs/fixes/0002-0003 can finish a failed stop: root writes 1 to this
+# write-only parameter, the driver reruns the stop under RTNL, and the write returns 0 when it
+# finished or EBUSY while it is still retained. Before each write the frames get the same
+# 4 s as before a stop. A stop a person asked for tries a few times; an automatic one once.
+STOP_RETRY_PARAM=${STOP_RETRY_PARAM:-opairshare_teardown_retry}
+STOP_DRAIN_TRIES_RETRY=${STOP_DRAIN_TRIES_RETRY:-8}
+STOP_RETRY_TRIES_USER=3
+STOP_RETRY_TRIES_AUTO=1
 STOP_FAIL_RE='OPAIRSHAREBRIDGEDRAIN:.*timeout|WonderTap stop failed|retain(ing)? adapter|OPAIRSHAREAUXSTOPFAIL'
 # Without the drain line: a drain can also time out at a pause in the middle of a link's life
 # and recover, so over a whole life only what the stop itself says counts.
@@ -1755,7 +1765,11 @@ mark_stop_failed() {
     for _sm in $(stop_marker_dirs); do
         mkdir -p "$_sm" 2>/dev/null
         boot_id > "$_sm/driver-stop-failed" 2>/dev/null
-        printf '%s\n' "$1" > "$_sm/driver-stop-why" 2>/dev/null
+        if driver_can_retry; then
+            printf '%s (retry possible)\n' "$1" > "$_sm/driver-stop-why" 2>/dev/null
+        else
+            printf '%s\n' "$1" > "$_sm/driver-stop-why" 2>/dev/null
+        fi
     done
     say "DRIVER_STOP_FAILED $1; nothing deleted or unloaded; the phone needs a restart"
     _ms_counts="pending=$(qca_param opairshare_bridge_pending) submitted=$(qca_param opairshare_bridge_submitted) completed=$(qca_param opairshare_bridge_completed) dropped=$(qca_param opairshare_bridge_dropped) last_status=$(qca_param opairshare_bridge_last_status)"
@@ -1784,6 +1798,47 @@ stop_failure_refuses() {
     return 0
 }
 
+driver_can_retry() { [ -e "$SYS_MODULE/qca_cld3_peach_v2/parameters/$STOP_RETRY_PARAM" ]; }
+
+# One write of a write-only driver parameter; its status is the driver's answer.
+qca_param_write() {
+    printf '%s' "$2" > "$SYS_MODULE/qca_cld3_peach_v2/parameters/$1" 2>/dev/null
+}
+
+# Finishes a failed stop through the driver's retry, $1 tries. 0: the driver says it is done
+# (its retained count reads 0). One STOP_RETRY line per try.
+retry_driver_stop() {
+    _rs_n=0
+    while [ "$_rs_n" -lt "${1:-$STOP_RETRY_TRIES_AUTO}" ]; do
+        _rs_n=$((_rs_n + 1))
+        if bridge_drained "$STOP_DRAIN_TRIES_RETRY"; then
+            if qca_param_write "$STOP_RETRY_PARAM" 1; then _rs_w=ok; else _rs_w=busy; fi
+        else
+            _rs_w=not-written
+        fi
+        _rs_r=$(qca_param "$STOP_RETAINED_PARAM")
+        say "STOP_RETRY try=$_rs_n pending=$BRIDGE_SAMPLES write=$_rs_w retained=${_rs_r:-?}"
+        if [ "$_rs_w" = ok ]; then
+            case "$_rs_r" in ''|0) return 0 ;; esac
+        fi
+    done
+    return 1
+}
+
+# A person's stop after a failed one, on a driver that can finish it: try, and if it finishes,
+# the boot is no longer marked. Old drivers keep the marker until the restart.
+recover_failed_stop() {
+    driver_can_retry || return 1
+    if [ "$(qca_param "$STOP_RETAINED_PARAM")" != 0 ]; then
+        retry_driver_stop "$STOP_RETRY_TRIES_USER" || return 1
+    fi
+    for _sm in $(stop_marker_dirs); do
+        rm -f "$_sm/driver-stop-failed" "$_sm/driver-stop-why"
+    done
+    say "DRIVER_STOP_RECOVERED the driver finished the stop it had kept; the boot is no longer marked"
+    return 0
+}
+
 # Takes wonder0 down the checked way and deletes it; $1 = half seconds to give the frames
 # (STOP_DRAIN_TRIES_SLEEP by default). 0: gone (or never there); DRIVER_BUSY_RC: frames still
 # with the firmware, the stop not attempted, wonder0 untouched; DRIVER_STOP_RC: the driver
@@ -1803,29 +1858,47 @@ wonder_down_checked() {
         fi
         _wd_t0=$(dmesg_now)
         _wd_re=$STOP_FAIL_RE
+        _wd_d0=$(uptime_cs)
         ip link set "$AWDL_IF" down 2>/dev/null
+        _wd_d1=$(uptime_cs)
     else
         # Down already: its stop ran at that earlier down. Judge that one, by what a stop says.
         BRIDGE_SAMPLES=down-already
         _wd_t0=$(last_bridge_start)
         _wd_re=$STOP_FAIL_RE_LIFE
+        _wd_d0=$(uptime_cs)
+        _wd_d1=$_wd_d0
     fi
     [ -n "$_wd_t0" ] || say "STOP_CHECK no kernel log stamp to judge the stop by; only $STOP_RETAINED_PARAM can say"
+    # The split: before the down (leave + the frames' wait + a log stamp), the down itself
+    # (the driver's stop and whatever the kernel finishes before `ip` returns), the verdict.
+    _wd_v=ok
     if driver_stop_failed "$_wd_t0" "$_wd_re"; then
-        say "STOP_CHECK pending=$BRIDGE_SAMPLES t0=${_wd_t0:-none} verdict=failed check_ms=$(( ($(uptime_cs) - _wd_c0) * 10 ))"
-        mark_stop_failed "the driver's stop failed: $DRIVER_STOP_WHY"
-        return "$DRIVER_STOP_RC"
+        _wd_v=failed
+        if driver_can_retry && retry_driver_stop "${2:-$STOP_RETRY_TRIES_AUTO}"; then
+            _wd_v=recovered
+        fi
     fi
-    say "STOP_CHECK pending=$BRIDGE_SAMPLES t0=${_wd_t0:-none} verdict=ok check_ms=$(( ($(uptime_cs) - _wd_c0) * 10 ))"
+    _wd_e=$(uptime_cs)
+    say "STOP_CHECK pending=$BRIDGE_SAMPLES t0=${_wd_t0:-none} verdict=$_wd_v pre_ms=$(( (_wd_d0 - _wd_c0) * 10 )) down_ms=$(( (_wd_d1 - _wd_d0) * 10 )) verdict_ms=$(( (_wd_e - _wd_d1) * 10 )) check_ms=$(( (_wd_e - _wd_c0) * 10 ))"
+    case "$_wd_v" in
+        failed)
+            mark_stop_failed "the driver's stop failed: $DRIVER_STOP_WHY"
+            return "$DRIVER_STOP_RC"
+            ;;
+        recovered)
+            say "DRIVER_STOP_RECOVERED the driver's stop failed ($DRIVER_STOP_WHY) and its retry finished it"
+            ;;
+    esac
     rm -f "$STATE/driver-busy"
     iw dev "$AWDL_IF" del 2>/dev/null || ip link del "$AWDL_IF" 2>/dev/null
     return 0
 }
 
 # The whole link after a stack ran: wonder0 the checked way, then the driver's monitor
-# interface; $1 as for wonder_down_checked. Nothing is deleted unless the stop went through.
+# interface; $1, $2 as for wonder_down_checked. Nothing is deleted unless the stop went through.
 link_teardown() {
-    wonder_down_checked "${1:-}"
+    wonder_down_checked "${1:-}" "${2:-}"
     _lt_rc=$?
     [ "$_lt_rc" = 0 ] || return "$_lt_rc"
     if [ -e "$PCI/opairsharerx0" ]; then
@@ -2997,7 +3070,9 @@ cmd_start() {
 cmd_stop() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
     say 'STACK_SCRIPT_BEGIN'
-    if stop_failure_refuses stop; then
+    # After a failed stop: a driver that can finish it gets one more try, because a person
+    # asked; old drivers, and a try that fails again, keep the refusal until the restart.
+    if stop_failed_this_boot && ! recover_failed_stop && stop_failure_refuses stop; then
         boot_receipt "$DRIVER_STOP_RC" driver-stop "$(stop_failure_why)"
         return "$DRIVER_STOP_RC"
     fi
@@ -3013,7 +3088,7 @@ cmd_stop() {
     # person is asked to try again later. The stop failed: the drivers stay, Wi-Fi is left as
     # the person has it, and the person is told to restart; what `stop` gives back to the user
     # regardless (the freezer policy, the congestion control, no guard loop) still goes back.
-    link_teardown "$STOP_DRAIN_TRIES_STOP"
+    link_teardown "$STOP_DRAIN_TRIES_STOP" "$STOP_RETRY_TRIES_USER"
     case $? in
         0) ;;
         "$DRIVER_BUSY_RC")

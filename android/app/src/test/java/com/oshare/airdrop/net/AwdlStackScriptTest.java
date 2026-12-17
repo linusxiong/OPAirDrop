@@ -575,7 +575,8 @@ public class AwdlStackScriptTest {
     public void aCleanStopDeletesOnlyAfterTheDriverHasStopped() throws Exception {
         String out = sh(liveLink(true, DMESG_STOP_OK, 0, 0) + "link_teardown; echo \"rc=$?\"");
         assertTrue(out, out.endsWith("rc=0"));
-        assertTrue(out, out.contains("STOP_CHECK pending=0 t0=100.000000 verdict=ok check_ms="));
+        assertTrue(out, out.contains("STOP_CHECK pending=0 t0=100.000000 verdict=ok pre_ms="));
+        assertTrue(out, out.contains(" down_ms=") && out.contains(" verdict_ms=") && out.contains(" check_ms="));
         // The failure of an earlier link, before this one's stop, does not count.
         assertEquals("iw dev wonder0 ibss leave\nip link set wonder0 down\niw dev wonder0 del\n"
                 + "ip link set opairsharerx0 down\niw dev opairsharerx0 del\n", netLog());
@@ -612,9 +613,10 @@ public class AwdlStackScriptTest {
     public void framesThatDoNotDrainAreASoftNoNotAFailure() throws Exception {
         String out = sh(liveLink(true, DMESG_STOP_OK, 7, 0) + "link_teardown; echo \"rc=$?\"");
         assertTrue(out, out.endsWith("rc=27"));
-        assertTrue(out, out.contains("STOP_CHECK pending=7,7,7,7,7,7,7 verdict=busy"));
+        assertTrue(out, out.contains("STOP_CHECK pending=7,7,7,7,7,7,7,7,7 verdict=busy"));
         assertEquals("iw dev wonder0 ibss leave\n", netLog());
-        assertEquals(6, read(new File(fake, "sleeps")).split("\n").length);
+        // Eight half seconds: a frame can take 1.5 s to come back during a transfer.
+        assertEquals(8, read(new File(fake, "sleeps")).split("\n").length);
         assertFalse(new File(base, "state/driver-stop-failed").exists());
         assertEquals("", slip());
         // And the next try is a try, not a refusal.
@@ -638,7 +640,7 @@ public class AwdlStackScriptTest {
         String slip = read(slips[0]);
         assertTrue(slip, slip.startsWith("kind=driver-busy\n"));
         assertTrue(slip, slip.contains("has not fallen below 7 in 3 tries over 140s"));
-        assertTrue(slip, slip.contains("samples=7,7,7,7,7,7,7"));
+        assertTrue(slip, slip.contains("samples=7,7,7,7,7,7,7,7,7"));
         assertFalse(new File(base, "state/driver-stop-failed").exists());
         tearDown();
         setUp();
@@ -752,6 +754,86 @@ public class AwdlStackScriptTest {
         String receipt = read(new File(root, "app/stack-state")).trim();
         assertTrue(receipt, receipt.startsWith("stack failed boot=")
                 && receipt.contains(" rc=26 stage=driver-stop detail=the driver's stop failed: "));
+    }
+
+    // ------------------------------------------------------------------ drivers that can finish a failed stop
+
+    /** The fixed drivers' parameters: the retained count and the write-only retry. */
+    private void retryableDriver(String retained) throws Exception {
+        File params = new File(root, "sysmodule/qca_cld3_peach_v2/parameters");
+        write(new File(params, "opairshare_wondertap_retained"), retained + "\n", false);
+        write(new File(params, "opairshare_teardown_retry"), "", false);
+    }
+
+    /** The retry's answer: finished (the retained count drops to 0) or still busy. */
+    private String retryWrite(boolean finishes) {
+        String retained = root + "/sysmodule/qca_cld3_peach_v2/parameters/opairshare_wondertap_retained";
+        return finishes
+                ? "qca_param_write() { echo \"retry $1\" >> '" + fake + "/net'; echo 0 > '" + retained + "'; return 0; }; "
+                : "qca_param_write() { echo \"retry $1\" >> '" + fake + "/net'; return 1; }; ";
+    }
+
+    @Test
+    public void aFailedStopThatTheRetryFinishesGoesOnWithoutAMark() throws Exception {
+        String env = liveLink(true, DMESG_STOP_FAILED, 0, 0);
+        retryableDriver("1");
+        String out = sh(env + retryWrite(true) + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        assertTrue(out, out.contains("STOP_RETRY try=1 pending=0 write=ok retained=0"));
+        assertTrue(out, out.contains("verdict=recovered") && out.contains("DRIVER_STOP_RECOVERED"));
+        assertTrue(netLog(), netLog().contains("ip link set wonder0 down\nretry opairshare_teardown_retry\n"
+                + "iw dev wonder0 del"));
+        assertFalse(new File(base, "state/driver-stop-failed").exists());
+        assertEquals("", slip());
+    }
+
+    @Test
+    public void aRetryThatStaysBusyMarksTheBootAndSaysARetryIsPossible() throws Exception {
+        String env = liveLink(true, DMESG_STOP_FAILED, 0, 0);
+        retryableDriver("1");
+        String out = sh(env + retryWrite(false) + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26"));
+        // An automatic teardown tries once.
+        assertEquals(1, out.split("STOP_RETRY try=", -1).length - 1);
+        assertFalse(netLog(), netLog().contains(" del"));
+        assertTrue(read(new File(base, "state/driver-stop-why")).trim().endsWith("(retry possible)"));
+        // A person's stop tries a few times before it gives up.
+        tearDown();
+        setUp();
+        env = liveLink(true, DMESG_STOP_FAILED, 0, 0);
+        retryableDriver("1");
+        out = sh(env + retryWrite(false) + "cmd_stop; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26"));
+        assertEquals(3, out.split("STOP_RETRY try=", -1).length - 1);
+    }
+
+    /** After a failed stop a person's uninstall tries once more; the automatic paths still refuse. */
+    @Test
+    public void aPersonsStopRetriesAfterTheMarkWhileAutomaticPathsRefuse() throws Exception {
+        String env = liveLink(false, "", 0, 0);
+        retryableDriver("1");
+        File state = dir(base, "state");
+        write(new File(state, "driver-stop-failed"), "boot-0\n", false);
+        write(new File(state, "driver-stop-why"), "the driver's stop failed: WonderTap stop failed -110 (retry possible)\n", false);
+        write(new File(root, "dmesg"), DMESG_BEFORE + DMESG_STOP_FAILED, false);
+        for (String auto : new String[] {"cmd_sleep", "cmd_sleep_iface", "cmd_wake", "link_up", "cmd_boot boot Air"}) {
+            String out = sh(env + retryWrite(true) + auto + "; echo \"rc=$?\"");
+            assertTrue(auto + ": " + out, out.endsWith("rc=26") && !out.contains("STOP_RETRY"));
+        }
+        assertTrue(new File(state, "driver-stop-failed").exists());
+        String out = sh(env + retryWrite(true) + "cmd_stop; echo \"rc=$?\"");
+        assertTrue(out, out.contains("DRIVER_STOP_RECOVERED"));
+        assertFalse(new File(state, "driver-stop-failed").exists());
+        assertTrue(netLog(), netLog().contains("iw dev wonder0 del") && netLog().contains("rmmod wonder"));
+        // An old driver (no retry parameter) keeps the refusal.
+        tearDown();
+        setUp();
+        env = liveLink(false, "", 0, 0);
+        state = dir(base, "state");
+        write(new File(state, "driver-stop-failed"), "boot-0\n", false);
+        out = sh(env + "cmd_stop; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26"));
+        assertEquals("", netLog());
     }
 
     /** After it, nothing deletes, unloads, brings the link up or swaps drivers until a restart. */

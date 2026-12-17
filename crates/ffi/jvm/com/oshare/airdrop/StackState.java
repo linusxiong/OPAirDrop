@@ -354,7 +354,7 @@ public final class StackState {
                     if ("driver-stop".equals(stage())) {
                         // Not an install that failed: a stop the driver could not do. Said
                         // plainly, because the next step is the person's and it is a restart.
-                        return driverStopSentence();
+                        return driverStopText();
                     }
                     if ("driver-busy".equals(stage())) {
                         return driverBusySentence();
@@ -450,7 +450,7 @@ public final class StackState {
             }
             switch (stage) {
                 case "driver-stop":
-                    return driverStopSentence();
+                    return driverStopText();
                 case "driver-busy":
                     return driverBusySentence();
                 case "wifi":
@@ -998,6 +998,24 @@ public final class StackState {
                     "아직 전송 중인 데이터가 있습니다. 잠시 후 다시 시도하세요");
         }
 
+        /**
+         * The sentence for this receipt's failed stop: a driver that can finish it later (the
+         * script wrote "retry possible") lets the person press uninstall once more first.
+         */
+        private String driverStopText() {
+            return detail().contains("retry possible") ? driverStopRetrySentence() : driverStopSentence();
+        }
+
+        /** {@link #driverStopSentence()} for a driver that can still finish the stop. */
+        public static String driverStopRetrySentence() {
+            return L10n.tr(
+                    "驱动暂时卸载不了：稍后再点一次卸载，还不行就重启手机",
+                    "驅動暫時無法卸載：稍後再按一次卸載，仍不行就重新啟動手機",
+                    "The driver could not be unloaded yet; tap uninstall again in a moment, or restart the phone",
+                    "ドライバをまだアンロードできません。少し待ってからもう一度アンインストールするか、再起動してください",
+                    "아직 드라이버를 내릴 수 없습니다. 잠시 후 다시 제거를 누르거나 휴대폰을 재시작하세요");
+        }
+
         /** The one sentence for {@link #driverStopFailed()}, wherever it is shown. */
         public static String driverStopSentence() {
             return L10n.tr(
@@ -1051,7 +1069,7 @@ public final class StackState {
                     return L10n.tr("换驱动失败", "更換驅動失敗", "Driver swap failed", "ドライバ切替に失敗", "드라이버 교체 실패")
                             + codeInWords();
                 case "driver-stop":
-                    return driverStopSentence();
+                    return driverStopText();
                 case "driver-busy":
                     return driverBusySentence();
                 default:

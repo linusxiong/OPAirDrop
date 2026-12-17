@@ -243,6 +243,11 @@ public final class StackCheck {
         check("the notice says the same", state.notice().equals(state.subtitle()), state.notice());
         check("an install failure is not a stop failure",
                 !StackState.parse("stack failed rc=16 stage=driver-swap", "").driverStopFailed(), "driver-swap");
+        StackState.State retryable = StackState.parse("stack failed boot=7bae0364 rc=26 stage=driver-stop"
+                + " detail=the driver's stop failed: WonderTap stop failed -110 (retry possible)", "7bae0364");
+        check("a driver that can finish the stop asks for one more uninstall first",
+                retryable.subtitle().contains("再点一次卸载") && retryable.subtitle().contains("重启手机"),
+                retryable.subtitle());
         StackState.State busy = StackState.parse("stack failed boot=7bae0364 rc=27 stage=driver-busy"
                 + " detail=frames still with the firmware; nothing changed, try again later", "7bae0364");
         check("frames still out ask for a later try",
