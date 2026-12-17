@@ -525,6 +525,7 @@ public class AwdlStackScriptTest {
         File params = dir(dir(dir(root, "sysmodule"), "qca_cld3_peach_v2"), "parameters");
         write(new File(params, "opairshare_bridge_pending"), pending + "\n", false);
         write(new File(params, "opairshare_bridge_submitted"), "1200\n", false);
+        write(new File(params, "passthru_coex_modem_active"), "1\n", false);
         write(new File(params, "opairshare_bridge_completed"), "1193\n", false);
         write(new File(root, "dmesg"), DMESG_BEFORE, false);
         write(new File(root, "stop-output"), stopOutput, false);
@@ -549,6 +550,10 @@ public class AwdlStackScriptTest {
             write(new File(bin, tool), "#!/bin/sh\necho \"" + tool + " $*\" >> " + log + "\nexit 0\n", true);
         }
         write(new File(bin, "cmd"), "#!/bin/sh\necho 'Wifi is enabled'\n", true);
+        // The clock, when a test sets one (root/now); otherwise the real one.
+        String realDate = new File("/bin/date").canExecute() ? "/bin/date" : "/usr/bin/date";
+        write(new File(bin, "date"), "#!/bin/sh\nif [ -f '" + root + "/now' ] && [ \"$1\" = +%s ]; then cat '" + root
+                + "/now'; else exec " + realDate + " \"$@\"; fi\n", true);
         for (String tool : new String[] {"pidof", "pkill", "kill"}) {
             write(new File(bin, tool), "#!/bin/sh\nexit 1\n", true);
         }
@@ -570,6 +575,7 @@ public class AwdlStackScriptTest {
     public void aCleanStopDeletesOnlyAfterTheDriverHasStopped() throws Exception {
         String out = sh(liveLink(true, DMESG_STOP_OK, 0, 0) + "link_teardown; echo \"rc=$?\"");
         assertTrue(out, out.endsWith("rc=0"));
+        assertTrue(out, out.contains("STOP_CHECK pending=0 t0=100.000000 verdict=ok check_ms="));
         // The failure of an earlier link, before this one's stop, does not count.
         assertEquals("iw dev wonder0 ibss leave\nip link set wonder0 down\niw dev wonder0 del\n"
                 + "ip link set opairsharerx0 down\niw dev opairsharerx0 del\n", netLog());
@@ -601,14 +607,85 @@ public class AwdlStackScriptTest {
         assertEquals("", netLog());
     }
 
+    /** Frames still out: the stop is not tried, and nothing is broken -- no mark, no report. */
     @Test
-    public void framesThatNeverDrainAreNotStoppedAtAll() throws Exception {
+    public void framesThatDoNotDrainAreASoftNoNotAFailure() throws Exception {
         String out = sh(liveLink(true, DMESG_STOP_OK, 7, 0) + "link_teardown; echo \"rc=$?\"");
-        assertTrue(out, out.endsWith("rc=26"));
+        assertTrue(out, out.endsWith("rc=27"));
+        assertTrue(out, out.contains("STOP_CHECK pending=7,7,7,7,7,7,7 verdict=busy"));
         assertEquals("iw dev wonder0 ibss leave\n", netLog());
         assertEquals(6, read(new File(fake, "sleeps")).split("\n").length);
-        assertTrue(read(new File(base, "state/driver-stop-why")).contains("opairshare_bridge_pending=7"));
-        assertTrue(slip(), slip().contains("the stop was not attempted"));
+        assertFalse(new File(base, "state/driver-stop-failed").exists());
+        assertEquals("", slip());
+        // And the next try is a try, not a refusal.
+        new File(fake, "net").delete();
+        write(new File(root, "sysmodule/qca_cld3_peach_v2/parameters/opairshare_bridge_pending"), "0\n", false);
+        out = sh(liveLink(true, DMESG_STOP_OK, 0, 0) + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        assertFalse(new File(base, "state/driver-busy").exists());
+    }
+
+    /** A counter that has not fallen at all across three tries over two minutes: one report. */
+    @Test
+    public void aCounterStuckForMinutesIsReportedOnceAndDisablesNothing() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 7, 0);
+        for (String now : new String[] {"1000", "1070", "1140", "1300"}) {
+            write(new File(root, "now"), now + "\n", false);
+            assertTrue(sh(env + "link_teardown; echo \"rc=$?\"").endsWith("rc=27"));
+        }
+        File[] slips = new File(root, "app").listFiles((d, n) -> n.startsWith("fault-"));
+        assertEquals(1, slips.length);
+        String slip = read(slips[0]);
+        assertTrue(slip, slip.startsWith("kind=driver-busy\n"));
+        assertTrue(slip, slip.contains("has not fallen below 7 in 3 tries over 140s"));
+        assertTrue(slip, slip.contains("samples=7,7,7,7,7,7,7"));
+        assertFalse(new File(base, "state/driver-stop-failed").exists());
+        tearDown();
+        setUp();
+        // A counter that moves is busy, not stuck.
+        env = liveLink(true, DMESG_STOP_OK, 9, 0);
+        String[][] tries = {{"1000", "9"}, {"1070", "7"}, {"1140", "8"}, {"1300", "9"}};
+        for (String[] t : tries) {
+            write(new File(root, "now"), t[0] + "\n", false);
+            write(new File(root, "sysmodule/qca_cld3_peach_v2/parameters/opairshare_bridge_pending"), t[1] + "\n", false);
+            assertTrue(sh(env + "link_teardown; echo \"rc=$?\"").endsWith("rc=27"));
+        }
+        assertEquals("", slip());
+    }
+
+    /** A sleep that meets frames still out stays awake and undoes what it had begun. */
+    @Test
+    public void aSleepThatMeetsFramesStaysAwake() throws Exception {
+        for (String entry : new String[] {"cmd_sleep", "cmd_sleep_iface"}) {
+            String env = liveLink(true, DMESG_STOP_OK, 7, 0);
+            String out = sh(env + entry + "; echo \"rc=$?\"");
+            assertTrue(entry + ": " + out, out.endsWith("rc=27"));
+            assertTrue(entry + ": " + out, out.contains("STACK_AWAKE_KEPT"));
+            assertFalse(entry, new File(base, "state/stack-sleeping").exists());
+            assertEquals(entry, "1", read(new File(root,
+                    "sysmodule/qca_cld3_peach_v2/parameters/passthru_coex_modem_active")).trim());
+            assertFalse(entry + ": " + netLog(), netLog().contains("ip link set wonder0 down"));
+            assertFalse(entry, new File(base, "state/driver-stop-failed").exists());
+            tearDown();
+            setUp();
+        }
+    }
+
+    /** A stop waits longer for the frames: up to 15 s, then asks for a later try. */
+    @Test
+    public void aStopWaitsLongerAndThenAsksForALaterTry() throws Exception {
+        String out = sh(liveLink(true, DMESG_STOP_OK, 7, 0) + "cmd_stop; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=27"));
+        assertEquals(30, read(new File(fake, "sleeps")).split("\n").length);
+        assertFalse(netLog(), netLog().contains("rmmod") || netLog().contains("ip link set wonder0 down"));
+        assertFalse(new File(base, "state/driver-stop-failed").exists());
+        tearDown();
+        setUp();
+        // Frames that come back within the 15 s: the stop goes through.
+        out = sh(liveLink(true, DMESG_STOP_OK, 20, 1) + "cmd_stop; echo \"rc=$?\"");
+        assertTrue(out, out.contains("STOP_CHECK pending=20,19,18"));
+        assertTrue(out, out.contains("verdict=ok"));
+        assertTrue(netLog(), netLog().contains("iw dev wonder0 del") && netLog().contains("rmmod wonder"));
     }
 
     @Test
@@ -736,7 +813,8 @@ public class AwdlStackScriptTest {
             String first = bodies.get(f).trim().split("\n")[0];
             assertTrue(f + ": " + first, first.startsWith("stop_failure_refuses"));
         }
-        assertTrue(bodies.get("restore_drivers").contains("link_teardown || return"));
+        assertTrue(bodies.get("restore_drivers").contains("link_teardown \"$STOP_DRAIN_TRIES_STOP\""));
+        assertTrue(bodies.get("restore_drivers").contains("[ \"$_rd_rc\" = 0 ] || return \"$_rd_rc\""));
     }
 
     private void pciWcn7851() throws IOException {

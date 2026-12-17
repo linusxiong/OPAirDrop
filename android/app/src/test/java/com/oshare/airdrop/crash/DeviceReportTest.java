@@ -483,4 +483,17 @@ public class DeviceReportTest {
         assertTrue(event.toJson(), event.toJson().contains("restart needed"));
     }
 
+
+    /** A counter stuck for minutes: a warning with the counters, nothing else. */
+    @Test
+    public void aStuckCounterIsAWarningWithItsCountersOnly() {
+        CrashEvent event = CrashReporter.driverBusyEvent("kind=driver-busy\nreason=has not fallen below 7 in 3 tries",
+                "bridge=pending=7 submitted=1200 completed=1193\nsamples=7,7,7", 1_797_400_000_000L, new CrashEvent.Env());
+        assertEquals("fault.driver-busy", event.tagValue("fault"));
+        assertEquals("warning", event.field("level"));
+        assertTrue(String.valueOf(event.extra("bridge")).contains("samples=7,7,7"));
+        assertNull(event.extra("app_log"));
+        assertTrue(String.valueOf(event.extra("context_collected")).startsWith("not collected"));
+    }
+
 }

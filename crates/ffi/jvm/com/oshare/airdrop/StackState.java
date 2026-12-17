@@ -356,6 +356,9 @@ public final class StackState {
                         // plainly, because the next step is the person's and it is a restart.
                         return driverStopSentence();
                     }
+                    if ("driver-busy".equals(stage())) {
+                        return driverBusySentence();
+                    }
                     if ("preflight".equals(stage())) {
                         String reason = preflightSubtitle();
                         return L10n.fmt(
@@ -448,6 +451,8 @@ public final class StackState {
             switch (stage) {
                 case "driver-stop":
                     return driverStopSentence();
+                case "driver-busy":
+                    return driverBusySentence();
                 case "wifi":
                     return L10n.tr(
                             "Wi-Fi 状态切换失败",
@@ -983,6 +988,16 @@ public final class StackState {
             return !stale && standing == Standing.FAILED && "driver-stop".equals(stage());
         }
 
+        /** The one sentence when a stop waited for frames still out and did not try. */
+        public static String driverBusySentence() {
+            return L10n.tr(
+                    "还有数据没发完，请稍后再试",
+                    "還有資料沒傳完，請稍後再試",
+                    "Data is still being sent; try again in a moment",
+                    "まだ送信中のデータがあります。しばらくしてからもう一度お試しください",
+                    "아직 전송 중인 데이터가 있습니다. 잠시 후 다시 시도하세요");
+        }
+
         /** The one sentence for {@link #driverStopFailed()}, wherever it is shown. */
         public static String driverStopSentence() {
             return L10n.tr(
@@ -1037,6 +1052,8 @@ public final class StackState {
                             + codeInWords();
                 case "driver-stop":
                     return driverStopSentence();
+                case "driver-busy":
+                    return driverBusySentence();
                 default:
                     return L10n.fmt(
                             "停在 %s 这一步",

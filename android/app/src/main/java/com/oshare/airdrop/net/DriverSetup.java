@@ -75,6 +75,12 @@ public final class DriverSetup {
      * after loading the driver) or no pack it may take at boot. Not a failure; no receipt.
      */
     public static final int AUTOLOAD_SKIPPED_RC = 25;
+
+    /** awdl-stack.sh: the driver could not stop its link; refused until a restart. */
+    public static final int DRIVER_STOP_RC = 26;
+
+    /** awdl-stack.sh: frames still with the firmware, so the stop was not tried; nothing changed. */
+    public static final int DRIVER_BUSY_RC = 27;
     /** awdld 已接手 power-req 却超过 {@link #POWER_DONE_MS} 没给结果；与 coreutils timeout 同值。 */
     static final int CTL_TIMEOUT_RC = 124;
     private static volatile java.util.Set<String> bundledKoFingerprints;
@@ -260,7 +266,17 @@ public final class DriverSetup {
 
         /** The one sentence the page shows. */
         public String subtitle() {
+            if (problem.isEmpty() && code == DRIVER_BUSY_RC) {
+                // Frames were still with the firmware, so the stop was not tried: the stack is
+                // as it was (its receipt may well say ready), and a later try can succeed.
+                return StackState.State.driverBusySentence();
+            }
             return problem.isEmpty() ? state.subtitle() : problem;
+        }
+
+        /** The stop waited for frames still with the firmware and did not try ({@link #DRIVER_BUSY_RC}). */
+        public boolean driverBusy() {
+            return problem.isEmpty() && code == DRIVER_BUSY_RC;
         }
     }
 

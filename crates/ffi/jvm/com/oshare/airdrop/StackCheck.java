@@ -243,6 +243,11 @@ public final class StackCheck {
         check("the notice says the same", state.notice().equals(state.subtitle()), state.notice());
         check("an install failure is not a stop failure",
                 !StackState.parse("stack failed rc=16 stage=driver-swap", "").driverStopFailed(), "driver-swap");
+        StackState.State busy = StackState.parse("stack failed boot=7bae0364 rc=27 stage=driver-busy"
+                + " detail=frames still with the firmware; nothing changed, try again later", "7bae0364");
+        check("frames still out ask for a later try",
+                busy.subtitle().contains("请稍后再试") && !busy.subtitle().contains("重启"), busy.subtitle());
+        check("frames still out are not a failed stop", !busy.driverStopFailed(), busy.stage());
         check("a stop failure of the last boot is over after the restart",
                 !StackState.parse("stack failed boot=7bae0364 rc=26 stage=driver-stop", "11111111").driverStopFailed(),
                 "stale");

@@ -1606,14 +1606,27 @@ select_pack_by_abi() {
 # The stop cannot be retried. A second `down` of a down interface does nothing, and `up` runs
 # the vendor init again, which does not look for a retained context: it would allocate a new
 # one over it, and the old adapter with its references would then block the module's unload
-# for good. So when the frames do not drain, the stop is not attempted at all (the driver stays
-# loaded and consistent); when the stop fails, nothing more is touched. Either way the boot is
-# marked (`driver-stop-failed`, in every state directory this boot can use), the person is told
-# to restart, and from then on every command that would delete, unload, bring the link up or
-# swap drivers refuses at once with DRIVER_STOP_RC -- the guard and the app included, so nothing
-# tries it again behind them. A restart clears it: the marker names the boot.
+# for good. So there are two outcomes, and only one of them is a failure:
+#
+#  - the frames do not drain in time: the stop is not attempted, nothing is broken, the driver
+#    is loaded and consistent, and a later try can succeed. DRIVER_BUSY_RC, no marker. The
+#    counter can be busy on a healthy phone: our poll runs while the bridge still accepts
+#    (the driver's own drain closes it first), so a neighbour's ADDBA can keep adding work,
+#    and frames sit 1-1.5 s in the firmware during a transfer. A sleep stays awake and tries
+#    again at its next chance; a stop waits longer (STOP_DRAIN_TRIES_STOP) and then asks the
+#    person to try again later. Only a counter that has not fallen at all across several
+#    tries over minutes is reported, once (note_busy), and still nothing is disabled;
+#  - the stop was attempted and the driver says it failed: nothing more is touched, the boot is
+#    marked (`driver-stop-failed`, in every state directory this boot can use), the person is
+#    told to restart, and from then on every command that would delete, unload, bring the link
+#    up or swap drivers refuses at once with DRIVER_STOP_RC -- the guard and the app included,
+#    so nothing tries it again behind them. A restart clears it: the marker names the boot.
 DRIVER_STOP_RC=26
-STOP_DRAIN_TRIES=${STOP_DRAIN_TRIES:-6}
+DRIVER_BUSY_RC=27
+STOP_DRAIN_TRIES_SLEEP=${STOP_DRAIN_TRIES_SLEEP:-6}
+STOP_DRAIN_TRIES_STOP=${STOP_DRAIN_TRIES_STOP:-30}
+BUSY_REPORT_TRIES=3
+BUSY_REPORT_SPAN_S=120
 STOP_RETAINED_PARAM=${STOP_RETAINED_PARAM:-opairshare_wondertap_retained}
 STOP_FAIL_RE='OPAIRSHAREBRIDGEDRAIN:.*timeout|WonderTap stop failed|retain(ing)? adapter|OPAIRSHAREAUXSTOPFAIL'
 # Without the drain line: a drain can also time out at a pause in the middle of a link's life
@@ -1631,18 +1644,59 @@ iface_up() {
 }
 
 # 0 when the frames the bridge handed to the firmware have all come back (or the driver has
-# no such counter, and its own drain decides). BRIDGE_PENDING keeps the last count.
+# no such counter, and its own drain decides); $1 = how many half seconds to give them.
+# BRIDGE_PENDING keeps the last count, BRIDGE_SAMPLES every count read, BRIDGE_FIRST and
+# BRIDGE_MIN the first and the lowest.
 bridge_drained() {
     _bd_n=0
+    BRIDGE_SAMPLES=
+    BRIDGE_FIRST=
+    BRIDGE_MIN=
     while :; do
         BRIDGE_PENDING=$(qca_param opairshare_bridge_pending)
+        BRIDGE_SAMPLES="${BRIDGE_SAMPLES:+$BRIDGE_SAMPLES,}${BRIDGE_PENDING:-none}"
         case "$BRIDGE_PENDING" in
             ''|*[!0-9]*|0) return 0 ;;
         esac
-        [ "$_bd_n" -ge "$STOP_DRAIN_TRIES" ] && return 1
+        [ -n "$BRIDGE_FIRST" ] || BRIDGE_FIRST=$BRIDGE_PENDING
+        if [ -z "$BRIDGE_MIN" ] || [ "$BRIDGE_PENDING" -lt "$BRIDGE_MIN" ]; then
+            BRIDGE_MIN=$BRIDGE_PENDING
+        fi
+        [ "$_bd_n" -ge "${1:-$STOP_DRAIN_TRIES_SLEEP}" ] && return 1
         sleep 0.5
         _bd_n=$((_bd_n + 1))
     done
+}
+
+# Hundredths of a second since boot, for how long a check took.
+uptime_cs() {
+    _uc=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
+    _uc=${_uc%%.*}${_uc#*.}
+    case "$_uc" in ''|*[!0-9]*) echo 0 ;; *) echo "$_uc" | sed 's/^0*//; s/^$/0/' ;; esac
+}
+
+# A stop that waited for frames that did not come back in time. Nothing is broken; but a
+# counter that has not fallen at all across BUSY_REPORT_TRIES tries over BUSY_REPORT_SPAN_S
+# seconds is something a driver developer wants to see, once per boot. The record goes when
+# a stop gets through (wonder_down_checked).
+note_busy() {
+    _nb_now=$(date +%s)
+    _nb_boot= _nb_first= _nb_firstp= _nb_minp= _nb_n= _nb_rep=
+    read -r _nb_boot _nb_first _nb_firstp _nb_minp _nb_n _nb_rep < "$STATE/driver-busy" 2>/dev/null
+    if [ "$_nb_boot" != "$(boot_id)" ]; then
+        _nb_first=$_nb_now _nb_firstp=$BRIDGE_FIRST _nb_minp=$BRIDGE_MIN _nb_n=0 _nb_rep=0
+    fi
+    _nb_n=$((_nb_n + 1))
+    [ "$BRIDGE_MIN" -lt "$_nb_minp" ] 2>/dev/null && _nb_minp=$BRIDGE_MIN
+    if [ "$_nb_rep" = 0 ] && [ "$_nb_n" -ge "$BUSY_REPORT_TRIES" ] \
+        && [ $((_nb_now - _nb_first)) -ge "$BUSY_REPORT_SPAN_S" ] && [ "$_nb_minp" -ge "$_nb_firstp" ] 2>/dev/null; then
+        say "DRIVER_BUSY_STUCK opairshare_bridge_pending has not fallen below $_nb_firstp in $_nb_n tries over $((_nb_now - _nb_first))s"
+        note_fault driver-busy "reason=opairshare_bridge_pending has not fallen below $_nb_firstp in $_nb_n tries over $((_nb_now - _nb_first))s
+pack=${PACK_ID:-?} kernel=$(uname -r 2>/dev/null)" "bridge=pending=$(qca_param opairshare_bridge_pending) submitted=$(qca_param opairshare_bridge_submitted) completed=$(qca_param opairshare_bridge_completed) dropped=$(qca_param opairshare_bridge_dropped) last_status=$(qca_param opairshare_bridge_last_status)
+samples=$BRIDGE_SAMPLES"
+        _nb_rep=1
+    fi
+    printf '%s %s %s %s %s %s\n' "$(boot_id)" "$_nb_first" "$_nb_firstp" "$_nb_minp" "$_nb_n" "$_nb_rep" > "$STATE/driver-busy" 2>/dev/null
 }
 
 # The timestamp of this link's start: the last OPAIRSHAREBRIDGESTART, or nothing.
@@ -1710,6 +1764,19 @@ bridge=$_ms_counts
 pack=${PACK_ID:-?} kernel=$(uname -r 2>/dev/null)" "${DRIVER_STOP_LINES:-no kernel lines: the stop was not attempted}"
 }
 
+# After a teardown that found the frames still out (DRIVER_BUSY_RC) but had already stopped
+# the daemon: the link is still up, so bring the daemon back and say so in the receipt. The
+# guard comes back if something is listening, as after a wake.
+stack_kept_running() {
+    [ -n "${BOOT_NAME:-}" ] || BOOT_NAME=$(cat "$STATE/boot-name" 2>/dev/null) || BOOT_NAME=
+    DAEMON_PID=
+    DAEMON_TUN=absent
+    start_daemon "$BOOT_NAME" || say 'the daemon did not come back; the receipt will say so'
+    ensure_tun_route 2>/dev/null || true
+    listening 2>/dev/null && { start_guard || true; }
+    boot_receipt 0
+}
+
 # For the entry points: 0 (refuse) when a stop failed earlier in this boot.
 stop_failure_refuses() {
     stop_failed_this_boot || return 1
@@ -1717,39 +1784,50 @@ stop_failure_refuses() {
     return 0
 }
 
-# Takes wonder0 down the checked way and deletes it. 0: gone (or never there);
-# DRIVER_STOP_RC: the driver could not stop, and wonder0 is left as it is.
+# Takes wonder0 down the checked way and deletes it; $1 = half seconds to give the frames
+# (STOP_DRAIN_TRIES_SLEEP by default). 0: gone (or never there); DRIVER_BUSY_RC: frames still
+# with the firmware, the stop not attempted, wonder0 untouched; DRIVER_STOP_RC: the driver
+# could not stop, and wonder0 is left as it is. One STOP_CHECK line says what was seen.
 wonder_down_checked() {
     stop_failure_refuses "taking $AWDL_IF down" && return "$DRIVER_STOP_RC"
     DRIVER_STOP_LINES=
     [ -e "$PCI/$AWDL_IF" ] || return 0
+    _wd_c0=$(uptime_cs)
     iw dev "$AWDL_IF" ibss leave 2>/dev/null || true
     if iface_up "$AWDL_IF"; then
-        if ! bridge_drained; then
-            mark_stop_failed "frames still with the firmware: opairshare_bridge_pending=$BRIDGE_PENDING after $STOP_DRAIN_TRIES tries; the stop was not attempted"
-            return "$DRIVER_STOP_RC"
+        if ! bridge_drained "${1:-$STOP_DRAIN_TRIES_SLEEP}"; then
+            say "STOP_CHECK pending=$BRIDGE_SAMPLES verdict=busy check_ms=$(( ($(uptime_cs) - _wd_c0) * 10 ))"
+            say "DRIVER_BUSY frames still with the firmware (opairshare_bridge_pending=$BRIDGE_PENDING); the stop was not attempted, nothing changed"
+            note_busy
+            return "$DRIVER_BUSY_RC"
         fi
         _wd_t0=$(dmesg_now)
         _wd_re=$STOP_FAIL_RE
         ip link set "$AWDL_IF" down 2>/dev/null
     else
         # Down already: its stop ran at that earlier down. Judge that one, by what a stop says.
+        BRIDGE_SAMPLES=down-already
         _wd_t0=$(last_bridge_start)
         _wd_re=$STOP_FAIL_RE_LIFE
     fi
     [ -n "$_wd_t0" ] || say "STOP_CHECK no kernel log stamp to judge the stop by; only $STOP_RETAINED_PARAM can say"
     if driver_stop_failed "$_wd_t0" "$_wd_re"; then
+        say "STOP_CHECK pending=$BRIDGE_SAMPLES t0=${_wd_t0:-none} verdict=failed check_ms=$(( ($(uptime_cs) - _wd_c0) * 10 ))"
         mark_stop_failed "the driver's stop failed: $DRIVER_STOP_WHY"
         return "$DRIVER_STOP_RC"
     fi
+    say "STOP_CHECK pending=$BRIDGE_SAMPLES t0=${_wd_t0:-none} verdict=ok check_ms=$(( ($(uptime_cs) - _wd_c0) * 10 ))"
+    rm -f "$STATE/driver-busy"
     iw dev "$AWDL_IF" del 2>/dev/null || ip link del "$AWDL_IF" 2>/dev/null
     return 0
 }
 
 # The whole link after a stack ran: wonder0 the checked way, then the driver's monitor
-# interface. Nothing is deleted when the stop failed.
+# interface; $1 as for wonder_down_checked. Nothing is deleted unless the stop went through.
 link_teardown() {
-    wonder_down_checked || return "$DRIVER_STOP_RC"
+    wonder_down_checked "${1:-}"
+    _lt_rc=$?
+    [ "$_lt_rc" = 0 ] || return "$_lt_rc"
     if [ -e "$PCI/opairsharerx0" ]; then
         ip link set opairsharerx0 down 2>/dev/null
         iw dev opairsharerx0 del 2>/dev/null || ip link del opairsharerx0 2>/dev/null
@@ -1767,7 +1845,9 @@ restore_drivers() {
     # on the modules go first, the checked way, so that the stop never happens inside an rmmod.
     stop_failure_refuses 'unloading the drivers' && return "$DRIVER_STOP_RC"
     if [ -e "$PCI/$AWDL_IF" ] || [ -e "$PCI/opairsharerx0" ]; then
-        link_teardown || return "$DRIVER_STOP_RC"
+        link_teardown "$STOP_DRAIN_TRIES_STOP"
+        _rd_rc=$?
+        [ "$_rd_rc" = 0 ] || return "$_rd_rc"
     fi
     _err=0
     # When the pack replaces a factory wonder, that one is part of the stock state,
@@ -2485,7 +2565,13 @@ link_up() {
         # something the caller can see.
         say 'feed refused; recreating the interface and retrying once'
         # It may have been up: down the checked way, never a delete of an up interface.
-        wonder_down_checked || { LINK_UP_ERR='driver stop failed; restart needed'; return "$DRIVER_STOP_RC"; }
+        wonder_down_checked
+        _lu_rc=$?
+        case "$_lu_rc" in
+            0) ;;
+            "$DRIVER_BUSY_RC") LINK_UP_ERR='frames still with the firmware; try again later'; return "$_lu_rc" ;;
+            *) LINK_UP_ERR='driver stop failed; restart needed'; return "$_lu_rc" ;;
+        esac
         iw phy "$phy" interface add "$AWDL_IF" type ibss 2>/dev/null \
             || { LINK_UP_ERR='interface add failed on retry'; say "$LINK_UP_ERR"; return 1; }
         echo 0 > "/proc/sys/net/ipv6/conf/$AWDL_IF/accept_dad" 2>/dev/null
@@ -2915,19 +3001,34 @@ cmd_stop() {
         boot_receipt "$DRIVER_STOP_RC" driver-stop "$(stop_failure_why)"
         return "$DRIVER_STOP_RC"
     fi
+    # The guard first: it would revive the daemon while the check below waits for frames.
+    _was_guard=0
+    guard_alive && _was_guard=1
+    stop_guard || true
     # Stop awdld before tearing down interfaces / rmmod so it doesn't hold wondertap0 or /dev/tun.
     stop_daemon || true
-    # The driver's stop, judged before anything is deleted or unloaded (`link_teardown`).
-    # When it failed, the drivers stay, Wi-Fi is left as the person has it, and the person
-    # is told to restart; what `stop` gives back to the user regardless (the freezer policy,
-    # the congestion control, no guard loop) still goes back.
-    if ! link_teardown; then
-        stop_guard || true
-        freezer_restore || true
-        restore_cc || true
-        boot_receipt "$DRIVER_STOP_RC" driver-stop "$(stop_failure_why)"
-        return "$DRIVER_STOP_RC"
-    fi
+    # The driver's stop, judged before anything is deleted or unloaded (`link_teardown`),
+    # after up to STOP_DRAIN_TRIES_STOP half seconds for the frames still with the firmware.
+    # Still out after that: nothing was touched but the daemon, which comes back, and the
+    # person is asked to try again later. The stop failed: the drivers stay, Wi-Fi is left as
+    # the person has it, and the person is told to restart; what `stop` gives back to the user
+    # regardless (the freezer policy, the congestion control, no guard loop) still goes back.
+    link_teardown "$STOP_DRAIN_TRIES_STOP"
+    case $? in
+        0) ;;
+        "$DRIVER_BUSY_RC")
+            stack_kept_running
+            [ "$_was_guard" = 1 ] && { start_guard || true; }
+            return "$DRIVER_BUSY_RC"
+            ;;
+        *)
+            stop_guard || true
+            freezer_restore || true
+            restore_cc || true
+            boot_receipt "$DRIVER_STOP_RC" driver-stop "$(stop_failure_why)"
+            return "$DRIVER_STOP_RC"
+            ;;
+    esac
     # Before the disable below hides it: has the person changed Wi-Fi since the stack
     # last set it? Then that is what goes back (`wifi_settle_before`).
     wifi_settle_before
@@ -3622,6 +3723,14 @@ boot_stop_failed() {
     boot_receipt "$DRIVER_STOP_RC" driver-stop "$(stop_failure_why)"
 }
 
+# The same exit when the frames were still out: nothing was taken down and nothing is
+# marked; a rebind of a link that is already broken waits for a later try.
+boot_busy() {
+    stop_guard || true
+    rm -f "$STATE/boot-running"
+    boot_receipt "$DRIVER_BUSY_RC" driver-busy 'frames still with the firmware; nothing changed, try again later'
+}
+
 cmd_boot() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
     say 'STACK_SCRIPT_BEGIN'
@@ -3683,10 +3792,20 @@ cmd_boot() {
             wifi_recover_value
             say "DRIVER_UPDATE_DETECTED loaded=${_cur_fp:-legacy} target=$_new_fp; swapping to new kernel modules (wifi=$RECOVER_WIFI)"
             stop_daemon || true
-            if ! link_teardown; then
-                boot_stop_failed
-                return "$DRIVER_STOP_RC"
-            fi
+            link_teardown "$STOP_DRAIN_TRIES_STOP"
+            case $? in
+                0) ;;
+                "$DRIVER_BUSY_RC")
+                    # The old stack stays as it was; the update waits for a later try.
+                    rm -f "$STATE/boot-running"
+                    stack_kept_running
+                    return "$DRIVER_BUSY_RC"
+                    ;;
+                *)
+                    boot_stop_failed
+                    return "$DRIVER_STOP_RC"
+                    ;;
+            esac
             echo 0 > "$STATE/wifi-before"
             restore_drivers || true
             rm -f "$STATE/stack-boot" "$STATE/stack-sleeping"
@@ -3723,10 +3842,12 @@ cmd_boot() {
                     wifi_recover_value
                     say "link_up failed (${LINK_UP_ERR:-unknown}); rebinding full driver stack (wifi=$RECOVER_WIFI)"
                     stop_daemon || true
-                    if ! link_teardown; then
-                        boot_stop_failed
-                        return "$DRIVER_STOP_RC"
-                    fi
+                    link_teardown "$STOP_DRAIN_TRIES_STOP"
+                    case $? in
+                        0) ;;
+                        "$DRIVER_BUSY_RC") boot_busy; return "$DRIVER_BUSY_RC" ;;
+                        *) boot_stop_failed; return "$DRIVER_STOP_RC" ;;
+                    esac
                     echo 0 > "$STATE/wifi-before"
                     restore_drivers || true
                     rm -f "$STATE/stack-boot" "$STATE/stack-sleeping"
@@ -3767,10 +3888,12 @@ cmd_boot() {
         say "LEGACY_STACK_DETECTED live modules without current-dir marker; unloading before swap (wifi=$RECOVER_WIFI)"
         stop_daemon || true
         pkill -f "[a]wdl-stack.sh ratewatch" 2>/dev/null || true
-        if ! link_teardown; then
-            boot_stop_failed
-            return "$DRIVER_STOP_RC"
-        fi
+        link_teardown "$STOP_DRAIN_TRIES_STOP"
+        case $? in
+            0) ;;
+            "$DRIVER_BUSY_RC") boot_busy; return "$DRIVER_BUSY_RC" ;;
+            *) boot_stop_failed; return "$DRIVER_STOP_RC" ;;
+        esac
         echo 0 > "$STATE/wifi-before"
         restore_drivers || true
         rm -f "$STATE/stack-boot" "$STATE/stack-sleeping"
@@ -4213,14 +4336,39 @@ cmd_sleep() {
     mkdir -p "$STATE"
     stop_failure_refuses sleep && return "$DRIVER_STOP_RC"
     date +%s > "$STATE/stack-sleeping"
+    _sl_guard=0
+    guard_alive && _sl_guard=1
     stop_guard || true
     stop_daemon || true
+    _sl_coex=$(qca_param passthru_coex_modem_active)
     printf '0' > "$SYS_MODULE/qca_cld3_peach_v2/parameters/passthru_coex_modem_active" 2>/dev/null || true
-    if ! link_teardown; then
-        sleep_stop_failed
-        return "$DRIVER_STOP_RC"
-    fi
+    link_teardown
+    case $? in
+        0) ;;
+        "$DRIVER_BUSY_RC")
+            sleep_busy_undo "$_sl_coex"
+            stack_kept_running
+            [ "$_sl_guard" = 1 ] && { start_guard || true; }
+            return "$DRIVER_BUSY_RC"
+            ;;
+        *)
+            sleep_stop_failed
+            return "$DRIVER_STOP_RC"
+            ;;
+    esac
     say 'STACK_SLEEPING wakelocks released'
+}
+
+# A sleep that met frames still out: stays awake. Undoes what it had done -- the
+# `stack-sleeping` mark and the coex flag; the caller brings back the daemon (if it had
+# stopped it) and then the guard -- and the next idle moment tries again.
+sleep_busy_undo() {
+    rm -f "$STATE/stack-sleeping"
+    case "$1" in
+        ''|*[!0-9]*) ;;
+        *) printf '%s' "$1" > "$SYS_MODULE/qca_cld3_peach_v2/parameters/passthru_coex_modem_active" 2>/dev/null || true ;;
+    esac
+    say 'STACK_AWAKE_KEPT frames still with the firmware; the next idle moment tries again'
 }
 
 # A sleep whose teardown met a driver that could not stop: not asleep (the link is as the
@@ -4238,12 +4386,27 @@ cmd_sleep_iface() {
     mkdir -p "$STATE"
     stop_failure_refuses sleep-iface && return "$DRIVER_STOP_RC"
     date +%s > "$STATE/stack-sleeping"
+    _sl_guard=0
+    guard_alive && _sl_guard=1
     stop_guard || true
+    _sl_coex=$(qca_param passthru_coex_modem_active)
     printf '0' > "$SYS_MODULE/qca_cld3_peach_v2/parameters/passthru_coex_modem_active" 2>/dev/null || true
-    if ! link_teardown; then
-        sleep_stop_failed
-        return "$DRIVER_STOP_RC"
-    fi
+    # awdld called this after closing its packet socket and tunnel: it sends nothing now. On
+    # DRIVER_BUSY_RC it reports the sleep failed and the app falls back to `sleep`, whose own
+    # check decides again (and brings a daemon back on the still-up link if it is busy too).
+    link_teardown
+    case $? in
+        0) ;;
+        "$DRIVER_BUSY_RC")
+            sleep_busy_undo "$_sl_coex"
+            [ "$_sl_guard" = 1 ] && { start_guard || true; }
+            return "$DRIVER_BUSY_RC"
+            ;;
+        *)
+            sleep_stop_failed
+            return "$DRIVER_STOP_RC"
+            ;;
+    esac
     say 'STACK_SLEEPING_IFACE wakelocks released'
 }
 

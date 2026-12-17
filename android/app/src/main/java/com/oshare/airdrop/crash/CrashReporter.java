@@ -303,9 +303,11 @@ public final class CrashReporter {
                     || rc == 20 || rc == 22 || rc == 24) {
                 return;
             }
-            if (state.driverStopFailed()) {
-                // Reported once, by the script's slip with the driver's own lines (the caller
-                // polls the slips right after this).
+            if (state.driverStopFailed() || "driver-busy".equals(stage)
+                    || rc == DriverSetup.DRIVER_BUSY_RC) {
+                // A stop the driver could not do is reported once, by the script's slip with
+                // the driver's own lines (the caller polls the slips right after this); frames
+                // still out is no fault, and a counter stuck for minutes has its own slip.
                 return;
             }
             // The kernel's own reason (`unknown symbol X in Y`), when the script found one,
@@ -742,9 +744,11 @@ public final class CrashReporter {
                 continue;
             }
             CrashEvent event;
-            if (DRIVER_STOP_FAULT.equals(kind)) {
+            if (DRIVER_STOP_FAULT.equals(kind) || DRIVER_BUSY_FAULT.equals(kind)) {
                 // Only the slip's own lines: no app log, no breadcrumbs, no collected context.
-                event = driverStopEvent(head, body, ts, env(new ArrayList<>(), null));
+                event = DRIVER_STOP_FAULT.equals(kind)
+                        ? driverStopEvent(head, body, ts, env(new ArrayList<>(), null))
+                        : driverBusyEvent(head, body, ts, env(new ArrayList<>(), null));
             } else {
                 FileLog log = fileLog(ts);
                 event = faultEvent(kind, head, body, ts, env(log.crumbs, null), log.text);
@@ -758,6 +762,26 @@ public final class CrashReporter {
 
     /** The script's slip when the driver could not stop its link (awdl-stack.sh mark_stop_failed). */
     static final String DRIVER_STOP_FAULT = "driver-stop-failed";
+
+    /** The script's slip when the bridge's pending count has not fallen for minutes (note_busy). */
+    static final String DRIVER_BUSY_FAULT = "driver-busy";
+
+    /**
+     * Frames the bridge handed to the firmware have not come back across several stop tries
+     * over minutes. Nothing was disabled; this is for the driver, with the counters and the
+     * samples the script read, and nothing else.
+     */
+    static CrashEvent driverBusyEvent(String head, String body, long ts, CrashEvent.Env env) {
+        String key = "fault." + DRIVER_BUSY_FAULT;
+        return CrashEvent.message(key,
+                        "Wi-Fi driver: frames with the firmware did not come back for minutes; stops postponed", ts, env)
+                .level("warning")
+                .tag("fault", key)
+                .extraText("fault_header", head, 1024)
+                .extraText("bridge", body, 2 * 1024)
+                .extraText("context_collected", "not collected: this event carries only the driver's own counters", 128)
+                .fingerprint(key);
+    }
 
     /** A daemon slip: its head, the daemon's log, the app's log. */
     static CrashEvent faultEvent(String kind, String head, String body, long ts, CrashEvent.Env env,
