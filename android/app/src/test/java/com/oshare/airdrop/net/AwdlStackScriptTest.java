@@ -299,6 +299,129 @@ public class AwdlStackScriptTest {
         assertTrue(sh("BOOT_AUTOLOAD=1; " + SELECT).startsWith("rc=25 "));
     }
 
+    // ------------------------------------------------------------------ Wi-Fi given back by stop
+
+    /**
+     * `stop` with our modules loaded this boot. {@code before} is what `boot` recorded,
+     * {@code stack} what the stack itself last left Wi-Fi in ({@code null}: a stack started
+     * by a version that did not record it), {@code now} the switch at the moment of `stop`.
+     * Returns the Wi-Fi state `stop` leaves, then its svc calls, then its output.
+     */
+    private String[] stop(String before, String stack, String now, boolean rmmodFails) throws Exception {
+        pack("t15", "PMA120", "6.12.*-android16-6*", "");
+        File state = dir(base, "state");
+        for (String marker : new String[] {"stack-boot", "qca-swapped", "stock-wonder-removed"}) {
+            write(new File(state, marker), "boot-0\n", false);
+        }
+        write(new File(state, "wifi-before"), before + "\n", false);
+        if (stack != null) {
+            write(new File(state, "wifi-stack"), stack + "\n", false);
+        }
+        File sysmod = dir(root, "sysmodule");
+        dir(dir(dir(sysmod, "qca_cld3_peach_v2"), "parameters"), "passthru_fwtype");
+        dir(dir(dir(sysmod, "wonder"), "parameters"), "virtual_name");
+        modules = "qca_cld3_peach_v2 9000000 0 - Live 0x0\nwonder 100 0 - Live 0x0\n";
+        File bin = new File(root, "bin");
+        write(new File(root, "wifi"), now + "\n", false);
+        write(new File(bin, "svc"), "#!/bin/sh\necho \"svc $*\" >> '" + fake + "/svc'\n"
+                + "case \"$2\" in enable) echo 1 ;; disable) echo 0 ;; *) exit 1 ;; esac > '" + root + "/wifi'\n", true);
+        write(new File(bin, "cmd"), "#!/bin/sh\n[ \"$1 $2\" = 'wifi status' ] || exit 1\n"
+                + "if [ \"$(cat '" + root + "/wifi')\" = 1 ]; then echo 'Wifi is enabled'; else echo 'Wifi is disabled'; fi\n", true);
+        write(new File(bin, "settings"), "#!/bin/sh\nexit 0\n", true);
+        // No real process of this host is ever looked up or signalled.
+        write(new File(bin, "pidof"), "#!/bin/sh\nexit 1\n", true);
+        write(new File(bin, "pkill"), "#!/bin/sh\nexit 1\n", true);
+        write(new File(bin, "kill"), "#!/bin/sh\nexit 1\n", true);
+        write(new File(bin, "rmmod"), "#!/bin/sh\n"
+                + (rmmodFails ? "[ \"$1\" = qca_cld3_peach_v2 ] && { echo 'rmmod: Device or resource busy'; exit 1; }\n" : "")
+                + "grep -v \"^$1 \" \"$PROC_MODULES\" > \"$PROC_MODULES.new\"; mv \"$PROC_MODULES.new\" \"$PROC_MODULES\"\n"
+                + "[ -n \"$SYS_MODULE\" ] && [ -d \"$SYS_MODULE/$1\" ] && rm -rf \"${SYS_MODULE:?}/$1\"\nexit 0\n", true);
+        write(new File(bin, "insmod"), "#!/bin/sh\nn=$(basename \"$1\" .ko | tr - _)\n"
+                + "echo \"$n 1 0 - Live 0x0\" >> \"$PROC_MODULES\"\n", true);
+        new File(fake, "svc").delete();
+        String out = sh("export SYS_MODULE='" + sysmod + "'; cmd_stop");
+        File log = new File(fake, "svc");
+        return new String[] {read(new File(root, "wifi")).trim(), log.isFile() ? read(log).trim() : "", out};
+    }
+
+    @Test
+    public void wifiTurnedOnAfterBootStaysOnAfterStop() throws Exception {
+        // Off when the stack came up (share mode left it off), turned on by the person later.
+        String[] r = stop("0", "0", "1", false);
+        assertEquals("1", r[0]);
+        assertTrue(r[2], r[2].contains("WIFI_BEFORE 0 -> 1"));
+        assertEquals("1", read(new File(base, "state/wifi-before")).trim());
+        assertEquals("1", read(new File(base, "state/wifi-stack")).trim());
+    }
+
+    @Test
+    public void wifiOnAtBootIsOnAfterStop() throws Exception {
+        String[] r = stop("1", "1", "1", false);
+        assertEquals("1", r[0]);
+        assertEquals("svc wifi disable\nsvc wifi enable\nsvc wifi enable", r[1]);
+        assertFalse(r[2], r[2].contains("WIFI_BEFORE "));
+    }
+
+    @Test
+    public void wifiOffAtBootAndStillOffStaysOff() throws Exception {
+        String[] r = stop("0", "0", "0", false);
+        assertEquals("0", r[0]);
+        assertFalse(r[1], r[1].contains("enable"));
+    }
+
+    /** Exclusive mode: the stack turned Wi-Fi on for the session, so the recorded off wins. */
+    @Test
+    public void exclusiveModeGivesBackTheRecordedState() throws Exception {
+        String[] r = stop("0", "1", "1", false);
+        assertEquals("0", r[0]);
+        assertFalse(r[2], r[2].contains("WIFI_BEFORE "));
+    }
+
+    /** On when the stack came up, switched off by the person afterwards: stop leaves it off. */
+    @Test
+    public void wifiTurnedOffAfterBootStaysOff() throws Exception {
+        String[] r = stop("1", "1", "0", false);
+        assertEquals("0", r[0]);
+        assertTrue(r[2], r[2].contains("WIFI_BEFORE 1 -> 0"));
+    }
+
+    /** A stack started by an older version (no wifi-stack): Wi-Fi that is on stays on; otherwise as before. */
+    @Test
+    public void withoutTheStacksOwnRecordOnStaysOnAndTheRestIsAsBefore() throws Exception {
+        assertEquals("1", stop("0", null, "1", false)[0]);
+        tearDown();
+        setUp();
+        assertEquals("1", stop("1", null, "0", false)[0]);
+    }
+
+    /** A stop whose driver restore fails still gives Wi-Fi back as settled. */
+    @Test
+    public void aFailedStopStillGivesWifiBack() throws Exception {
+        String[] r = stop("0", "0", "1", true);
+        assertTrue(r[2], r[2].contains("STOCK_DRIVERS_RESTORE_PARTIAL"));
+        assertEquals("1", r[0]);
+    }
+
+    /** The stack's own last word is what `choose_radio` sets: share keeps the phone's state, exclusive turns Wi-Fi on. */
+    @Test
+    public void chooseRadioRecordsWhatTheStackLeftWifiIn() throws Exception {
+        File bin = new File(root, "bin");
+        write(new File(root, "wifi"), "0\n", false);
+        write(new File(bin, "svc"), "#!/bin/sh\ncase \"$2\" in enable) echo 1 ;; disable) echo 0 ;; esac > '"
+                + root + "/wifi'\n", true);
+        write(new File(bin, "cmd"), "#!/bin/sh\nif [ \"$(cat '" + root + "/wifi')\" = 1 ]; then echo 'Wifi is enabled';"
+                + " else echo 'Wifi is disabled'; fi\n", true);
+        sh("KEEP_WIFI=1; choose_radio 0 >/dev/null");
+        assertEquals("0", read(new File(base, "state/wifi-stack")).trim());
+        sh("KEEP_WIFI=1; choose_radio 1 >/dev/null");
+        assertEquals("1", read(new File(base, "state/wifi-stack")).trim());
+        sh("KEEP_WIFI=0; choose_radio 0 >/dev/null");
+        assertEquals("1", read(new File(base, "state/wifi-stack")).trim());
+        // Both state directories carry it: the app adopts it with the boot module's markers.
+        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
+        assertTrue(script.contains("stack-ko-sha wifi-before wifi-stack pack-chosen; do"));
+    }
+
     private void pciWcn7851() throws IOException {
         File wlan = dir(dir(root, "pci"), "0000:01:00.0");
         write(new File(wlan, "vendor"), "0x17cb\n", false);

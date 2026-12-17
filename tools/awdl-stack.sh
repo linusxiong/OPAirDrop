@@ -763,6 +763,40 @@ wifi_wait() {
     return 3
 }
 
+# Which Wi-Fi state to give back when the stack goes away.
+#
+# `wifi-before` is what the phone had when the stack first came up this boot. The person
+# can change Wi-Fi afterwards -- turn it on long after a `boot` that found it off -- and
+# `stop` used to put the old value back, which took Wi-Fi away from someone who had turned
+# it on (seen twice on the test phone: an uninstall, a reinstall).
+#
+# `wifi-stack` is what the stack itself last left Wi-Fi in: `choose_radio`, the failure
+# paths of `boot`/`start`, `restore_drivers`, `stop`, `radio_request`, `heal-5g`. If Wi-Fi
+# is the same now, nobody else touched it since and the recorded value stands -- that is
+# also the case where the stack's own choice (exclusive mode turns Wi-Fi on for the
+# session) must be undone. If it differs, the person changed it, and that is the state to
+# give back, on or off. A stack started by a version that did not write `wifi-stack` cannot
+# tell the two apart: then Wi-Fi that is on now stays on, and otherwise the recorded value
+# stands as before.
+#
+# Both state directories carry these two files: the boot module's `boot` writes them in its
+# payload, and the app adopts them with the other markers (cmd_boot, BootModuleManager).
+wifi_stack_set() {
+    case "$1" in 0|1) echo "$1" > "$STATE/wifi-stack" 2>/dev/null || true ;; esac
+}
+wifi_settle_before() {
+    _ws_now=$(wifi_state) || return 0
+    _ws_before=$(cat "$STATE/wifi-before" 2>/dev/null)
+    _ws_stack=$(cat "$STATE/wifi-stack" 2>/dev/null)
+    case "$_ws_stack" in
+        0|1) [ "$_ws_now" = "$_ws_stack" ] && return 0 ;;
+        *) [ "$_ws_now" = 1 ] || return 0 ;;
+    esac
+    [ "$_ws_now" = "$_ws_before" ] && return 0
+    echo "$_ws_now" > "$STATE/wifi-before"
+    say "WIFI_BEFORE ${_ws_before:-unset} -> $_ws_now (changed outside the stack${_ws_stack:+ since it set $_ws_stack})"
+}
+
 hal_state() { getprop init.svc.$HAL; }
 
 # Free memory in kB, for the `insmod wonder` retry: `-12` has two causes and the
@@ -1067,6 +1101,7 @@ wifi_back_after_refusal() {
     [ "${RECOVER_WIFI:-}" = 1 ] || return 0
     echo 1 > "$STATE/wifi-before" 2>/dev/null || true
     svc wifi enable 2>/dev/null || true
+    wifi_stack_set 1
     say 'WIFI_RESTORED after a refusal'
 }
 
@@ -1585,7 +1620,7 @@ restore_drivers() {
     fi
     resume_hal || { say 'restore: resume_hal failed'; [ "$_err" = 0 ] && _err=4; }
     desired=$(cat "$STATE/wifi-before" 2>/dev/null || echo 1)
-    case "$desired" in 0|1) svc wifi "$([ "$desired" = 1 ] && echo enable || echo disable)" ;; esac
+    case "$desired" in 0|1) svc wifi "$([ "$desired" = 1 ] && echo enable || echo disable)"; wifi_stack_set "$desired" ;; esac
     if [ "$_err" = 0 ]; then
         say 'STOCK_DRIVERS_RESTORED'
     else
@@ -2410,12 +2445,15 @@ choose_radio() {
             svc wifi enable
             wifi_wait 1 || say 'Wi-Fi did not come back to the previous state'
         fi
+        # Left as the phone had it: off stays off (the swap turned it off).
+        wifi_stack_set "$([ "$wifi_before" = 1 ] && echo 1 || echo 0)"
     else
         # 2026-11-25 会话制：独占不再关 Wi-Fi（与 awdld 的 svc_arg 同步改）——两种状态
         # 都保持 Wi-Fi 开启，AP 的断开/恢复由应用的 WifiManager 负责。这里把 Wi-Fi
         # 打开，让守护与应用有 STA 接口可用；此前这一支什么都不做，Wi-Fi 停在关机前
         # 的状态（多半是关）。
         svc wifi enable
+        wifi_stack_set 1
         say 'RADIO_WANT=exclusive Wi-Fi stays ON; the app drops the AP for the session'
     fi
 }
@@ -2621,6 +2659,7 @@ cmd_start() {
         if [ "$wifi_before" = 1 ]; then
             svc wifi enable || true
         fi
+        wifi_stack_set "$wifi_before"
         freezer_restore || true
         return "$rc"
     fi
@@ -2651,6 +2690,9 @@ cmd_stop() {
         ip link set "$AWDL_IF" down 2>/dev/null
         iw dev "$AWDL_IF" del 2>/dev/null || ip link del "$AWDL_IF" 2>/dev/null
     fi
+    # Before the disable below hides it: has the person changed Wi-Fi since the stack
+    # last set it? Then that is what goes back (`wifi_settle_before`).
+    wifi_settle_before
     svc wifi disable
     wifi_wait 0 || true
     # No HAL stop here any more. It used to be `pause_hal || true` before
@@ -2670,6 +2712,7 @@ cmd_stop() {
             wifi_wait 1 || say 'Wi-Fi did not come back'
             ;;
     esac
+    case "$was" in 0|1) wifi_stack_set "$was" ;; esac
 
     rm -f "$STATE/stack-boot" "$STATE/stack-sleeping"
     # After the radio is back, so the phone is never left both offline and
@@ -3353,7 +3396,7 @@ cmd_boot() {
     _mod_state="$BOOT_MODULE_PAYLOAD/state"
     if ! same_boot "$STATE/stack-boot" && [ "$STATE" != "$_mod_state" ] \
         && same_boot "$_mod_state/stack-boot"; then
-        for _mf in stack-boot mac-swapped qca-swapped provider-added stock-wonder-removed stock-mac-path stock-qca-path stock-wonder-path stack-ko-sha wifi-before pack-chosen; do
+        for _mf in stack-boot mac-swapped qca-swapped provider-added stock-wonder-removed stock-mac-path stock-qca-path stock-wonder-path stack-ko-sha wifi-before wifi-stack pack-chosen; do
             [ -f "$_mod_state/$_mf" ] && cp -f "$_mod_state/$_mf" "$STATE/$_mf" 2>/dev/null || true
         done
         say "ADOPTED_BOOT_MODULE_STATE from=$_mod_state"
@@ -3537,6 +3580,7 @@ cmd_boot() {
         if [ "$wifi_before" = 1 ]; then
             svc wifi enable || true
         fi
+        wifi_stack_set "$wifi_before"
         freezer_restore || true
         stop_guard || true
         say 'Wi-Fi did not disable'
@@ -3561,6 +3605,7 @@ cmd_boot() {
         if [ "$wifi_before" = 1 ]; then
             svc wifi enable || true
         fi
+        wifi_stack_set "$wifi_before"
         freezer_restore || true
         stop_guard || true
         boot_receipt "$rc" driver-swap "the driver swap failed at rc=$rc${_why:+; kernel: $_why}"
@@ -3770,6 +3815,7 @@ radio_request() {
     case "$ASK" in
         exclusive)
             svc wifi disable
+            wifi_stack_set 0
             if wifi_wait 0; then
                 verdict='exclusive confirmed'
                 rc=0
@@ -3780,6 +3826,7 @@ radio_request() {
             ;;
         share)
             svc wifi enable
+            wifi_stack_set 1
             if ! wifi_wait 1; then
                 verdict='share failed wi-fi did not turn on'
                 rc=1
@@ -4142,6 +4189,7 @@ cmd_heal_5g() {
         mkdir -p "$STATE"
         date +%s > "$STATE/stack-sleeping"
         svc wifi enable
+        wifi_stack_set 1
         wifi_wait 1 || true
         say "HEAL_5G_DONE patched_reloaded=1"
     else
@@ -4149,6 +4197,7 @@ cmd_heal_5g() {
         say "HEAL_5G_LOAD_FAILED rc=$_rc; falling back to stock drivers"
         restore_drivers || true
         svc wifi enable
+        wifi_stack_set 1
         wifi_wait 1 || true
         return "$_rc"
     fi
