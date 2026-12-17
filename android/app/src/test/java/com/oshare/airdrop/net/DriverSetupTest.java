@@ -43,6 +43,18 @@ public class DriverSetupTest {
         assertEquals("eeee5555", parsed.get("awdld"));
     }
 
+    @Test
+    public void noDriverUpdateIsOfferedAfterAnUninstall() {
+        java.util.Set<String> targets = new java.util.HashSet<>(Arrays.asList("q1:w1", "q2:w2"));
+        assertFalse(DriverSetup.updateAvailable(true, false, targets, "q1:w1"));
+        assertTrue(DriverSetup.updateAvailable(true, false, targets, "q0:w0"));
+        assertTrue(DriverSetup.updateAvailable(true, false, targets, null));
+        // The page's uninstall: the receipt still says up and the fingerprint is gone.
+        assertFalse(DriverSetup.updateAvailable(true, true, targets, null));
+        assertFalse(DriverSetup.updateAvailable(false, false, targets, null));
+        assertFalse(DriverSetup.updateAvailable(true, false, Collections.emptySet(), null));
+    }
+
     /** Seen on the 15T after updating over 1.0.7.1: the removed op15-kmi6a17 pack's env stayed. */
     @Test
     public void aPackThisBuildNoLongerShipsIsRemoved() {

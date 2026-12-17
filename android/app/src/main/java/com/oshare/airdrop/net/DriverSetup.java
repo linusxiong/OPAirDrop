@@ -144,20 +144,31 @@ public final class DriverSetup {
             return false;
         }
         java.util.Set<String> targets = bundledKoFingerprints(app);
-        if (targets.isEmpty()) {
+        File fpFile = new File(app.getFilesDir(), LOADED_KO_FP_FILE);
+        String loaded = null;
+        if (fpFile.isFile()) {
+            try (FileInputStream in = new FileInputStream(fpFile)) {
+                loaded = read(in).trim();
+            } catch (IOException ignored) {
+                loaded = "";
+            }
+        }
+        return updateAvailable(state.up(), BootDriver.uninstalled(app), targets, loaded);
+    }
+
+    /**
+     * {@code loaded} is {@code files/stack-ko-sha}, {@code null} when there is none. An uninstall
+     * leaves this boot's "stack up" receipt in place (`stop` publishes none) and removes the
+     * fingerprint: without the flag, the home page offered a driver update to a phone whose
+     * driver had just been uninstalled (found on the 15T).
+     */
+    static boolean updateAvailable(boolean receiptUp, boolean uninstalled, java.util.Set<String> targets,
+            String loaded) {
+        if (!receiptUp || uninstalled || targets.isEmpty()) {
             return false;
         }
-        File fpFile = new File(app.getFilesDir(), LOADED_KO_FP_FILE);
-        if (!fpFile.isFile()) {
-            return true;
-        }
-        try (FileInputStream in = new FileInputStream(fpFile)) {
-            String loaded = read(in).trim();
-            // Any candidate the script may have chosen counts as current.
-            return !targets.contains(loaded);
-        } catch (IOException ignored) {
-            return true;
-        }
+        // Any candidate the script may have chosen counts as current.
+        return loaded == null || !targets.contains(loaded);
     }
 
     /** qca + wonder 的 SHA-256，本机每个候选包一份（脚本预检时挑其中合用的一个）。 */
