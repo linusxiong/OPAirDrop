@@ -43,6 +43,19 @@ public class DriverSetupTest {
         assertEquals("eeee5555", parsed.get("awdld"));
     }
 
+    /** Seen on the 15T after updating over 1.0.7.1: the removed op15-kmi6a17 pack's env stayed. */
+    @Test
+    public void aPackThisBuildNoLongerShipsIsRemoved() {
+        Map<String, String> manifest = DriverSetup.parseManifest("a  pack-canoe.env\nb  qca_cld3_peach_v2.canoe.ko\n"
+                + "c  awdl-stack.sh\nd  pack-symbols.txt\n");
+        String[] present = {"pack-canoe.env", "pack-op15-kmi6a17.env", "qca_cld3_peach_v2.canoe.ko",
+                "qca_cld3_peach_v2.op15-kmi6a17.ko", "awdl-stack.sh", "pack-symbols.txt", "state", "link-freq",
+                "wonder-ven", "SHA256SUMS"};
+        assertEquals(Arrays.asList("pack-op15-kmi6a17.env", "qca_cld3_peach_v2.op15-kmi6a17.ko"),
+                DriverSetup.unshippedFiles(present, manifest));
+        assertTrue(DriverSetup.unshippedFiles(null, manifest).isEmpty());
+    }
+
     @Test
     public void detectRootFailureDistinguishesMarkerFromDenied() {
         assertEquals("", DriverSetup.detectRootFailure(0, Collections.emptyList()));

@@ -753,6 +753,7 @@ public final class DriverSetup {
             throw describeUnpackError(MANIFEST, local, e);
         }
         int written = 0;
+        removeUnshipped(local, entries);
         List<KernelPayload.Pack> packs = KernelPayload.candidatesForDevice(context);
         for (Map.Entry<String, String> e : entries.entrySet()) {
             String name = e.getKey();
@@ -787,6 +788,35 @@ public final class DriverSetup {
         return written;
     }
 
+    /**
+     * A pack this build no longer ships (removed between versions) leaves its description and
+     * modules behind after an in-place update, and the script lists every {@code pack-*.env} in
+     * its directory: the removed pack would still be offered. Deletes them.
+     */
+    private static void removeUnshipped(File local, Map<String, String> manifest) {
+        for (String name : unshippedFiles(local.list(), manifest)) {
+            File stale = new File(local, name);
+            if (stale.delete()) {
+                Log.i("OPAirDrop", "driver| removed " + name + " (not in this build)");
+            }
+        }
+    }
+
+    /** The names in {@code present} that are a pack's description or module and not in {@code manifest}. */
+    static List<String> unshippedFiles(String[] present, Map<String, String> manifest) {
+        List<String> out = new ArrayList<>();
+        if (present == null) {
+            return out;
+        }
+        for (String name : present) {
+            boolean packFile = (name.startsWith("pack-") && name.endsWith(".env")) || name.endsWith(".ko");
+            if (packFile && !manifest.containsKey(name)) {
+                out.add(name);
+            }
+        }
+        return out;
+    }
+
     private static IOException describeUnpackError(String name, File local, IOException cause) {
         String msg = cause.getMessage();
         String type = cause.getClass().getSimpleName();
@@ -805,6 +835,7 @@ public final class DriverSetup {
         }
         Map<String, String> entries = parseManifest(
                 read(context.getAssets().open(ASSETS + "/" + MANIFEST)));
+        removeUnshipped(local, entries);
         for (Map.Entry<String, String> e : entries.entrySet()) {
             String name = e.getKey();
             String hash = e.getValue();

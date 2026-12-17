@@ -465,6 +465,38 @@ public class AwdlStackScriptTest {
                 + " wifi-before wifi-stack pack-chosen; do"));
     }
 
+    /**
+     * Toybox {@code tr} on Android retries a failed read forever: reading the cmdline of a
+     * process that exits in between, it spun for hours on the 15T. The cmdline is read by
+     * {@code cat}, and {@code tr} only ever reads a pipe. The fake {@code tr} records any read
+     * that is not from a pipe.
+     */
+    @Test
+    public void processCommandLinesAreNotReadByTr() throws Exception {
+        String realTr = new File("/usr/bin/tr").canExecute() ? "/usr/bin/tr" : "/bin/tr";
+        File spun = new File(root, "tr-spun");
+        write(new File(root, "bin/tr"), "#!/bin/sh\nif [ ! -p /dev/stdin ]; then echo spun >> '" + spun
+                + "'; exit 1; fi\nexec " + realTr + " \"$@\"\n", true);
+        String out = sh("GUARD_PID=" + new File(root, "guard.pid") + "\n"
+                + "sh -c 'sleep 5; :' awdl-stack.sh guard & g=$!\n"
+                + "sleep 6 & o=$!\n"
+                + "sleep 0.3\n"
+                + "echo $g > \"$GUARD_PID\"; guard_alive; echo \"guard=$?\"\n"
+                + "echo $o > \"$GUARD_PID\"; guard_alive; echo \"other=$?\"\n"
+                + "echo \"cmd=[$(proc_cmdline $o)]\"\n"
+                + "kill $g $o 2>/dev/null");
+        assertTrue(out, out.contains("guard=0"));
+        assertTrue(out, out.contains("other=1"));
+        assertTrue(out, out.contains("cmd=[sleep 6 ]"));
+        assertFalse(spun.exists() ? read(spun) : "", spun.exists());
+        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
+        for (String line : script.split("\n")) {
+            if (!line.trim().startsWith("#")) {
+                assertFalse(line, line.matches(".*\\btr [^|]*< *\"?/proc/.*"));
+            }
+        }
+    }
+
     private void pciWcn7851() throws IOException {
         File wlan = dir(dir(root, "pci"), "0000:01:00.0");
         write(new File(wlan, "vendor"), "0x17cb\n", false);

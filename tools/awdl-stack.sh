@@ -560,6 +560,17 @@ STACK_LOCK=$STATE/stack.lock
 STACK_LOCK_HELD=
 STACK_LOCK_BUSY=
 
+# A process's command line with its NULs as spaces; empty once it has gone.
+#
+# Not `tr < /proc/<pid>/cmdline`: when the process exits between `kill -0` and the read,
+# the read fails with ESRCH, and toybox `tr` (0.8.12 on Android 16) retries it forever at
+# full CPU. Found on the 15T: a `watch` from 17:44 still waiting at 22:00 on its `tr`, which
+# had used 4 h 16 min of CPU by then. `cat` gives up on the error and closes the pipe, and
+# `tr` then reads an end of file.
+proc_cmdline() {
+    cat "/proc/$1/cmdline" 2>/dev/null | tr '\0' ' '
+}
+
 # 打印仍然活着的持锁者「pid 入口」；锁空闲、或持有者已经不在时什么都不打印。
 stack_lock_holder() {
     [ -r "$STACK_LOCK/pid" ] || return 0
@@ -571,7 +582,7 @@ stack_lock_holder() {
     [ "$_lk_pid" = "$$" ] && [ -z "$STACK_LOCK_HELD" ] && return 0
     kill -0 "$_lk_pid" 2>/dev/null || return 0
     # pid 可能已被别的进程复用：只认还在跑本脚本的进程。
-    tr '\0' ' ' < "/proc/$_lk_pid/cmdline" 2>/dev/null | grep -q 'awdl-stack' || return 0
+    proc_cmdline "$_lk_pid" | grep -q 'awdl-stack' || return 0
     echo "$_lk_pid ${_lk_cmd:-?}"
 }
 
@@ -3020,7 +3031,7 @@ guard_alive() {
     pid=$(cat "$GUARD_PID" 2>/dev/null)
     [ -n "$pid" ] || return 1
     kill -0 "$pid" 2>/dev/null || return 1
-    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'awdl-stack\.sh guard'
+    proc_cmdline "$pid" | grep -q 'awdl-stack\.sh guard'
 }
 
 # Idempotent: a second `boot` in the same session keeps the guard it has and
@@ -3737,7 +3748,7 @@ radio_state_line() {
 # 25 s for an answer that was never coming.
 ctl_daemon() {
     for pid in $(pidof awdld 2>/dev/null); do
-        if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- '--ctl'; then
+        if proc_cmdline "$pid" | grep -q -- '--ctl'; then
             echo "$pid"
             return 0
         fi
