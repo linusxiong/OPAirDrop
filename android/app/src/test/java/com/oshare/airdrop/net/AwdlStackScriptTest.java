@@ -308,6 +308,18 @@ public class AwdlStackScriptTest {
      * Returns the Wi-Fi state `stop` leaves, then its svc calls, then its output.
      */
     private String[] stop(String before, String stack, String now, boolean rmmodFails) throws Exception {
+        return stop(before, stack, now, rmmodFails, null);
+    }
+
+    /** As above, with {@code want} in the app's radio request file (null: none, which reads as share). */
+    private String[] stop(String before, String stack, String now, boolean rmmodFails, String want) throws Exception {
+        String out = sh(wifiFakes(before, stack, now, rmmodFails, want) + "cmd_stop");
+        File log = new File(fake, "svc");
+        return new String[] {read(new File(root, "wifi")).trim(), log.isFile() ? read(log).trim() : "", out};
+    }
+
+    /** The fakes behind {@link #stop}; returns the shell lines that point the script at them. */
+    private String wifiFakes(String before, String stack, String now, boolean rmmodFails, String want) throws Exception {
         pack("t15", "PMA120", "6.12.*-android16-6*", "");
         File state = dir(base, "state");
         for (String marker : new String[] {"stack-boot", "qca-swapped", "stock-wonder-removed"}) {
@@ -339,9 +351,11 @@ public class AwdlStackScriptTest {
         write(new File(bin, "insmod"), "#!/bin/sh\nn=$(basename \"$1\" .ko | tr - _)\n"
                 + "echo \"$n 1 0 - Live 0x0\" >> \"$PROC_MODULES\"\n", true);
         new File(fake, "svc").delete();
-        String out = sh("export SYS_MODULE='" + sysmod + "'; cmd_stop");
-        File log = new File(fake, "svc");
-        return new String[] {read(new File(root, "wifi")).trim(), log.isFile() ? read(log).trim() : "", out};
+        File app = dir(root, "app");
+        if (want != null) {
+            write(new File(app, "radio-share"), want + "\n", false);
+        }
+        return "export SYS_MODULE='" + sysmod + "'; app_dir() { echo '" + app + "'; }; ";
     }
 
     @Test
@@ -372,9 +386,36 @@ public class AwdlStackScriptTest {
     /** Exclusive mode: the stack turned Wi-Fi on for the session, so the recorded off wins. */
     @Test
     public void exclusiveModeGivesBackTheRecordedState() throws Exception {
-        String[] r = stop("0", "1", "1", false);
+        // Exclusive from the start: choose_radio turned Wi-Fi on and said so.
+        String[] r = stop("0", "1", "1", false, "exclusive");
         assertEquals("0", r[0]);
         assertFalse(r[2], r[2].contains("WIFI_BEFORE "));
+        // Switched to exclusive later: the daemon turned Wi-Fi on and wrote nothing here.
+        tearDown();
+        setUp();
+        r = stop("0", "0", "1", false, "exclusive");
+        assertEquals("0", r[0]);
+        assertFalse(r[2], r[2].contains("WIFI_BEFORE "));
+        // Exclusive, and the person turned Wi-Fi off: that is not the stack's doing.
+        tearDown();
+        setUp();
+        assertEquals("0", stop("1", "1", "0", false, "exclusive")[0]);
+    }
+
+    /** An update swap or a rebind carries over the state `stop` would give back. */
+    @Test
+    public void aReloadCarriesTheSettledState() throws Exception {
+        String out = sh(wifiFakes("0", "0", "1", false, null) + "wifi_recover_value; echo \"R=$RECOVER_WIFI\"");
+        assertTrue(out, out.endsWith("R=1"));
+        tearDown();
+        setUp();
+        out = sh(wifiFakes("0", "1", "1", false, "exclusive") + "wifi_recover_value; echo \"R=$RECOVER_WIFI\"");
+        assertTrue(out, out.endsWith("R=0"));
+        // No record of its own (an older stack): the state of the moment, as before.
+        tearDown();
+        setUp();
+        out = sh(wifiFakes("1", null, "0", false, null) + "wifi_recover_value; echo \"R=$RECOVER_WIFI\"");
+        assertTrue(out, out.endsWith("R=0"));
     }
 
     /** On when the stack came up, switched off by the person afterwards: stop leaves it off. */
@@ -419,7 +460,9 @@ public class AwdlStackScriptTest {
         assertEquals("1", read(new File(base, "state/wifi-stack")).trim());
         // Both state directories carry it: the app adopts it with the boot module's markers.
         String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
-        assertTrue(script.contains("stack-ko-sha wifi-before wifi-stack pack-chosen; do"));
+        assertTrue(script.contains("rm -f \"$STATE/wifi-stack\"\n        for _mf in stack-boot mac-swapped qca-swapped"
+                + " provider-added stock-wonder-removed stock-mac-path stock-qca-path stock-wonder-path stack-ko-sha"
+                + " wifi-before wifi-stack pack-chosen; do"));
     }
 
     private void pciWcn7851() throws IOException {

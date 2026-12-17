@@ -770,14 +770,18 @@ wifi_wait() {
 # `stop` used to put the old value back, which took Wi-Fi away from someone who had turned
 # it on (seen twice on the test phone: an uninstall, a reinstall).
 #
-# `wifi-stack` is what the stack itself last left Wi-Fi in: `choose_radio`, the failure
-# paths of `boot`/`start`, `restore_drivers`, `stop`, `radio_request`, `heal-5g`. If Wi-Fi
-# is the same now, nobody else touched it since and the recorded value stands -- that is
-# also the case where the stack's own choice (exclusive mode turns Wi-Fi on for the
-# session) must be undone. If it differs, the person changed it, and that is the state to
-# give back, on or off. A stack started by a version that did not write `wifi-stack` cannot
-# tell the two apart: then Wi-Fi that is on now stays on, and otherwise the recorded value
-# stands as before.
+# `wifi-stack` is what the stack itself last left Wi-Fi in: the swap of `boot`/`start`,
+# `choose_radio`, their failure paths, `restore_drivers`, `stop`, `radio_request`,
+# `heal-5g`. If Wi-Fi is the same now, nobody else touched it since and the recorded value
+# stands. If it differs, the person changed it, and that is the state to give back, on or
+# off. Every place that is about to switch Wi-Fi itself settles first, because its switch
+# hides what the person did before it.
+#
+# Exclusive mode keeps Wi-Fi on by design, and the daemon turns it on when the app switches
+# to it, without a word to this file. So while the app asks for exclusive, Wi-Fi on is the
+# stack's own state, whoever else pressed what, and the recorded value stands. A stack
+# started by a version that did not write `wifi-stack` cannot tell the person from itself:
+# then Wi-Fi that is on now stays on, and otherwise the recorded value stands as before.
 #
 # Both state directories carry these two files: the boot module's `boot` writes them in its
 # payload, and the app adopts them with the other markers (cmd_boot, BootModuleManager).
@@ -786,6 +790,7 @@ wifi_stack_set() {
 }
 wifi_settle_before() {
     _ws_now=$(wifi_state) || return 0
+    [ "$_ws_now" = 1 ] && [ "$(radio_want)" = exclusive ] && return 0
     _ws_before=$(cat "$STATE/wifi-before" 2>/dev/null)
     _ws_stack=$(cat "$STATE/wifi-stack" 2>/dev/null)
     case "$_ws_stack" in
@@ -795,6 +800,18 @@ wifi_settle_before() {
     [ "$_ws_now" = "$_ws_before" ] && return 0
     echo "$_ws_now" > "$STATE/wifi-before"
     say "WIFI_BEFORE ${_ws_before:-unset} -> $_ws_now (changed outside the stack${_ws_stack:+ since it set $_ws_stack})"
+}
+
+# What `boot` carries across a reload of its own stack (an update swap, a rebind): the
+# state `stop` would give back. Without `wifi-stack` (a stack started by an older version)
+# it is the state of the moment, as it always was.
+wifi_recover_value() {
+    if [ -s "$STATE/wifi-stack" ] && [ -s "$STATE/wifi-before" ]; then
+        wifi_settle_before
+        RECOVER_WIFI=$(cat "$STATE/wifi-before" 2>/dev/null)
+        case "$RECOVER_WIFI" in 0|1) return 0 ;; esac
+    fi
+    RECOVER_WIFI=$(wifi_state 2>/dev/null || echo 1)
 }
 
 hal_state() { getprop init.svc.$HAL; }
@@ -2641,7 +2658,8 @@ cmd_start() {
     # leaves it holding a socket on an interface that is about to disappear.
     am force-stop "$APP"
     svc wifi disable
-    wifi_wait 0 || { rm -f "$STATE/stack-boot"; die 'Wi-Fi did not disable'; }
+    wifi_stack_set 0
+    wifi_wait 0 || { rm -f "$STATE/stack-boot"; wifi_stack_set "$wifi_before"; die 'Wi-Fi did not disable'; }
 
     # Not `if ! load_stack; then rc=$?`: the `!` inverts the status, so `$?` is
     # always 0 there and the failure is reported as `DRIVER_SWAP_FAILED rc=0` --
@@ -3396,6 +3414,8 @@ cmd_boot() {
     _mod_state="$BOOT_MODULE_PAYLOAD/state"
     if ! same_boot "$STATE/stack-boot" && [ "$STATE" != "$_mod_state" ] \
         && same_boot "$_mod_state/stack-boot"; then
+        # Not one left over from an earlier boot when the module's script did not write it.
+        rm -f "$STATE/wifi-stack"
         for _mf in stack-boot mac-swapped qca-swapped provider-added stock-wonder-removed stock-mac-path stock-qca-path stock-wonder-path stack-ko-sha wifi-before wifi-stack pack-chosen; do
             [ -f "$_mod_state/$_mf" ] && cp -f "$_mod_state/$_mf" "$STATE/$_mf" 2>/dev/null || true
         done
@@ -3410,7 +3430,7 @@ cmd_boot() {
             _new_fp=$_cur_fp
         fi
         if [ -n "$_new_fp" ] && [ "$_cur_fp" != "$_new_fp" ]; then
-            RECOVER_WIFI=$(wifi_state 2>/dev/null || echo 1)
+            wifi_recover_value
             say "DRIVER_UPDATE_DETECTED loaded=${_cur_fp:-legacy} target=$_new_fp; swapping to new kernel modules (wifi=$RECOVER_WIFI)"
             stop_daemon || true
             if [ -e "$PCI/$AWDL_IF" ]; then
@@ -3451,7 +3471,7 @@ cmd_boot() {
             # 只能整套重绑；空串兜住将来新加却忘了写原因的出口，日志如实写 unknown。
             case "$LINK_UP_ERR" in
                 *'Operation not supported'*|*'Invalid argument'*|*'No such device'*|*'wonder'*|*'interface add failed'*|*'freq 80 refused'*|'')
-                    RECOVER_WIFI=$(wifi_state 2>/dev/null || echo 1)
+                    wifi_recover_value
                     say "link_up failed (${LINK_UP_ERR:-unknown}); rebinding full driver stack (wifi=$RECOVER_WIFI)"
                     stop_daemon || true
                     if [ -e "$PCI/$AWDL_IF" ]; then
@@ -3574,6 +3594,7 @@ cmd_boot() {
     # holds the interfaces, and it is exactly what the swap needs gone.
     stop_daemon || true
     svc wifi disable
+    wifi_stack_set 0
     wifi_wait 0 || {
         rm -f "$STATE/stack-boot" "$STATE/stack-sleeping" "$STATE/boot-running"
         # Restore Wi-Fi, freezer policy, and guard cleanly before bailing out.
@@ -3812,6 +3833,7 @@ radio_request() {
     # on": on is not associated, the difference is the 45% measured in the header
     # of this file, and `wifi_wait` only answers the first question. So the
     # channel is looked for before the word is used.
+    wifi_settle_before
     case "$ASK" in
         exclusive)
             svc wifi disable
@@ -4179,6 +4201,7 @@ cmd_heal_5g() {
 
     stop_guard || true
     stop_daemon || true
+    wifi_settle_before
     svc wifi disable
     wifi_wait 0 || true
     restore_drivers || say "HEAL_5G_RESTORE_WARN rc=$?"

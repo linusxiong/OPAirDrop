@@ -717,6 +717,7 @@ public final class BootModuleManager {
                 + "CUR_BOOT=$(printf '%s' \"$CUR_BOOT_FULL\" | cut -d- -f1)\n"
                 + "if [ -n \"$CUR_BOOT_FULL\" ] && [ -f \"$MOD_STATE/stack-boot\" ] && [ \"$(cat \"$MOD_STATE/stack-boot\" 2>/dev/null)\" = \"$CUR_BOOT_FULL\" ]; then\n"
                 + "  mkdir -p \"$APP_STATE\" && chmod 700 \"$APP_STATE\" 2>/dev/null || true\n"
+                + "  rm -f \"$APP_STATE/wifi-stack\"\n"
                 + "  for m in stack-boot mac-swapped qca-swapped provider-added stock-wonder-removed stock-mac-path stock-qca-path stock-wonder-path stack-ko-sha wifi-before wifi-stack pack-chosen stack-sleeping; do\n"
                 + "    [ -f \"$MOD_STATE/$m\" ] && cp -f \"$MOD_STATE/$m\" \"$APP_STATE/$m\" 2>/dev/null || true\n"
                 + "  done\n"
