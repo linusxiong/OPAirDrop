@@ -465,8 +465,19 @@ public final class CrashReporter {
 
     /** Whether our driver is in the kernel this boot, by the app's own receipt. */
     private static boolean ourDriverLoaded(Context c) {
-        StackState.State s = StackState.read(c.getFilesDir());
-        return s.present() && !s.stale() && !s.failed();
+        return driverInKernel(StackState.read(c.getFilesDir()),
+                com.oshare.airdrop.net.BootDriver.uninstalled(c));
+    }
+
+    /**
+     * The receipt of this boot says up, and no uninstall came after it. `stop` publishes no
+     * receipt of its own, so after the driver page's uninstall the last one still says
+     * "stack up" for the rest of the boot; the page itself goes by the uninstall flag, and so
+     * does this. Without it, the startup fit check never ran in the boot after an uninstall
+     * (found on the 15T).
+     */
+    static boolean driverInKernel(StackState.State receipt, boolean uninstalled) {
+        return !uninstalled && receipt.present() && !receipt.stale() && !receipt.failed();
     }
 
     /** 在后台跑 {@link #deviceReportNow}。 */

@@ -445,4 +445,20 @@ public class DeviceReportTest {
         }
         return false;
     }
+
+    /** After the driver page's uninstall the receipt still says up; the fit check must still run. */
+    @Test
+    public void anUninstallMeansOurDriverIsOutDespiteTheReceipt() {
+        com.oshare.airdrop.StackState.State up = com.oshare.airdrop.StackState.parse(
+                "stack up boot=7bae0364 iface=wonder0 freq=5745 ll=fe80::1 wifi=1 daemon=1 tun=up",
+                "7bae0364");
+        assertTrue(CrashReporter.driverInKernel(up, false));
+        assertFalse(CrashReporter.driverInKernel(up, true));
+        com.oshare.airdrop.StackState.State earlier = com.oshare.airdrop.StackState.parse(
+                "stack up boot=7bae0364 iface=wonder0 freq=5745 ll=fe80::1 wifi=1 daemon=1 tun=up",
+                "11111111");
+        assertFalse(CrashReporter.driverInKernel(earlier, false));
+        assertFalse(CrashReporter.driverInKernel(com.oshare.airdrop.StackState.parse("", "x"), false));
+    }
+
 }
