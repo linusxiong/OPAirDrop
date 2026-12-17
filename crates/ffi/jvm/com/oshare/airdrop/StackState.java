@@ -351,6 +351,11 @@ public final class StackState {
                             "일부만 실행됨: %s(응답: %s)",
                             missingInWords(), line);
                 case FAILED:
+                    if ("driver-stop".equals(stage())) {
+                        // Not an install that failed: a stop the driver could not do. Said
+                        // plainly, because the next step is the person's and it is a restart.
+                        return driverStopSentence();
+                    }
                     if ("preflight".equals(stage())) {
                         String reason = preflightSubtitle();
                         return L10n.fmt(
@@ -441,6 +446,8 @@ public final class StackState {
                 return preflightNotice();
             }
             switch (stage) {
+                case "driver-stop":
+                    return driverStopSentence();
                 case "wifi":
                     return L10n.tr(
                             "Wi-Fi 状态切换失败",
@@ -969,6 +976,24 @@ public final class StackState {
         }
 
         /**
+         * The driver could not stop its AWDL link ({@code stage=driver-stop}, rc=26): nothing
+         * was deleted or unloaded, every driver operation is refused until the phone restarts.
+         */
+        public boolean driverStopFailed() {
+            return !stale && standing == Standing.FAILED && "driver-stop".equals(stage());
+        }
+
+        /** The one sentence for {@link #driverStopFailed()}, wherever it is shown. */
+        public static String driverStopSentence() {
+            return L10n.tr(
+                    "驱动卸载不了，需要重启手机",
+                    "驅動無法卸載，需要重新啟動手機",
+                    "The driver could not be unloaded; restart the phone",
+                    "ドライバをアンロードできません。スマートフォンを再起動してください",
+                    "드라이버를 내릴 수 없습니다. 휴대폰을 재시작하세요");
+        }
+
+        /**
          * The step a failure stopped at, in a person's words, with the code explained where the
          * code is specific.
          *
@@ -1010,6 +1035,8 @@ public final class StackState {
                 case "driver-swap":
                     return L10n.tr("换驱动失败", "更換驅動失敗", "Driver swap failed", "ドライバ切替に失敗", "드라이버 교체 실패")
                             + codeInWords();
+                case "driver-stop":
+                    return driverStopSentence();
                 default:
                     return L10n.fmt(
                             "停在 %s 这一步",

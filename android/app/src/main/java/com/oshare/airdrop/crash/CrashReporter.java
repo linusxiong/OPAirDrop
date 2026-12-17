@@ -303,6 +303,11 @@ public final class CrashReporter {
                     || rc == 20 || rc == 22 || rc == 24) {
                 return;
             }
+            if (state.driverStopFailed()) {
+                // Reported once, by the script's slip with the driver's own lines (the caller
+                // polls the slips right after this).
+                return;
+            }
             // The kernel's own reason (`unknown symbol X in Y`), when the script found one,
             // splits issues by cause instead of lumping every refused insmod together.
             String refusal = state.kernelRefusal();
@@ -736,29 +741,63 @@ public final class CrashReporter {
             if (!admit(key)) {
                 continue;
             }
-            String title;
-            switch (kind) {
-                case "awdld-revive":
-                    title = "awdld died while the AWDL link was up (guard restarted it)";
-                    break;
-                case "awdld-gaveup":
-                    title = "awdld keeps dying; guard gave up restarting it";
-                    break;
-                default:
-                    title = "stack fault: " + kind;
+            CrashEvent event;
+            if (DRIVER_STOP_FAULT.equals(kind)) {
+                // Only the slip's own lines: no app log, no breadcrumbs, no collected context.
+                event = driverStopEvent(head, body, ts, env(new ArrayList<>(), null));
+            } else {
+                FileLog log = fileLog(ts);
+                event = faultEvent(kind, head, body, ts, env(log.crumbs, null), log.text);
             }
-            FileLog log = fileLog(ts);
-            CrashEvent event = CrashEvent.message(key, title, ts, env(log.crumbs, null))
-                    .tag("fault", key)
-                    .extraText("fault_header", head, 1024)
-                    .extraText("awdld_log", body, 8 * 1024)
-                    .extraText("app_log", log.text, APP_LOG_MAX)
-                    .fingerprint(key);
             queue(event);
             queued = true;
         }
         p.edit().putStringSet(KEY_FAULTS_SEEN, stillThere).apply();
         return queued;
+    }
+
+    /** The script's slip when the driver could not stop its link (awdl-stack.sh mark_stop_failed). */
+    static final String DRIVER_STOP_FAULT = "driver-stop-failed";
+
+    /** A daemon slip: its head, the daemon's log, the app's log. */
+    static CrashEvent faultEvent(String kind, String head, String body, long ts, CrashEvent.Env env,
+                                 String appLog) {
+        String key = "fault." + kind;
+        String title;
+        switch (kind) {
+            case "awdld-revive":
+                title = "awdld died while the AWDL link was up (guard restarted it)";
+                break;
+            case "awdld-gaveup":
+                title = "awdld keeps dying; guard gave up restarting it";
+                break;
+            default:
+                title = "stack fault: " + kind;
+        }
+        return CrashEvent.message(key, title, ts, env)
+                .tag("fault", key)
+                .extraText("fault_header", head, 1024)
+                .extraText("awdld_log", body, 8 * 1024)
+                .extraText("app_log", appLog, APP_LOG_MAX)
+                .fingerprint(key);
+    }
+
+    /**
+     * The driver could not stop its AWDL link, so the script deleted and unloaded nothing and
+     * the person was told to restart. A driver failure, sent with the few kernel lines the
+     * script matched (or the bridge counters when it never attempted the stop) and nothing
+     * else: {@code context_collected} keeps {@link #withContext} from adding logs to it.
+     */
+    static CrashEvent driverStopEvent(String head, String body, long ts, CrashEvent.Env env) {
+        String key = "fault." + DRIVER_STOP_FAULT;
+        return CrashEvent.message(key,
+                        "Wi-Fi driver could not stop the AWDL link; nothing unloaded, restart needed", ts, env)
+                .level("error")
+                .tag("fault", key)
+                .extraText("fault_header", head, 1024)
+                .extraText("dmesg_lines", body, 4 * 1024)
+                .extraText("context_collected", "not collected: this event carries only the driver's own lines", 128)
+                .fingerprint(key);
     }
 
     // ------------------------------------------------------------------ 待发队列

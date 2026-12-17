@@ -497,6 +497,248 @@ public class AwdlStackScriptTest {
         }
     }
 
+    // ------------------------------------------------------------------ the driver's stop, before any delete
+
+    /** The kernel log before the stop: a failure of an earlier link, then this link's start. */
+    private static final String DMESG_BEFORE =
+            "[   50.000000][T1] OPAIRSHAREBRIDGEDRAIN: vdev=0 pending=3 timeout; retain resources\n"
+            + "[   60.000000][T1] OPAIRSHAREBRIDGESTART: vdev=0 freq=5745\n"
+            + "[  100.000000][T1] wlan: something else entirely\n";
+    /** What the 15T's kernel printed when the stop failed (the round-2 test driver). */
+    private static final String DMESG_STOP_FAILED =
+            "[  104.636148][T25608] OPAIRSHAREBRIDGEDRAIN: vdev=0 pending=7 timeout; retain resources\n"
+            + "[  104.636161][T25608] [ip][0x30913f95893][03:41:57.696181] peach_v2: [25608:E:HDD] "
+            + "wlan_hdd_wondertap_deinit: WonderTap stop failed -110; retaining adapter and sync\n";
+    private static final String DMESG_STOP_OK = "[  101.000000][T9] OPAIRSHAREBRIDGEDRAIN: vdev=0 pending=0\n";
+
+    /**
+     * A live link: wonder0 (up or down) and opairsharerx0 under a fake /sys/class/net, the
+     * driver's pending-frames counter, and fakes for dmesg, ip, iw, sleep and the module tools
+     * that log every call to fake/net. {@code stopOutput} is what the driver prints when wonder0
+     * goes down; {@code drainPerSleep} frames complete late per half second. Returns the shell
+     * lines that point the script at them.
+     */
+    private String liveLink(boolean up, String stopOutput, int pending, int drainPerSleep) throws Exception {
+        File net = dir(root, "net");
+        write(new File(dir(net, "wonder0"), "flags"), up ? "0x1003\n" : "0x1002\n", false);
+        write(new File(dir(net, "opairsharerx0"), "flags"), "0x1003\n", false);
+        File params = dir(dir(dir(root, "sysmodule"), "qca_cld3_peach_v2"), "parameters");
+        write(new File(params, "opairshare_bridge_pending"), pending + "\n", false);
+        write(new File(params, "opairshare_bridge_submitted"), "1200\n", false);
+        write(new File(params, "opairshare_bridge_completed"), "1193\n", false);
+        write(new File(root, "dmesg"), DMESG_BEFORE, false);
+        write(new File(root, "stop-output"), stopOutput, false);
+        write(new File(root, "drain-per-sleep"), drainPerSleep + "\n", false);
+        File bin = new File(root, "bin");
+        String log = "'" + fake + "/net'";
+        write(new File(bin, "dmesg"), "#!/bin/sh\ncat '" + root + "/dmesg'\n", true);
+        write(new File(bin, "ip"), "#!/bin/sh\necho \"ip $*\" >> " + log + "\n"
+                + "case \"$*\" in\n"
+                + "  'link set wonder0 down') echo 0x1002 > '" + net + "/wonder0/flags'; cat '" + root + "/stop-output' >> '"
+                + root + "/dmesg' ;;\n"
+                + "  'link set opairsharerx0 down') echo 0x1002 > '" + net + "/opairsharerx0/flags' ;;\n"
+                + "  'link del '*) rm -rf '" + net + "'/\"$3\" ;;\n"
+                + "esac\nexit 0\n", true);
+        write(new File(bin, "iw"), "#!/bin/sh\necho \"iw $*\" >> " + log + "\n"
+                + "case \"$1 $3\" in 'dev del') rm -rf '" + net + "'/\"$2\" ;; esac\nexit 0\n", true);
+        write(new File(bin, "sleep"), "#!/bin/sh\necho sleep >> '" + fake + "/sleeps'\n"
+                + "f='" + params + "/opairshare_bridge_pending'\n"
+                + "n=$(cat \"$f\"); d=$(cat '" + root + "/drain-per-sleep'); m=$((n - d)); [ \"$m\" -lt 0 ] && m=0\n"
+                + "echo \"$m\" > \"$f\"\nexit 0\n", true);
+        for (String tool : new String[] {"rmmod", "insmod", "svc", "settings"}) {
+            write(new File(bin, tool), "#!/bin/sh\necho \"" + tool + " $*\" >> " + log + "\nexit 0\n", true);
+        }
+        write(new File(bin, "cmd"), "#!/bin/sh\necho 'Wifi is enabled'\n", true);
+        for (String tool : new String[] {"pidof", "pkill", "kill"}) {
+            write(new File(bin, tool), "#!/bin/sh\nexit 1\n", true);
+        }
+        File app = dir(root, "app");
+        return "export SYS_MODULE='" + root + "/sysmodule'; app_dir() { echo '" + app + "'; }; ";
+    }
+
+    private String netLog() throws IOException {
+        File log = new File(fake, "net");
+        return log.isFile() ? read(log) : "";
+    }
+
+    private String slip() throws IOException {
+        File[] slips = new File(root, "app").listFiles((d, n) -> n.startsWith("fault-"));
+        return slips == null || slips.length == 0 ? "" : read(slips[0]);
+    }
+
+    @Test
+    public void aCleanStopDeletesOnlyAfterTheDriverHasStopped() throws Exception {
+        String out = sh(liveLink(true, DMESG_STOP_OK, 0, 0) + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        // The failure of an earlier link, before this one's stop, does not count.
+        assertEquals("iw dev wonder0 ibss leave\nip link set wonder0 down\niw dev wonder0 del\n"
+                + "ip link set opairsharerx0 down\niw dev opairsharerx0 del\n", netLog());
+        assertFalse(new File(base, "state/driver-stop-failed").exists());
+        assertEquals("", slip());
+    }
+
+    @Test
+    public void aStopTheDriverCouldNotDoDeletesNothing() throws Exception {
+        String env = liveLink(true, DMESG_STOP_FAILED, 0, 0);
+        String out = sh(env + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26"));
+        assertTrue(out, out.contains("DRIVER_STOP_FAILED the driver's stop failed:"));
+        assertEquals("iw dev wonder0 ibss leave\nip link set wonder0 down\n", netLog());
+        assertEquals("boot-0", read(new File(base, "state/driver-stop-failed")).trim());
+        assertTrue(read(new File(base, "state/driver-stop-why")).contains("WonderTap stop failed -110"));
+        // The report: the driver's two lines, the bridge counters, and nothing else.
+        String slip = slip();
+        assertTrue(slip, slip.startsWith("kind=driver-stop-failed\n"));
+        assertTrue(slip, slip.contains("pending=7 timeout; retain resources"));
+        assertTrue(slip, slip.contains("WonderTap stop failed -110"));
+        assertTrue(slip, slip.contains("bridge=pending=0 submitted=1200 completed=1193"));
+        assertFalse(slip, slip.contains("something else") || slip.contains("pending=3"));
+        // Asked again: refused at once, nothing touched.
+        new File(fake, "net").delete();
+        out = sh(env + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26"));
+        assertTrue(out, out.contains("DRIVER_STOP_FAILED_EARLIER"));
+        assertEquals("", netLog());
+    }
+
+    @Test
+    public void framesThatNeverDrainAreNotStoppedAtAll() throws Exception {
+        String out = sh(liveLink(true, DMESG_STOP_OK, 7, 0) + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26"));
+        assertEquals("iw dev wonder0 ibss leave\n", netLog());
+        assertEquals(6, read(new File(fake, "sleeps")).split("\n").length);
+        assertTrue(read(new File(base, "state/driver-stop-why")).contains("opairshare_bridge_pending=7"));
+        assertTrue(slip(), slip().contains("the stop was not attempted"));
+    }
+
+    @Test
+    public void lateCompletionsLetTheStopGoAhead() throws Exception {
+        String out = sh(liveLink(true, DMESG_STOP_OK, 3, 1) + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        assertEquals(3, read(new File(fake, "sleeps")).split("\n").length);
+        assertTrue(netLog(), netLog().contains("iw dev wonder0 del"));
+    }
+
+    /** Down already: its stop ran at that down, and is judged from this link's start on. */
+    @Test
+    public void anInterfaceAlreadyDownIsJudgedFromItsStart() throws Exception {
+        String env = liveLink(false, "", 0, 0);
+        write(new File(root, "dmesg"), DMESG_BEFORE + DMESG_STOP_FAILED, false);
+        String out = sh(env + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26"));
+        assertFalse(netLog(), netLog().contains(" del"));
+        tearDown();
+        setUp();
+        // Only the earlier link's failure, before this link's start: this one stopped cleanly.
+        out = sh(liveLink(false, "", 0, 0) + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        assertTrue(netLog(), netLog().contains("iw dev wonder0 del"));
+        tearDown();
+        setUp();
+        // A drain that timed out at a pause during this link's life and recovered is not a stop.
+        env = liveLink(false, "", 0, 0);
+        write(new File(root, "dmesg"), DMESG_BEFORE
+                + "[   80.000000][T7] OPAIRSHAREBRIDGEDRAIN: vdev=0 pending=2 timeout; retain resources\n"
+                + "[   90.000000][T7] OPAIRSHAREBRIDGEDRAIN: vdev=0 pending=0\n", false);
+        out = sh(env + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+    }
+
+    /** A driver that says so itself (a read-only parameter, when there is one) decides alone. */
+    @Test
+    public void theDriversOwnParameterDecides() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0);
+        File param = new File(root, "sysmodule/qca_cld3_peach_v2/parameters/opairshare_wondertap_retained");
+        write(param, "1\n", false);
+        assertTrue(sh(env + "link_teardown; echo \"rc=$?\"").endsWith("rc=26"));
+        tearDown();
+        setUp();
+        env = liveLink(true, DMESG_STOP_FAILED, 0, 0);
+        write(new File(root, "sysmodule/qca_cld3_peach_v2/parameters/opairshare_wondertap_retained"), "0\n", false);
+        assertTrue(sh(env + "link_teardown; echo \"rc=$?\"").endsWith("rc=0"));
+    }
+
+    /** The uninstall: no unload, Wi-Fi left as it is, the receipt says why. */
+    @Test
+    public void stopWithADriverThatCouldNotStopUnloadsNothing() throws Exception {
+        String env = liveLink(true, DMESG_STOP_FAILED, 0, 0);
+        File state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "qca-swapped"), "boot-0\n", false);
+        String out = sh(env + "cmd_stop; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26"));
+        String calls = netLog();
+        assertFalse(calls, calls.contains("rmmod") || calls.contains("insmod") || calls.contains("svc wifi"));
+        assertFalse(calls, calls.contains("iw dev wonder0 del") || calls.contains("opairsharerx0 del"));
+        // The state stays true: the stack is still this boot's.
+        assertTrue(new File(state, "stack-boot").exists() && new File(state, "qca-swapped").exists());
+        String receipt = read(new File(root, "app/stack-state")).trim();
+        assertTrue(receipt, receipt.startsWith("stack failed boot=")
+                && receipt.contains(" rc=26 stage=driver-stop detail=the driver's stop failed: "));
+    }
+
+    /** After it, nothing deletes, unloads, brings the link up or swaps drivers until a restart. */
+    @Test
+    public void afterAFailedStopEveryEntryRefuses() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0);
+        File state = dir(base, "state");
+        write(new File(state, "driver-stop-failed"), "boot-0\n", false);
+        write(new File(state, "driver-stop-why"), "the driver's stop failed: WonderTap stop failed -110\n", false);
+        for (String entry : new String[] {"cmd_stop", "cmd_boot boot Air", "cmd_start", "cmd_sleep", "cmd_sleep_iface",
+                "cmd_wake", "cmd_wake_iface", "cmd_link", "cmd_heal_5g", "start_guard", "restore_drivers",
+                "load_stack", "link_up", "link_teardown"}) {
+            String out = sh(env + entry + "; echo \"rc=$?\"");
+            assertTrue(entry + ": " + out, out.endsWith("rc=26"));
+            assertTrue(entry + ": " + out, out.contains("DRIVER_STOP_FAILED_EARLIER"));
+        }
+        assertEquals("", netLog());
+        // A restart is a new boot: the marker of the last one refuses nothing.
+        write(new File(root, "boot_id"), "boot-1\n", false);
+        assertTrue(sh(env + "stop_failure_refuses x; echo \"rc=$?\"").endsWith("rc=1"));
+    }
+
+    /** Every delete of the link and every unload of our modules sits behind the check. */
+    @Test
+    public void everyTeardownGoesThroughTheCheck() throws Exception {
+        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
+        Map<String, String> bodies = new LinkedHashMap<>();
+        String name = null;
+        StringBuilder body = new StringBuilder();
+        for (String line : script.split("\n")) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("^([a-z_0-9]+)\\(\\) \\{").matcher(line);
+            if (m.find()) {
+                name = m.group(1);
+                body.setLength(0);
+                continue;
+            }
+            if (name != null && line.equals("}")) {
+                bodies.put(name, body.toString());
+                name = null;
+                continue;
+            }
+            if (name != null && !line.trim().startsWith("#")) {
+                body.append(line).append('\n');
+            }
+        }
+        java.util.Set<String> deleting = new java.util.TreeSet<>();
+        java.util.Set<String> unloading = new java.util.TreeSet<>();
+        for (Map.Entry<String, String> e : bodies.entrySet()) {
+            if (e.getValue().matches("(?s).*(iw dev \"\\$AWDL_IF\" del|iw dev opairsharerx0 del|ip link del).*")) {
+                deleting.add(e.getKey());
+            }
+            if (e.getValue().matches("(?s).*rmmod (wonder|qca_cld3_peach_v2|opairshare_wonder_provider|mac80211).*")) {
+                unloading.add(e.getKey());
+            }
+        }
+        assertEquals("[link_teardown, wonder_down_checked]", deleting.toString());
+        assertEquals("[load_stack, restore_drivers]", unloading.toString());
+        for (String f : unloading) {
+            String first = bodies.get(f).trim().split("\n")[0];
+            assertTrue(f + ": " + first, first.startsWith("stop_failure_refuses"));
+        }
+        assertTrue(bodies.get("restore_drivers").contains("link_teardown || return"));
+    }
+
     private void pciWcn7851() throws IOException {
         File wlan = dir(dir(root, "pci"), "0000:01:00.0");
         write(new File(wlan, "vendor"), "0x17cb\n", false);
@@ -744,6 +986,8 @@ public class AwdlStackScriptTest {
         env.put("MODCHECK_REF_DIRS", new File(root, "vendor_dlkm").getPath());
         env.put("SYS_PCI", new File(root, "pci").getPath());
         env.put("BOOT_ID_FILE", new File(root, "boot_id").getPath());
+        // Never the host's own interfaces.
+        env.put("SYS_NET", dir(root, "net").getPath());
         env.put("PATH", new File(root, "bin").getPath() + File.pathSeparator + env.get("PATH"));
         env.remove("PACK");
         if (!new File(root, "boot_id").isFile()) {

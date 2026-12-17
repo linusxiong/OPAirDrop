@@ -16,6 +16,8 @@ public class AwdlPowerTest {
         org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("preflight", 21, ""));
         org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("preflight", 24, ""));
         org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("driver-swap", 18, ""));
+        // A driver that could not stop: every script command refuses until a restart.
+        org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("driver-stop", 26, ""));
         org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("driver-swap", 12,
                 "unknown symbol cnss_set_vendor_wonder_priv_data in qca_cld3_peach_v2"));
         // The HAL holding the driver, or wonder without a wiphy: may pass on the next try.

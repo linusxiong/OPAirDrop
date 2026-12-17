@@ -1312,7 +1312,8 @@ public final class AwdlPower {
          * 出 wiphy（rc=16，多半是内存碎片）这类可能是偶发的，不算，只按 10 分钟间隔限速。
          */
         static boolean failedForGood(String stage, int rc, String kernelRefusal) {
-            if ("preflight".equals(stage)) {
+            // The driver could not stop its link: the script refuses everything until a restart.
+            if ("preflight".equals(stage) || "driver-stop".equals(stage)) {
                 return true;
             }
             if (!"driver-swap".equals(stage)) {
@@ -1477,6 +1478,11 @@ public final class AwdlPower {
     }
 
     private static void doSleep(Context app) {
+        if (StackState.read(app.getFilesDir()).driverStopFailed()) {
+            // The driver could not stop its link this boot: the script refuses every teardown
+            // until a restart, so asking again on every idle tick would only fork su for a no.
+            return;
+        }
         boolean revoked;
         synchronized (STATE_LOCK) {
             // 拆链路前最后一次复核入站活动，与改成 SLEEPING_OUT 在同一把锁里。

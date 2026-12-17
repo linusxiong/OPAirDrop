@@ -461,4 +461,26 @@ public class DeviceReportTest {
         assertFalse(CrashReporter.driverInKernel(com.oshare.airdrop.StackState.parse("", "x"), false));
     }
 
+
+    /** The script's slip when the driver could not stop: its lines, its header, nothing else. */
+    @Test
+    public void aDriverThatCouldNotStopIsReportedWithItsOwnLinesOnly() {
+        String head = "kind=driver-stop-failed\nboot=7bae0364\nreason=the driver's stop failed: WonderTap stop failed -110\n"
+                + "bridge=pending=7 submitted=1200 completed=1193 dropped=0 last_status=1";
+        String lines = "[99406.636148][T25608] OPAIRSHAREBRIDGEDRAIN: vdev=0 pending=7 timeout; retain resources\n"
+                + "[99406.636161][T25608] [ip][0x30913f95893][03:41:57.696181] peach_v2: [25608:E:HDD] "
+                + "wlan_hdd_wondertap_deinit: WonderTap stop failed -110; retaining adapter and sync\n";
+        CrashEvent event = CrashReporter.driverStopEvent(head, lines, 1_797_400_000_000L, new CrashEvent.Env());
+        assertEquals("fault.driver-stop-failed", event.tagValue("fault"));
+        assertEquals("error", event.field("level"));
+        String dmesg = String.valueOf(event.extra("dmesg_lines"));
+        assertTrue(dmesg, dmesg.contains("WonderTap stop failed -110") && dmesg.contains("pending=7 timeout"));
+        assertTrue(String.valueOf(event.extra("fault_header")).contains("pending=7 submitted=1200"));
+        assertNull("no app log", event.extra("app_log"));
+        assertNull("no daemon log", event.extra("awdld_log"));
+        // withContext adds nothing to an event that already says its context was decided.
+        assertTrue(String.valueOf(event.extra("context_collected")).startsWith("not collected"));
+        assertTrue(event.toJson(), event.toJson().contains("restart needed"));
+    }
+
 }

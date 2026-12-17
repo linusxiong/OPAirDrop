@@ -1016,6 +1016,11 @@ public final class FeaturePage {
                     "Driver uninstalled; stock Wi-Fi driver restored",
                     "ドライバをアンインストールし、純正ドライバとネットワーク環境を復元しました",
                     "드라이버가 제거되었으며 순정 드라이버와 네트워크 환경이 복원되었습니다"));
+        } else if (result.problem().isEmpty() && result.state().driverStopFailed()) {
+            // The driver could not stop its link, so the script left it loaded: the sentence
+            // is the whole message, and the report the script left goes out now.
+            chrome.say(result.subtitle());
+            com.oshare.airdrop.crash.CrashReporter.poll();
         } else {
             chrome.say(L10n.fmt(
                     "卸载未成功：%s", "卸載未成功：%s", "Uninstall failed: %s", "アンインストール失敗：%s", "제거 실패: %s",

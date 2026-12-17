@@ -47,6 +47,7 @@ public final class StackCheck {
         anAbsentInterfaceSaysSo();
         aDriverSwapFailureNamesTheCause();
         aWifiFailureIsItsOwnStage();
+        aDriverThatCouldNotStopAsksForARestart();
         anUnknownLineIsNeitherSuccessNorFailure();
         detailWithSpacesIsKeptWhole();
         paddingAndBlankLinesAreTolerated(dir);
@@ -226,6 +227,25 @@ public final class StackCheck {
         check("the sentence explains 16 instead of only numbering it",
                 state.stageInWords().contains("-12"), state.stageInWords());
         check("the sentence carries the code", state.subtitle().contains("16"), state.subtitle());
+    }
+
+    /** The driver could not stop its link (rc=26): not an install that failed, a restart. */
+    private static void aDriverThatCouldNotStopAsksForARestart() {
+        StackState.State state = StackState.parse("stack failed boot=7bae0364 rc=26 stage=driver-stop"
+                + " detail=the driver's stop failed: OPAIRSHAREBRIDGEDRAIN: vdev=0 pending=7 timeout; retain resources",
+                "7bae0364");
+        check("a driver that could not stop is a failure", state.failed(), state.standing().toString());
+        check("it is recognised as such", state.driverStopFailed(), state.stage());
+        check("the sentence says it cannot be unloaded and asks for a restart",
+                state.subtitle().contains("卸载不了") && state.subtitle().contains("重启手机"), state.subtitle());
+        check("the sentence does not call it a failed install",
+                !state.subtitle().contains("没装成"), state.subtitle());
+        check("the notice says the same", state.notice().equals(state.subtitle()), state.notice());
+        check("an install failure is not a stop failure",
+                !StackState.parse("stack failed rc=16 stage=driver-swap", "").driverStopFailed(), "driver-swap");
+        check("a stop failure of the last boot is over after the restart",
+                !StackState.parse("stack failed boot=7bae0364 rc=26 stage=driver-stop", "11111111").driverStopFailed(),
+                "stale");
     }
 
     /** Wi-Fi would not turn off: the stage before the swap, and a different cure. */
