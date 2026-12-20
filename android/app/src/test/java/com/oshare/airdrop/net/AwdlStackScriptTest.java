@@ -519,6 +519,37 @@ public class AwdlStackScriptTest {
         assertEquals("rc=1", sh(env + "find_wonder_phy; echo \"rc=$?\""));
     }
 
+    /** A whole link is kept; a tap without carrier is rebuilt the checked way (upstream fe80535, 558a8b1). */
+    @Test
+    public void aWholeLinkIsKeptAndAHalfOneRebuilt() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0) + "FAST_WAKE=1; ";
+        File wonderParams = dir(dir(dir(root, "sysmodule"), "wonder"), "parameters");
+        write(new File(wonderParams, "virtual_name"), "wonder0\n", false);
+        dir(dir(root, "ieee80211"), "wonder");
+        File net = new File(root, "net");
+        write(new File(net, "wonder0/carrier"), "1\n", false);
+        write(new File(dir(net, "wondertap0"), "carrier"), "1\n", false);
+        write(new File(base, "link-freq"), "5745\n", false);
+        write(new File(base, "wonder-ven"), "#!/bin/sh\necho \"wonder-ven $*\" >> '" + fake + "/net'\nexit 0\n", true);
+        String out = sh(env + "link_up; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        assertTrue(out, out.contains("link already up and joined; keeping the live wonder0"));
+        assertTrue(out, out.contains("AWDL_LINK_UP iface=wonder0 freq=5745 source=kept"));
+        assertFalse(netLog(), netLog().contains("wonder-ven") || netLog().contains("down") || netLog().contains(" del"));
+        // The tap lost its carrier: not kept. The fake feed answers ok, so the link goes on to `up`.
+        write(new File(net, "wondertap0/carrier"), "0\n", false);
+        out = sh(env + "LINK_UP_MAX_TRIES=1; link_up; echo \"rc=$?\"");
+        assertFalse(out, out.contains("keeping the live"));
+        assertTrue(netLog(), netLog().contains("wonder-ven wonder0 feed 5745"));
+        // No monitor interface: not whole either.
+        new File(fake, "net").delete();
+        write(new File(net, "wondertap0/carrier"), "1\n", false);
+        new File(net, "opairsharerx0/flags").delete();
+        new File(net, "opairsharerx0").delete();
+        out = sh(env + "LINK_UP_MAX_TRIES=1; link_up; echo \"rc=$?\"");
+        assertFalse(out, out.contains("keeping the live"));
+    }
+
     /** A locked phone is not an uninstall (upstream 7fa8093). */
     @Test
     public void theGuardTellsALockedPhoneFromAnUninstall() throws Exception {

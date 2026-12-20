@@ -2249,6 +2249,14 @@ link_local_for() {
     printf 'fe80::%s%s:%sff:fe%s:%s%s\n' "$first" "$2" "$3" "$4" "$5" "$6"
 }
 
+# wonder0 and the driver's tap both carrying, and its monitor interface there (unless the
+# aux monitor is off): a link worth keeping. See link_up.
+link_whole() {
+    grep -q '^1$' "$PCI/$AWDL_IF/carrier" 2>/dev/null || return 1
+    grep -q '^1$' "$PCI/wondertap0/carrier" 2>/dev/null || return 1
+    [ "${AUX_MON:-1}" = 0 ] || [ -e "$PCI/opairsharerx0" ]
+}
+
 wait_carrier() {
     n=0
     while [ "$n" -lt 100 ]; do
@@ -2644,6 +2652,19 @@ link_up() {
             freq=$SOCIAL_FREQ
         fi
     fi
+    # A link that is whole is kept as it is (upstream fe80535, 558a8b1). `feed` is refused on
+    # a tap that is up, and the retry below would take a healthy link down the checked way and
+    # build it again: a daemon restart, a new join, and one more start/stop of the driver's
+    # tap for nothing (a boot that adopts the boot module's stack, a wake whose daemon had
+    # died). Whole means wonder0 and wondertap0 both have carrier and the driver's monitor is
+    # there; anything less goes on and is rebuilt.
+    if link_whole; then
+        say "link already up and joined; keeping the live $AWDL_IF"
+        apply_tuning
+        say "AWDL_LINK_UP iface=$AWDL_IF freq=$(cat "$BASE/link-freq" 2>/dev/null || echo "$freq") source=kept ll=$(link_local_for "$AWDL_IF" 2>/dev/null || echo none)"
+        return 0
+    fi
+
     # DAD would keep the link-local tentative for ~1s and leave a server that
     # binds right after `up` without an address.
     echo 0 > "/proc/sys/net/ipv6/conf/$AWDL_IF/accept_dad" 2>/dev/null
