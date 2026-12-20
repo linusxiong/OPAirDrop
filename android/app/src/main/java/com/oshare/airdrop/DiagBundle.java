@@ -494,6 +494,53 @@ public final class DiagBundle {
         return out.length() > 0 ? out.substring(0, out.length() - 1) : "";
     }
 
+    /** Where the Wi-Fi firmware's crash dumps land on these phones. */
+    static final String RAMDUMP_DIR = "/data/vendor/ramdump";
+
+    /**
+     * The snapshot's firmware-restart line for this boot: the Wi-Fi ramdumps ({@code
+     * wlan_driver_*.elf}, {@code ramdump_wlan.elf}) under {@code dir} written since the boot -- how
+     * many, the newest one's time, and up to ten names with their times. Names and times only:
+     * the dumps themselves never leave the phone. {@code 固件重启: fw_restarts=N last=<time|none>
+     * [files=[name@HH:MM:SS ...]]}.
+     */
+    public static String fwRestartSummaryScript(String dir) {
+        return "FBT=$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) )); FN=0; FL=0; FW=''; "
+                + "for f in '" + dir + "'/wlan_driver_*.elf '" + dir + "'/ramdump_wlan.elf; do "
+                + "  [ -f \"$f\" ] || continue; "
+                + "  m=$(stat -c %Y \"$f\" 2>/dev/null) || continue; "
+                + "  [ \"$m\" -ge \"$FBT\" ] 2>/dev/null || continue; "
+                + "  FN=$((FN + 1)); [ \"$m\" -gt \"$FL\" ] && FL=$m; "
+                + "  [ \"$FN\" -le 10 ] && FW=\"$FW $(basename \"$f\")@$(date -d \"@$m\" +%H:%M:%S 2>/dev/null || echo \"$m\")\"; "
+                + "done; "
+                + "if [ \"$FL\" -gt 0 ]; then FLT=$(date -d \"@$FL\" +%Y-%m-%dT%H:%M:%S 2>/dev/null || echo \"$FL\"); else FLT=none; fi; "
+                + "echo \"固件重启: fw_restarts=$FN last=$FLT${FW:+ files=[${FW# }]}\"; ";
+    }
+
+    /**
+     * This boot's firmware restarts in the kernel log, with their timestamps: the cnss assert, the
+     * hang event, the driver's shutdown, the wonder SSR hook, the QMI service going away, a station
+     * removed for want of firmware, our abandon and init-failure lines; and before each assert the
+     * {@code OPAIRSHARETARGET: create}, {@code OPAIRSHARETARGETASSOC} and {@code OPAIRSHARETDLS:
+     * state=CONNECTED} lines of the two seconds before it (marked {@code before-assert}). Peer
+     * addresses go through the report's and the bundle's redaction like every kernel line;
+     * {@code peer_he=} is no address and stays.
+     */
+    public static String fwRestartKernelScript() {
+        return "echo '# 本次开机的固件重启（每次断言前 2 秒的建链行标 before-assert）:'; "
+                + "dmesg 2>/dev/null | awk '"
+                + "function ts(l, s) { s = l; sub(/^\\[ */, \"\", s); sub(/\\].*/, \"\", s); return s + 0 } "
+                + "/OPAIRSHARETARGET: create|OPAIRSHARETARGETASSOC|OPAIRSHARETDLS: state=CONNECTED/ "
+                + "  { n++; k = n % 64; bt[k] = ts($0); bl[k] = $0; next } "
+                + "/cnss: .*Asserted in/ { t = ts($0); "
+                + "  for (i = (n > 63 ? n - 63 : 1); i <= n; i++) { k = i % 64; "
+                + "    if (bt[k] >= t - 2 && bt[k] <= t) print \"before-assert \" bl[k] } "
+                + "  print; next } "
+                + "/Received firmware hang event|hdd_wlan_shutdown|\\[wonder\\]\\[ssr\\]|QMI WLFW service disconnected"
+                + "|OPAIRSHARESTABSS: remove .* no_fw=1|OPAIRSHAREABANDON|OPAIRSHAREINIT: (start )?failed stage=/ { print }"
+                + "' | tail -n 150; ";
+    }
+
     /** Collects a {@link ReportContext}. Runs {@code su}; call on a background thread. */
     public static ReportContext reportContext(Context ctx) {
         Context app = ctx.getApplicationContext();
@@ -757,11 +804,15 @@ public final class DiagBundle {
                 + "echo -n '原厂模块: '; "
                 + "ls /vendor/lib/modules/qca_cld3*.ko /vendor_dlkm/lib/modules/qca_cld3*.ko 2>/dev/null | tr '\\n' ' '; echo ''; "
                 + "echo \"上次重启原因: $(cat /proc/last_boot_reason 2>/dev/null | tr '\\n' ' ' || echo -)\"; "
+                + fwRestartSummaryScript(RAMDUMP_DIR)
                 + "echo -n '上次崩溃日志(pstore): '; "
                 + "PSLIST=$(ls /sys/fs/pstore 2>/dev/null | tr '\\n' ' '); echo \"${PSLIST:-none}\"; "
                 + "echo '" + MARKER_DMESG + "'; "
                 + "dmesg 2>/dev/null | grep -E 'OPAIRSHARE|wonder_probe|wonder:|wondertap|opairshare_wonder_provider|qca_cld3_peach|cnss|ueventd: firmware:|wlan:.*:[EF]:|peach_v2:.*:[EF]:|WARNING:|BUG:|Oops|Kernel panic|Unable to handle kernel|KCFI|Call trace:|pc :|lr :|disagrees about version|Unknown symbol|invalid module format|vermagic|hung_task|soft lockup|mac80211:.*(fail|err|rate)' "
                 + "  | grep -vE 'OPAIRSHAREBRIDGE(SEND|COMP)|Modules linked in:' | tail -n 600; "
+                // Last in the section: a report keeps the section's tail, and a restart early in the
+                // boot would otherwise be cut from it.
+                + fwRestartKernelScript()
                 + "echo '" + MARKER_AWDLD + "'; "
                 + "tail -c 524288 '" + kState + "/awdld.log' 2>/dev/null; "
                 + "echo ''; echo '" + MARKER_GUARD + "'; "

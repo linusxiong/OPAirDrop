@@ -325,6 +325,105 @@ public class DiagBundleTest {
         assertTrue(entries.get(DiagBundle.CRASH_LOG_ENTRY).contains("Kernel panic peer=aa:bb:cc:**:**:**"));
     }
 
+    /**
+     * Runs {@code script} in the test shell with {@code bin} first on the PATH, from a UTF-8 file:
+     * as an argument it would be encoded in this JVM's locale (C under Gradle), which has no
+     * Chinese -- Android's JVM, which hands it to {@code su -c}, encodes arguments in UTF-8.
+     */
+    private static String runWithBin(String script, File bin) throws Exception {
+        String sh = System.getenv("TEST_SH");
+        File file = new File(bin.getParentFile(), "probe.sh");
+        Files.write(file.toPath(), script.getBytes(StandardCharsets.UTF_8));
+        ProcessBuilder pb = new ProcessBuilder(sh == null || sh.isEmpty() ? "sh" : sh, file.getPath())
+                .redirectErrorStream(true);
+        pb.environment().put("PATH", bin.getPath() + ":" + System.getenv("PATH"));
+        Process p = pb.start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(out, 0, p.waitFor());
+        return out;
+    }
+
+    /**
+     * The firmware-restart line every report and the bundle carry: this boot's Wi-Fi ramdumps by
+     * name and time (never the files), and the kernel lines that prove a restart -- with, for each
+     * assert, the link lines of the two seconds before it -- redacted as kernel lines are.
+     */
+    @Test
+    public void aFirmwareRestartIsCountedAndItsLinesAreKept() throws Exception {
+        File root = Files.createTempDirectory("opairdrop-fw").toFile();
+        try {
+            File dumps = new File(root, "ramdump");
+            File bin = new File(root, "bin");
+            assertTrue(dumps.mkdirs() && bin.mkdirs());
+            String summary = DiagBundle.fwRestartSummaryScript(dumps.getPath());
+            assertEquals("固件重启: fw_restarts=0 last=none", runWithBin(summary, bin).trim());
+            long now = System.currentTimeMillis();
+            String[][] files = {{"wlan_driver_20261220_071201.elf", "-20000"}, {"ramdump_wlan.elf", "-5000"},
+                    {"wlan_driver_20261219_220000.elf", "old"}, {"cnss_other.elf", "-1000"}};
+            for (String[] f : files) {
+                File d = new File(dumps, f[0]);
+                write(d, "\u0001dump");
+                assertTrue(d.setLastModified("old".equals(f[1]) ? 1_000_000L : now + Long.parseLong(f[1])));
+            }
+            String line = runWithBin(summary, bin).trim();
+            String last = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss").format(new java.util.Date(now - 5000));
+            assertTrue(line, line.startsWith("固件重启: fw_restarts=2 last=" + last + " files=[wlan_driver_20261220_071201.elf@"));
+            assertTrue(line, line.contains(" ramdump_wlan.elf@") && line.endsWith("]"));
+            assertFalse(line, line.contains("20261219") || line.contains("cnss_other") || line.contains("dump\u0001"));
+
+            write(new File(root, "dmesg.txt"), "[   90.000000][T1] OPAIRSHARETARGET: create peer=02:11:22:33:44:01 peer_he=1\n"
+                    + "[  100.000000][T1] OPAIRSHARETARGET: create peer=02:11:22:33:44:55 peer_he=1 vdev=2\n"
+                    + "[  101.500000][T1] OPAIRSHARETARGETASSOC: peer=02:11:22:33:44:55 aid=1\n"
+                    + "[  101.900000][T1] OPAIRSHARETDLS: state=CONNECTED peer=02:11:22:33:44:66\n"
+                    + "[  102.000000][T1] cnss: fatal: Asserted in wlan_fw.c:1234\n"
+                    + "[  102.100000][T1] icnss: Received firmware hang event\n"
+                    + "[  102.200000][T1] peach_v2: hdd_wlan_shutdown: Invoking packetdump deregistration API\n"
+                    + "[  102.300000][T1] [wonder][ssr] down\n"
+                    + "[  102.400000][T1] cnss: QMI WLFW service disconnected\n"
+                    + "[  103.000000][T1] OPAIRSHARESTABSS: remove sta=02:11:22:33:44:55 no_fw=1\n"
+                    + "[  103.500000][T1] OPAIRSHARESTABSS: remove sta=02:11:22:33:44:55 no_fw=0\n"
+                    + "[  104.000000][T1] OPAIRSHAREABANDON: vdev=2\n"
+                    + "[  105.000000][T1] OPAIRSHAREINIT: start failed stage=sta-connection-in-progress rc=-114\n"
+                    + "[  106.000000][T1] wlan: unrelated\n");
+            write(new File(bin, "dmesg"), "#!/bin/sh\ncat '" + root + "/dmesg.txt'\n");
+            assertTrue(new File(bin, "dmesg").setExecutable(true));
+            String kernel = runWithBin(DiagBundle.fwRestartKernelScript(), bin);
+            assertEquals(kernel, "# 本次开机的固件重启（每次断言前 2 秒的建链行标 before-assert）:\n"
+                    + "before-assert [  100.000000][T1] OPAIRSHARETARGET: create peer=02:11:22:33:44:55 peer_he=1 vdev=2\n"
+                    + "before-assert [  101.500000][T1] OPAIRSHARETARGETASSOC: peer=02:11:22:33:44:55 aid=1\n"
+                    + "before-assert [  101.900000][T1] OPAIRSHARETDLS: state=CONNECTED peer=02:11:22:33:44:66\n"
+                    + "[  102.000000][T1] cnss: fatal: Asserted in wlan_fw.c:1234\n"
+                    + "[  102.100000][T1] icnss: Received firmware hang event\n"
+                    + "[  102.200000][T1] peach_v2: hdd_wlan_shutdown: Invoking packetdump deregistration API\n"
+                    + "[  102.300000][T1] [wonder][ssr] down\n"
+                    + "[  102.400000][T1] cnss: QMI WLFW service disconnected\n"
+                    + "[  103.000000][T1] OPAIRSHARESTABSS: remove sta=02:11:22:33:44:55 no_fw=1\n"
+                    + "[  104.000000][T1] OPAIRSHAREABANDON: vdev=2\n"
+                    + "[  105.000000][T1] OPAIRSHAREINIT: start failed stage=sta-connection-in-progress rc=-114\n", kernel);
+            // What leaves the phone: the addresses masked, peer_he kept.
+            String sent = com.oshare.airdrop.crash.Scrub.tail(kernel, 6 * 1024);
+            assertFalse(sent, sent.contains("33:44:55") || sent.contains("33:44:66"));
+            assertTrue(sent, sent.contains("peer_he=1"));
+            String bundled = DiagSanitizer.sanitizeText(kernel);
+            assertFalse(bundled, bundled.contains("33:44:55"));
+            assertTrue(bundled, bundled.contains("peer_he=1"));
+            // Both are in the root probe the reports and the bundle run: the line in its snapshot,
+            // the kernel block at the end of its dmesg section.
+            String probe = read(new File(System.getProperty("user.dir"),
+                    "src/main/java/com/oshare/airdrop/DiagBundle.java"));
+            assertTrue(probe.contains("+ fwRestartSummaryScript(RAMDUMP_DIR)")
+                    && probe.indexOf("+ fwRestartKernelScript()") < probe.indexOf("+ \"echo '\" + MARKER_AWDLD + \"'; \""));
+        } finally {
+            try (java.util.stream.Stream<java.nio.file.Path> walk = Files.walk(root.toPath())) {
+                walk.sorted(Comparator.reverseOrder()).map(java.nio.file.Path::toFile).forEach(File::delete);
+            }
+        }
+    }
+
+    private static String read(File f) throws IOException {
+        return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+    }
+
     private static void write(File file, String text) throws IOException {
         Files.write(file.toPath(), text.getBytes(StandardCharsets.ISO_8859_1));
     }
