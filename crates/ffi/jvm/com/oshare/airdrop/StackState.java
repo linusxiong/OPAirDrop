@@ -135,6 +135,13 @@ public final class StackState {
          * <p>Staleness is folded in on purpose. Every caller that asks this question is really
          * asking "is AWDL up now", and a receipt from the previous boot can only answer it by
          * lying: the modules it names were unloaded by the reboot.
+         *
+         * <p>A sleep is not in it. The receipt is the last bring-up's, and a sleep (or a postponed
+         * restart) leaves it so: "this boot's stack is in place, wake it" -- which is what the
+         * boot job and the boot module's adoption need, so that they never load the driver over a
+         * sleeping stack. Whether the link is awake is AwdlPower's state and the script's
+         * {@code stack-sleeping} mark; what shows the receipt to a person says that next to it.
+         * A stop withdraws the receipt.
          */
         public boolean up() {
             return standing == Standing.UP && !stale;

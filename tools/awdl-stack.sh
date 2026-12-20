@@ -3808,6 +3808,11 @@ cmd_stop() {
     case "$was" in 0|1) wifi_stack_set "$was" ;; esac
 
     rm -f "$STATE/stack-boot" "$STATE/stack-sleeping"
+    # No stack of this boot is left, so no receipt either. The last one would go on saying what it
+    # said -- this boot's `stack up`, or, after a stop this run finished (recover_failed_stop), the
+    # failed stop's `rc=26` -- about drivers that are gone. The app reads no receipt as "not
+    # installed" (its page also keeps its own uninstall flag), and nothing wakes or sleeps it then.
+    unpublish_receipt
     # After the radio is back, so the phone is never left both offline and
     # un-throttled. `freezer_restore` is a no-op when `boot` never had to set
     # it, which is the case for a `start`/`stop` pair that never shared a link.
@@ -4343,6 +4348,14 @@ publish() {
     mv -f "$dir/stack-state.new" "$dir/stack-state" \
         || { say "PUBLISH $PUBLISH_LINE (cannot rename into place)"; return 1; }
     say "PUBLISHED $dir/stack-state <- $PUBLISH_LINE"
+}
+
+# The receipt withdrawn: in this run's state and in the app's files (when they can be written).
+unpublish_receipt() {
+    rm -f "$STATE/stack-state" "$STATE/stack-state.new" 2>/dev/null
+    _ur_dir=$(app_dir)
+    [ -d "$_ur_dir" ] && rm -f "$_ur_dir/stack-state" "$_ur_dir/stack-state.new" 2>/dev/null
+    say 'RECEIPT_CLEARED no stack of this boot is left'
 }
 
 # A fault slip for the app's crash reporter (crash/CrashReporter.java in the app).

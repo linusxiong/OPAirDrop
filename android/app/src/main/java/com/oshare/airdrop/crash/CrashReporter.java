@@ -537,10 +537,9 @@ public final class CrashReporter {
     }
 
     /**
-     * The receipt of this boot says up, and no uninstall came after it. `stop` publishes no
-     * receipt of its own, so after the driver page's uninstall the last one still says
-     * "stack up" for the rest of the boot; the page itself goes by the uninstall flag, and so
-     * does this. Without it, the startup fit check never ran in the boot after an uninstall
+     * The receipt of this boot says up, and no uninstall came after it. `stop` now withdraws the
+     * receipt, but one written before that (an older script) still said "stack up" for the rest
+     * of the boot; the page itself goes by the uninstall flag, and so does this. Without it, the startup fit check never ran in the boot after an uninstall
      * (found on the 15T).
      */
     static boolean driverInKernel(StackState.State receipt, boolean uninstalled) {

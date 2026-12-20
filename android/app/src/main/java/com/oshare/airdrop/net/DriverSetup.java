@@ -164,9 +164,10 @@ public final class DriverSetup {
 
     /**
      * {@code loaded} is {@code files/stack-ko-sha}, {@code null} when there is none. An uninstall
-     * leaves this boot's "stack up" receipt in place (`stop` publishes none) and removes the
-     * fingerprint: without the flag, the home page offered a driver update to a phone whose
-     * driver had just been uninstalled (found on the 15T).
+     * removes the fingerprint, and now the receipt too (`stop` withdraws it); a receipt from
+     * before that (an older script, or the boot module's copy) still says "stack up", so the flag
+     * stays: without it, the home page offered a driver update to a phone whose driver had just
+     * been uninstalled (found on the 15T).
      */
     static boolean updateAvailable(boolean receiptUp, boolean uninstalled, java.util.Set<String> targets,
             String loaded) {

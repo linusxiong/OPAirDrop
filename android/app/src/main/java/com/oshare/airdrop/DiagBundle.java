@@ -654,6 +654,30 @@ public final class DiagBundle {
                 + "true\n";
     }
 
+    /**
+     * The bundle's "守护/路由" line: the daemon, its power-state file, the receipt -- and next to the
+     * receipt whether the link is asleep, by the script's own mark ({@code kernel/state/
+     * stack-sleeping}, root's). The receipt says "stack up" through a sleep on purpose (see
+     * StackState.State#up), and power-state is awdld's own, left at its last word when a sleep
+     * through su stopped the daemon; the mark is the one that knows. {@code filesDir} is the
+     * app's files directory, {@code moduleDir} the boot module's.
+     */
+    public static String stackLineScript(String filesDir, String moduleDir) {
+        String kState = filesDir + "/kernel/state";
+        return "echo -n '守护/路由: '; "
+                + "APID=$(pidof awdld 2>/dev/null || echo -); "
+                + "PSTATE=$(cat '" + filesDir + "/power-state' 2>/dev/null | tr '\\n' ' ' || echo -); "
+                + "SSTATE=$(cat '" + filesDir + "/stack-state' 2>/dev/null | tr '\\n' ' ' || echo -); "
+                + "if [ -e '" + kState + "/stack-sleeping' ]; then LINK=\"asleep since $(cat '" + kState
+                + "/stack-sleeping' 2>/dev/null | head -n 1)\"; else LINK=awake; fi; "
+                + "T1087=$(ip -6 rule show 2>/dev/null | grep -c 'lookup 1087'); "
+                + "TUN=$(ip -6 addr show dev awdltun0 2>/dev/null | grep -c 'inet6'); "
+                + "KOSHA=$(head -c 12 '" + filesDir + "/stack-ko-sha' 2>/dev/null || echo -); "
+                + "BMOD='none'; [ -d " + moduleDir + " ] && { [ -f " + moduleDir + "/disable ] && BMOD='disabled' || BMOD='enabled'; }; "
+                + "echo \"awdld_pid=$APID power_state=[$PSTATE] stack_state=[${SSTATE:-none}] link=[$LINK] ko_sha=$KOSHA"
+                + " boot_mod=$BMOD rule_1087=$T1087 awdltun0_v6=$TUN\"; ";
+    }
+
     private static RootProbe probeRootDetails(Context app) {
         String filesDir = app.getFilesDir().getAbsolutePath();
         String kState = filesDir + "/kernel/state";
@@ -729,15 +753,7 @@ public final class DiagBundle {
                 + "echo \"聚合/转发统计: agg=[$(cat \"$PDIR/opairshare_agg_stats\" 2>/dev/null | tr '\\n' ' ' || echo -)] wmi_action_fwd=$(cat \"$PDIR/opairshare_wmi_action_fwd\" 2>/dev/null || echo -)\"; "
                 + "echo \"SNMP6错误: $(grep -E '^(Ip6In|Ip6Out|TcpIn|TcpOut)' /proc/net/snmp6 2>/dev/null | grep -iE 'Err|Drop|Discard|Trunc|Fail' | tr '\\n' ' ' || echo -)\"; "
                 + "echo \"WCNSS_INI: $(grep -iE 'dp_rx_buffer_recycle|gEnableRxThread|gEnableNAPI|gEnableLRO|gEnableGRO' /vendor/etc/wifi/WCNSS_qcom_cfg.ini /odm/etc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null | head -n 10 | tr '\\n' ' ' || echo -)\"; "
-                + "echo -n '守护/路由: '; "
-                + "APID=$(pidof awdld 2>/dev/null || echo -); "
-                + "PSTATE=$(cat '" + filesDir + "/power-state' 2>/dev/null | tr '\\n' ' ' || echo -); "
-                + "SSTATE=$(cat '" + filesDir + "/stack-state' 2>/dev/null | tr '\\n' ' ' || echo -); "
-                + "T1087=$(ip -6 rule show 2>/dev/null | grep -c 'lookup 1087'); "
-                + "TUN=$(ip -6 addr show dev awdltun0 2>/dev/null | grep -c 'inet6'); "
-                + "KOSHA=$(head -c 12 '" + filesDir + "/stack-ko-sha' 2>/dev/null || echo -); "
-                + "BMOD='none'; [ -d " + BootModuleManager.MODULE_DIR + " ] && { [ -f " + BootModuleManager.MODULE_DIR + "/disable ] && BMOD='disabled' || BMOD='enabled'; }; "
-                + "echo \"awdld_pid=$APID power_state=[$PSTATE] stack_state=[$SSTATE] ko_sha=$KOSHA boot_mod=$BMOD rule_1087=$T1087 awdltun0_v6=$TUN\"; "
+                + stackLineScript(filesDir, BootModuleManager.MODULE_DIR)
                 + "echo -n '原厂模块: '; "
                 + "ls /vendor/lib/modules/qca_cld3*.ko /vendor_dlkm/lib/modules/qca_cld3*.ko 2>/dev/null | tr '\\n' ' '; echo ''; "
                 + "echo \"上次重启原因: $(cat /proc/last_boot_reason 2>/dev/null | tr '\\n' ' ' || echo -)\"; "

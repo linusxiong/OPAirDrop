@@ -1189,6 +1189,61 @@ public class AwdlStackScriptTest {
         }
     }
 
+    /**
+     * A stop that went through leaves no receipt: the last bring-up's `stack up` would go on
+     * describing drivers that are gone (the app reads no receipt as not installed). One that was
+     * refused for frames still out keeps the stack, and a receipt that says so.
+     */
+    @Test
+    public void aStopThatWentThroughWithdrawsTheReceipt() throws Exception {
+        String up = "stack up boot=boot iface=wonder0 freq=5745 ll=none wifi=0 daemon=4242 tun=up\n";
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0);
+        File state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(root, "app/stack-state"), up, false);
+        write(new File(state, "stack-state"), up, false);
+        String out = sh(env + "cmd_stop; echo \"rc=$?\"");
+        assertTrue(out, out.contains("verdict=ok") && out.contains("RECEIPT_CLEARED no stack of this boot is left"));
+        assertFalse(new File(root, "app/stack-state").exists() || new File(state, "stack-state").exists());
+        assertFalse(com.oshare.airdrop.StackState.read(new File(root, "app"), "boot").present());
+        tearDown();
+        setUp();
+        env = liveLink(true, DMESG_STOP_OK, 7, 0) + "start_daemon() { DAEMON_PID=4242; DAEMON_TUN=up; }; ";
+        write(new File(dir(base, "state"), "stack-boot"), "boot-0\n", false);
+        write(new File(root, "app/stack-state"), up, false);
+        out = sh(env + "cmd_stop; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=27") && !out.contains("RECEIPT_CLEARED"));
+        assertTrue(read(new File(root, "app/stack-state")).startsWith("stack up boot=boot"));
+    }
+
+    /**
+     * Asleep, the receipt still says the last bring-up's `stack up` -- what the boot job and the
+     * module's adoption read so as never to load over a sleeping stack -- and the bundle's line
+     * says the link is asleep next to it, from the script's own mark; awake again after a wake.
+     */
+    @Test
+    public void aStackAsleepIsSaidAsleepNextToItsReceipt() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0);
+        Files.createSymbolicLink(new File(root, "app/kernel").toPath(), base.toPath());
+        String up = "stack up boot=boot iface=wonder0 freq=5745 ll=none wifi=0 daemon=4242 tun=up\n";
+        write(new File(root, "app/stack-state"), up, false);
+        String bundle = com.oshare.airdrop.DiagBundle.stackLineScript(root + "/app", root + "/no-module");
+        String out = sh(env + "cmd_sleep; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("STACK_SLEEPING"));
+        assertEquals(up, read(new File(root, "app/stack-state")));
+        String line = sh(bundle);
+        assertTrue(line, line.contains("stack_state=[stack up boot=boot iface=wonder0") && line.contains("link=[asleep since "));
+        out = sh(env + "find_wonder_phy() { echo wonder; }; ctl_daemon() { return 1; }; stop_daemon() { :; };"
+                + " link_up() { mkdir -p \"$PCI/wonder0\"; return 0; }; start_daemon() { DAEMON_PID=4242; DAEMON_TUN=up; };"
+                + " ensure_tun_route() { :; }; listening() { return 1; }; app_uid() { :; }; cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("STACK_AWAKE"));
+        line = sh(bundle);
+        assertTrue(line, line.contains("stack_state=[stack up boot=boot") && line.contains("link=[awake]"));
+        // No receipt at all (after a stop): said as none.
+        new File(root, "app/stack-state").delete();
+        assertTrue(sh(bundle).contains("stack_state=[none]"));
+    }
+
     /** A stop waits longer for the frames: up to 15 s, then asks for a later try. */
     @Test
     public void aStopWaitsLongerAndThenAsksForALaterTry() throws Exception {
@@ -1340,9 +1395,16 @@ public class AwdlStackScriptTest {
             assertTrue(auto + ": " + out, out.endsWith("rc=26") && !out.contains("STOP_RETRY"));
         }
         assertTrue(new File(state, "driver-stop-failed").exists());
+        // The failed stop's receipt, as the phone had it: gone once this stop has finished it.
+        write(new File(root, "app/stack-state"), "stack failed boot=boot rc=26 stage=driver-stop detail=the driver's"
+                + " stop failed: WonderTap stop failed -110 (retry possible)\n", false);
+        write(new File(state, "stack-state"), read(new File(root, "app/stack-state")), false);
         String out = sh(env + retryWrite(true) + "cmd_stop; echo \"rc=$?\"");
         assertTrue(out, out.contains("DRIVER_STOP_RECOVERED"));
         assertFalse(new File(state, "driver-stop-failed").exists());
+        assertTrue(out, out.contains("RECEIPT_CLEARED"));
+        assertFalse(new File(root, "app/stack-state").exists() || new File(state, "stack-state").exists());
+        assertFalse(com.oshare.airdrop.StackState.read(new File(root, "app"), "boot").present());
         assertTrue(netLog(), netLog().contains("iw dev wonder0 del") && netLog().contains("rmmod wonder"));
         // An old driver (no retry parameter) keeps the refusal.
         tearDown();
