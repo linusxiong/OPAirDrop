@@ -79,6 +79,41 @@ public class RadioSessionIwTest {
         assertEquals(6135, IwOutput.linkFreq("Connected to 02:00:00:00:00:02 (on wlan0)\n\tfreq: 6135.0\n"));
     }
 
+    /**
+     * The one rule for "which link counts", as a table: awdld's stainfo test and the script's
+     * AwdlStackScriptTest.theSharedLinkTableIsTheScriptsToo have the same rows. {mhz, width} per
+     * link, then the answer.
+     */
+    static final int[][][] SHARED_LINK_TABLE = {
+            {{2462, 20}, {5220, 160}, {5220}},
+            {{6135, 320}, {5180, 80}, {5180}},
+            {{6135, 320}, {5745, 40}, {5745}},
+            {{6135, 320}, {5745, 160}, {6135}},
+            {{5935, 20}, {2412, 20}, {5935}},
+            {{2412, 20}, {5935, 20}, {2412}},
+            {{5745, 0}, {2412, 20}, {5745}},
+            {{2412, 20}, {5745, 0}, {2412}},
+            {{5885, 20}, {2412, 20}, {5885}},
+    };
+
+    @Test
+    public void theSharedLinkTable() {
+        for (int[][] row : SHARED_LINK_TABLE) {
+            int n = row.length - 1;
+            int[] mhz = new int[n];
+            int[] width = new int[n];
+            for (int i = 0; i < n; i++) {
+                mhz[i] = row[i][0];
+                width[i] = row[i][1];
+            }
+            assertEquals(java.util.Arrays.deepToString(row), row[n][0], mhz[StaBand.pickLink(mhz, width)]);
+        }
+        // 6 GHz channel 2 is not 5 GHz; 5 GHz channel 177 is.
+        assertFalse(StaBand.timeShares(5935));
+        assertTrue(StaBand.timeShares(5885));
+        assertFalse(RadioSession.isConflicting5g(5935, 20));
+    }
+
     @Test
     public void linkFreqZeroWhenNotConnected() {
         assertEquals(0, IwOutput.linkFreq("Not connected.\n"));

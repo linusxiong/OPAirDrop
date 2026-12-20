@@ -241,7 +241,7 @@ public final class CoexArbiter {
                     "現在の Wi-Fi とテザリングが両チャネルを占有しています。オンにするとテザリングがオフになります。",
                     "현재 Wi-Fi와 개인용 핫스팟이 듀얼 채널을 모두 사용 중입니다. 켜기를 누르면 개인용 핫스팟이 꺼집니다.");
         }
-        if (apFreq >= 5955) {
+        if (apFreq >= 5935) {  // 6 GHz from channel 2 (5935 MHz)
             return L10n.tr(
                     "6 GHz 热点与隔空投送冲突，点击开启将关闭个人热点。",
                     "6 GHz 熱點與 AirDrop 衝突，點擊開啟將關閉個人熱點。",

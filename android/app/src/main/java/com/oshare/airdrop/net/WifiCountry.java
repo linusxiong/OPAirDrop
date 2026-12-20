@@ -81,7 +81,7 @@ public final class WifiCountry {
         /** {@code ours} when this boot's code is the one the app set, else {@code system}. */
         public final String source;
         public final String ours;
-        /** 6 GHz channels (5955–7115 MHz) the driver lists, has enabled, and of those no-IR. */
+        /** 6 GHz channels (5935–7115 MHz) the driver lists, has enabled, and of those no-IR. */
         public final int sixGhzListed;
         public final int sixGhz;
         public final int sixGhzNoIr;

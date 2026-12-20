@@ -2387,8 +2387,7 @@ sta_freq() {
     # `channel` line while associated; `iw dev wlan0 link` still prints `freq:`.
     # Other builds print one `channel` line per link (report B: 2462 and 5220). The link
     # that counts is pick_sta_link's, not the first one printed.
-    mhz=$(iw dev wlan0 info 2>/dev/null \
-        | sed -n 's/.*channel [0-9][0-9]* (\([0-9][0-9]*\) MHz).*/\1/p' | pick_sta_link)
+    mhz=$(iw dev wlan0 info 2>/dev/null | sta_links_of_info | pick_sta_link)
     [ -n "$mhz" ] || mhz=$(iw dev wlan0 link 2>/dev/null | awk '/freq:/ {print int($2)}' | pick_sta_link)
     [ -n "$mhz" ] && [ "$mhz" != 0 ] || return 1
     echo "$mhz"
@@ -2511,7 +2510,7 @@ tap_country_refresh() {
 # the framework's shell offers; it lasts until the framework restarts (a reboot), so the app
 # applies it again after each boot. No driver-private command is sent. What happened is read
 # back -- the framework (`cmd wifi get-country-code`), the driver (`iw reg get`), and the
-# 6 GHz channels the driver enables (`iw phy`, 5955-7115 MHz, not disabled) -- and published
+# 6 GHz channels the driver enables (`iw phy`, 5935-7115 MHz, not disabled) -- and published
 # to the app as `files/country-state`, one line.
 #
 # A code under which AirDrop's channel (5745 MHz) is disabled is undone at once and refused
@@ -2560,7 +2559,7 @@ country_status() {
     _cs_ours=$(our_country) || _cs_ours=
     _cs_ch=$(phy_channels)
     # listed, usable (not disabled), of those no-IR (a client may join, not start)
-    _cs_6=$(printf '%s\n' "$_cs_ch" | awk '$1 >= 5955 && $1 <= 7115 { n++; if ($2 != "disabled") u++; if ($2 == "noir") r++ }
+    _cs_6=$(printf '%s\n' "$_cs_ch" | awk '$1 >= 5935 && $1 <= 7115 { n++; if ($2 != "disabled") u++; if ($2 == "noir") r++ }
         END { printf "%d %d %d", n, u, r }')
     _cs_5745=$(printf '%s\n' "$_cs_ch" | awk '$1 == 5745 { print $2; exit }')
     _cs_src=system
@@ -2655,14 +2654,22 @@ cmd_country() {
     esac
 }
 
-# One frequency per line in, the link that matters out -- the app's StaBand.pickLink and the
-# daemon's stainfo::pick: one that time-shares with AWDL on 5745 (5 GHz, not 5745), else one
-# on 5745, else the first.
+# `iw dev <if> info` in, one `<MHz> <width MHz>` line per link out (no width: just the MHz).
+sta_links_of_info() {
+    sed -n -e 's/.*channel [0-9][0-9]* (\([0-9][0-9]*\) MHz), width: \([0-9][0-9]*\) MHz.*/\1 \2/p' -e t \
+        -e 's/.*channel [0-9][0-9]* (\([0-9][0-9]*\) MHz).*/\1/p'
+}
+
+# `<MHz> [<width MHz>]` per line in, the link that matters out. One rule, the same as the app's
+# StaBand.pickLink and the daemon's stainfo::pick (their tests share this one's case table): a
+# link that time-shares with AWDL on 5745 -- 5 GHz, 5000-5924 MHz, not 5745 -- first; then a
+# 5745 link narrower than 80 MHz (80 or wider, or no width given, is no conflict); else the
+# first. 6 GHz starts at 5935 MHz (channel 2).
 pick_sta_link() {
-    awk '{ f[NR] = $1 + 0 }
+    awk '{ f[NR] = $1 + 0; w[NR] = $2 + 0 }
         END {
-            for (i = 1; i <= NR; i++) if (f[i] >= 5000 && f[i] < 5955 && f[i] != 5745) { print f[i]; exit }
-            for (i = 1; i <= NR; i++) if (f[i] == 5745) { print f[i]; exit }
+            for (i = 1; i <= NR; i++) if (f[i] >= 5000 && f[i] < 5925 && f[i] != 5745) { print f[i]; exit }
+            for (i = 1; i <= NR; i++) if (f[i] == 5745 && w[i] > 0 && w[i] < 80) { print f[i]; exit }
             if (NR > 0) print f[1]
         }'
 }

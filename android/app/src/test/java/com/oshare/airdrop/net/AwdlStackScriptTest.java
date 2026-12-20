@@ -561,9 +561,12 @@ public class AwdlStackScriptTest {
         write(new File(bin, "iw"), "#!/bin/sh\ncase \"$3\" in info) cat '" + root + "/info' ;; link) cat '"
                 + root + "/link' ;; esac\n", true);
         assertEquals("5220", sh("sta_freq"));
-        // 6 GHz and 149: 149.
+        // 6 GHz and an 80 MHz 149: neither conflicts, so the first; a 40 MHz 149 does.
         write(new File(root, "info"), "Interface wlan0\n\tssid X\n\t   channel 37 (6135 MHz), width: 320 MHz\n"
                 + "\t   channel 149 (5745 MHz), width: 80 MHz\n", false);
+        assertEquals("5745 sta-on-6135", sh("AWDL_FREQ=; pick_freq"));
+        write(new File(root, "info"), "Interface wlan0\n\tssid X\n\t   channel 37 (6135 MHz), width: 320 MHz\n"
+                + "\t   channel 149 (5745 MHz), width: 40 MHz\n", false);
         assertEquals("5745 sta", sh("AWDL_FREQ=; pick_freq"));
         // 6 GHz alone: said as it is.
         write(new File(root, "info"), "Interface wlan0\n\tssid X\n\tchannel 5 (5975 MHz), width: 160 MHz\n", false);
@@ -869,6 +872,26 @@ public class AwdlStackScriptTest {
         assertTrue(calls, reg >= 0 && reg < leave && leave < down);
         // Between the leave and the down, only the leave itself.
         assertEquals("iw dev wonder0 ibss leave\nip link set wonder0 down", calls.substring(leave, down + 24));
+    }
+
+    /** The rows of RadioSessionIwTest.SHARED_LINK_TABLE, through the script's own pick. */
+    @Test
+    public void theSharedLinkTableIsTheScriptsToo() throws Exception {
+        for (int[][] row : RadioSessionIwTest.SHARED_LINK_TABLE) {
+            StringBuilder lines = new StringBuilder();
+            for (int i = 0; i < row.length - 1; i++) {
+                lines.append(row[i][0]);
+                if (row[i][1] > 0) {
+                    lines.append(' ').append(row[i][1]);
+                }
+                lines.append("\\n");
+            }
+            assertEquals(java.util.Arrays.deepToString(row), String.valueOf(row[row.length - 1][0]),
+                    sh("printf '" + lines + "' | pick_sta_link"));
+        }
+        // And from `iw dev wlan0 info` lines, widths included.
+        assertEquals("5220 160\n2462 20\n5975", sh("printf 'Interface wlan0\\n\\t   channel 44 (5220 MHz), width: 160 MHz, center1: 5250 MHz\\n"
+                + "\\t   channel 11 (2462 MHz), width: 20 MHz\\n\\tchannel 5 (5975 MHz)\\n' | sta_links_of_info"));
     }
 
     /** A locked phone is not an uninstall (upstream 7fa8093). */

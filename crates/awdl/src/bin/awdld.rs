@@ -828,24 +828,42 @@ mod ratectl {
 ///
 /// Two shapes of `iw dev wlan0 info` exist on our phones while associated with Wi-Fi 7 MLO:
 /// no `channel` line at all (the 15T, 2026-12-14; `iw dev wlan0 link` still has `freq:`), or
-/// one `channel N (F MHz)` line per link under `MLD with links` (report B: 2462 and 5220).
-/// The one reported is the one that matters for coexistence, chosen as the app's
-/// `StaBand.pickLink` chooses it: a link that time-shares with AWDL on 5745 (5 GHz, not 5745)
-/// first, then one on 5745, else the first.
+/// one `channel N (F MHz), width: W MHz` line per link under `MLD with links` (report B: 2462
+/// and 5220). The one reported is the one that matters for coexistence, by the rule the app's
+/// `StaBand.pickLink` and the script's `pick_sta_link` use too (the same case table is in all
+/// three tests): a link that time-shares with AWDL on 5745 (5 GHz, 5000-5924 MHz, not 5745)
+/// first; then a 5745 link narrower than 80 MHz (RadioSession's narrow-149 conflict; 80 MHz or
+/// wider, or a width not known, is not a conflict); else the first link. 6 GHz starts at 5935
+/// MHz (channel 2) and never time-shares here.
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 mod stainfo {
-    /// Every link's frequency in `iw dev <if> info`, in the order printed.
-    pub fn info_freqs(text: &str) -> Vec<u16> {
+    /// One link: its frequency, and its width in MHz (0 when the output does not say).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Link {
+        pub mhz: u16,
+        pub width: u16,
+    }
+
+    /// Every link in `iw dev <if> info`, in the order printed.
+    pub fn info_links(text: &str) -> Vec<Link> {
         text.lines()
             .filter_map(|line| {
                 let rest = line.trim().strip_prefix("channel ")?;
-                // `44 (5220 MHz), width: ...` -> 5220
-                rest.split('(')
+                // `44 (5220 MHz), width: 160 MHz, ...` -> 5220, 160
+                let mhz = rest
+                    .split('(')
                     .nth(1)?
                     .split_whitespace()
                     .next()?
                     .parse()
-                    .ok()
+                    .ok()?;
+                let width = rest
+                    .split("width:")
+                    .nth(1)
+                    .and_then(|w| w.split_whitespace().next())
+                    .and_then(|w| w.parse().ok())
+                    .unwrap_or(0);
+                Some(Link { mhz, width })
             })
             .collect()
     }
@@ -856,37 +874,46 @@ mod stainfo {
             && !text.lines().any(|l| l.trim_start().starts_with("channel "))
     }
 
-    /// Every `freq:` of `iw dev <if> link` when it says `Connected to`.
-    pub fn link_freqs(text: &str) -> Vec<u16> {
+    /// Every `freq:` of `iw dev <if> link` when it says `Connected to` (no widths there).
+    pub fn link_links(text: &str) -> Vec<Link> {
         if !text.contains("Connected to") {
             return Vec::new();
         }
         text.lines()
             .filter_map(|line| {
                 let rest = line.trim().strip_prefix("freq:")?.trim();
-                let whole = rest.split('.').next()?;
-                whole.parse().ok()
+                let mhz = rest.split('.').next()?.parse().ok()?;
+                Some(Link { mhz, width: 0 })
             })
             .collect()
     }
 
-    fn time_shares(mhz: u16) -> bool {
-        (5000..5955).contains(&mhz) && mhz != 5745
+    /// 5 GHz, not 5745: AWDL on 5745 shares the radio with it.
+    pub fn time_shares(mhz: u16) -> bool {
+        (5000..5925).contains(&mhz) && mhz != 5745
     }
 
     /// The link to report, by the rule above.
-    pub fn pick(freqs: &[u16]) -> Option<u16> {
-        freqs
+    pub fn pick(links: &[Link]) -> Option<u16> {
+        links
             .iter()
-            .copied()
-            .find(|&f| time_shares(f))
-            .or_else(|| freqs.iter().copied().find(|&f| f == 5745))
-            .or_else(|| freqs.first().copied())
+            .find(|l| time_shares(l.mhz))
+            .or_else(|| {
+                links
+                    .iter()
+                    .find(|l| l.mhz == 5745 && l.width > 0 && l.width < 80)
+            })
+            .or_else(|| links.first())
+            .map(|l| l.mhz)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn l(mhz: u16, width: u16) -> Link {
+            Link { mhz, width }
+        }
 
         const REPORT_B: &str =
             "Interface wlan0\n\tifindex 47\n\tssid X\n\ttype managed\n\twiphy 0\n\
@@ -895,37 +922,47 @@ mod stainfo {
             \t - link ID  1 link addr 02:00:00:00:00:02\n\
             \t   channel 44 (5220 MHz), width: 160 MHz, center1: 5250 MHz\n";
 
+        /// The shared table (StaBand / RadioSessionIwTest, AwdlStackScriptTest have the same rows).
         #[test]
-        fn an_mlo_link_that_time_shares_is_the_one_reported() {
-            assert_eq!(info_freqs(REPORT_B), vec![2462, 5220]);
-            assert_eq!(pick(&info_freqs(REPORT_B)), Some(5220));
-            assert!(!associated_without_channel(REPORT_B));
-            // 6 GHz first, 149 second: 149 (it shares the channel; 6 GHz is not ours to judge).
-            assert_eq!(pick(&[6135, 5745]), Some(5745));
-            assert_eq!(pick(&[6135, 2412]), Some(6135));
+        fn the_shared_case_table() {
+            let rows: &[(&[Link], u16)] = &[
+                (&[l(2462, 20), l(5220, 160)], 5220),
+                (&[l(6135, 320), l(5180, 80)], 5180),
+                (&[l(6135, 320), l(5745, 40)], 5745),
+                (&[l(6135, 320), l(5745, 160)], 6135),
+                (&[l(5935, 20), l(2412, 20)], 5935),
+                (&[l(2412, 20), l(5935, 20)], 2412),
+                (&[l(5745, 0), l(2412, 20)], 5745),
+                (&[l(2412, 20), l(5745, 0)], 2412),
+                (&[l(5885, 20), l(2412, 20)], 5885),
+            ];
+            for (links, want) in rows {
+                assert_eq!(pick(links), Some(*want), "{links:?}");
+            }
             assert_eq!(pick(&[]), None);
-            let one = "Interface wlan0\n\tssid X\n\tchannel 5 (5975 MHz), width: 160 MHz\n";
-            assert_eq!(pick(&info_freqs(one)), Some(5975));
+            assert!(!time_shares(5935), "6 GHz channel 2");
+            assert!(time_shares(5885), "5 GHz channel 177");
         }
 
         #[test]
-        fn mlo_without_a_channel_line_is_read_from_link() {
+        fn report_b_and_the_shapes_of_iw() {
+            assert_eq!(info_links(REPORT_B), vec![l(2462, 20), l(5220, 160)]);
+            assert_eq!(pick(&info_links(REPORT_B)), Some(5220));
+            assert!(!associated_without_channel(REPORT_B));
+            let one = "Interface wlan0\n\tssid X\n\tchannel 5 (5975 MHz), width: 160 MHz\n";
+            assert_eq!(pick(&info_links(one)), Some(5975));
             let info = "Interface wlan0\n\tifindex 148\n\tssid X\n\ttype managed\n\twiphy 35\n";
             assert!(associated_without_channel(info));
-            assert!(info_freqs(info).is_empty());
+            assert!(info_links(info).is_empty());
             assert!(!associated_without_channel(
                 "Interface wlan0\n\ttype managed\n"
             ));
             let link = "Connected to 02:00:00:00:00:02 (on wlan0)\n\tSSID: X\n\
                 \tLink 0 BSSID 02:00:00:00:00:03\n\t\tfreq: 2462.0\n\
                 \tLink 1 BSSID 02:00:00:00:00:04\n\t\tfreq: 5220.0\n";
-            assert_eq!(link_freqs(link), vec![2462, 5220]);
-            assert_eq!(pick(&link_freqs(link)), Some(5220));
-            assert_eq!(
-                link_freqs("Connected to aa (on wlan0)\n\tfreq: 5745\n"),
-                vec![5745]
-            );
-            assert!(link_freqs("Not connected.\n").is_empty());
+            assert_eq!(link_links(link), vec![l(2462, 0), l(5220, 0)]);
+            assert_eq!(pick(&link_links(link)), Some(5220));
+            assert!(link_links("Not connected.\n").is_empty());
         }
     }
 }
@@ -2763,7 +2800,7 @@ mod device {
             // MLO: one channel line per link, or none at all (see `stainfo`). Without a
             // channel line, `share` used to wait out ON_LIMIT_US and report "no association"
             // on a station that was associated.
-            if let Some(mhz) = crate::stainfo::pick(&crate::stainfo::info_freqs(&text)) {
+            if let Some(mhz) = crate::stainfo::pick(&crate::stainfo::info_links(&text)) {
                 return Some(mhz);
             }
             if !crate::stainfo::associated_without_channel(&text) {
@@ -2776,7 +2813,7 @@ mod device {
             if !link.status.success() {
                 return None;
             }
-            crate::stainfo::pick(&crate::stainfo::link_freqs(&String::from_utf8_lossy(
+            crate::stainfo::pick(&crate::stainfo::link_links(&String::from_utf8_lossy(
                 &link.stdout,
             )))
         }

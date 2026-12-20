@@ -362,7 +362,7 @@ public final class Diagnostics {
                 return "ON (未连接)";
             }
             int freq = info.getFrequency();
-            String band = freq >= 5955 ? "6GHz" : (freq >= 5000 ? "5GHz" : "2.4GHz");
+            String band = freq >= 5935 ? "6GHz" : (freq >= 5000 ? "5GHz" : "2.4GHz");
             String std = wifiStandardName(info.getWifiStandard());
             int linkMbps = info.getLinkSpeed();
             String mlo = "";
