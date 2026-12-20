@@ -2442,14 +2442,14 @@ phy_channels() {
         }'
 }
 
-# Sets TAP_CC (the country for `wonder-ven feed`, or empty) and TAP_CC_WHY (why empty). A
-# country set with `country set` in this boot comes first: the framework may not have pushed
-# it to the driver yet (Wi-Fi off, or the HAL stopped on the cold path), and a tap that cached
-# the driver's old one would put that back at its stop.
+# Sets TAP_CC (the country for `wonder-ven feed`, or empty) and TAP_CC_WHY (why empty). Only
+# the driver's own current country: a code the framework has not pushed to the driver yet
+# (Wi-Fi off when it was set) was never checked against 5745, and the tap must not be the one
+# to push it.
 tap_country() {
     TAP_CC=
     TAP_CC_WHY=
-    _tc=$(our_country) || _tc=$(driver_country)
+    _tc=$(driver_country)
     if [ -z "$_tc" ]; then
         TAP_CC_WHY="the driver names no country"
         return 1

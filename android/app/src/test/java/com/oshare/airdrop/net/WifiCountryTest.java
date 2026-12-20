@@ -68,6 +68,26 @@ public class WifiCountryTest {
         assertEquals("system", s.source);
     }
 
+    /** A code the driver does not have yet, or one that disables 5745, is not "in effect": apply again. */
+    @Test
+    public void onlyACodeTheDriverHasAndAirDropCanUseHolds() {
+        String boot = "4f1c";
+        assertTrue(st("effective=US framework=US driver=US source=ours ours=US awdl_5745=ok step=applied")
+                .holds("US", boot));
+        // Framework-only at set time (Wi-Fi off): checked again when Wi-Fi comes on.
+        assertFalse(st("effective=CN framework=JP driver=CN source=ours ours=JP awdl_5745=ok step=framework-only")
+                .holds("JP", boot));
+        // The driver has it, and it disables AirDrop's channel: apply again, which undoes it.
+        assertFalse(st("effective=JP framework=JP driver=JP source=ours ours=JP awdl_5745=disabled step=diag")
+                .holds("JP", boot));
+        // The script undid it (rc 31): the choice goes back to the system's code, so no re-apply
+        // sets it again; other answers keep the choice.
+        assertEquals("", WifiCountry.choiceAfter("JP", 31));
+        assertEquals("US", WifiCountry.choiceAfter("US", 0));
+        assertEquals("US", WifiCountry.choiceAfter("US", 30));
+        assertEquals("US", WifiCountry.choiceAfter("US", 23));
+    }
+
     @Test
     public void theWordsSayWhat6GhzReallyIs() {
         assertEquals("Country US (set by this app); 59 6 GHz channels usable",

@@ -123,9 +123,15 @@ public final class WifiCountry {
             return f.containsKey("effective") ? new Status(f) : null;
         }
 
-        /** This boot's, and the code the app wants is in effect at the framework. */
+        /**
+         * This boot's, and the code the app wants is in effect all the way down: the framework and
+         * the driver have it, and AirDrop's 5745 MHz is not disabled under it. A code the framework
+         * took while Wi-Fi was off ({@code framework-only}) does not hold: it was never checked
+         * against 5745, and the next apply (when Wi-Fi comes on) does that check.
+         */
         boolean holds(String want, String currentBoot) {
-            return want != null && want.equals(ours) && want.equals(framework)
+            return want != null && want.equals(ours) && want.equals(framework) && want.equals(driver)
+                    && !"disabled".equals(awdl5745)
                     && !boot.isEmpty() && boot.equalsIgnoreCase(currentBoot);
         }
 
@@ -215,6 +221,18 @@ public final class WifiCountry {
         }
     }
 
+    /** The script's answer when the code disables AirDrop's 5745 MHz; it has undone the code. */
+    static final int REFUSED_AWDL_CHANNEL_RC = 31;
+
+    /**
+     * What the stored choice becomes after an apply answered {@code code}. A code that disables
+     * AirDrop's channel was undone by the script, so the choice goes back to following the system:
+     * kept, every later re-apply would set it again.
+     */
+    static String choiceAfter(String want, int code) {
+        return code == REFUSED_AWDL_CHANNEL_RC ? "" : want;
+    }
+
     private static int number(String word) {
         if (word == null) {
             return 0;
@@ -297,8 +315,16 @@ public final class WifiCountry {
         return apply(app, c);
     }
 
-    /** Runs {@code country set <c>} or (empty) {@code country clear} if nothing forbids it now. */
+    /**
+     * Runs {@code country set <c>} or (empty) {@code country clear} if nothing forbids it now.
+     * {@code tell}: say a refusal of the code in a toast (a re-apply in the background; the page
+     * says it itself).
+     */
     static Outcome apply(Context app, String c) {
+        return apply(app, c, false);
+    }
+
+    static Outcome apply(Context app, String c, boolean tell) {
         String no = refusal(SendSession.busy() || Listener.transferring(), DriverSetup.busy());
         if (no != null) {
             return new Outcome(-1, no, read(app));
@@ -311,11 +337,51 @@ public final class WifiCountry {
             if (c.isEmpty() && r.code() == 0) {
                 prefs(app).edit().putBoolean(KEY_CLEAR_OWED, false).apply();
             }
+            if (!c.isEmpty() && choiceAfter(c, r.code()).isEmpty()) {
+                // Undone by the script: follow the system again, and say why.
+                prefs(app).edit().putString(KEY_CODE, "").putBoolean(KEY_CLEAR_OWED, false).apply();
+                Log.w(TAG, "country| " + c + " disables AirDrop's channel; back to the system's code");
+                Status s = read(app);
+                if (tell && s != null) {
+                    toast(app, s.sentence(c));
+                }
+            }
             Log.i(TAG, "country| " + (c.isEmpty() ? "clear" : "set " + c) + " rc=" + r.code());
             String no2 = r.code() == DriverSetup.STACK_BUSY_RC ? refusal(false, true) : null;
             return new Outcome(r.code(), no2, read(app));
         } finally {
             APPLYING.set(false);
+        }
+    }
+
+    private static void toast(Context app, String text) {
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                android.widget.Toast.makeText(app, text, android.widget.Toast.LENGTH_LONG).show());
+    }
+
+    /**
+     * Wi-Fi coming on is when the framework pushes a code it took while Wi-Fi was off to the
+     * driver; the re-apply then checks it against 5745 (and undoes it if it disables it). Once,
+     * from {@link com.oshare.airdrop.App#onCreate}; nothing happens while following the system.
+     */
+    public static void install(Context context) {
+        Context app = context.getApplicationContext();
+        android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(Context ctx, android.content.Intent intent) {
+                int st = intent == null ? -1 : intent.getIntExtra(
+                        android.net.wifi.WifiManager.EXTRA_WIFI_STATE, -1);
+                if (st == android.net.wifi.WifiManager.WIFI_STATE_ENABLED && !chosen(app).isEmpty()) {
+                    reapplySoon(app, "wifi on");
+                }
+            }
+        };
+        android.content.IntentFilter filter = new android.content.IntentFilter(
+                android.net.wifi.WifiManager.WIFI_STATE_CHANGED_ACTION);
+        try {
+            app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+        } catch (RuntimeException fallback) {
+            app.registerReceiver(receiver, filter);
         }
     }
 
@@ -359,7 +425,7 @@ public final class WifiCountry {
                     return;
                 }
                 Log.i(TAG, "country| re-applying " + (now.isEmpty() ? "clear" : now) + " (" + why + ")");
-                apply(app, now);
+                apply(app, now, true);
             } catch (InterruptedException stop) {
                 Thread.currentThread().interrupt();
             } catch (Throwable failed) {

@@ -684,14 +684,12 @@ public class AwdlStackScriptTest {
         assertTrue(st, st.startsWith("country effective=US framework=US driver=US source=ours ours=US"
                 + " six_ghz=2 six_ghz_noir=1 six_ghz_listed=3 awdl_5745=ok step=applied boot=boot at="));
         assertEquals("boot-0 US", read(new File(base, "state/country-forced")).trim());
-        // The tap follows the code asked for this boot, before the driver's.
-        write(new File(root, "drv"), "CN\n", false);
+        // The tap follows the driver alone: a code the driver does not have yet is not pushed by it.
         assertEquals("rc=0 cc=US", sh(env + "tap_country; echo \"rc=$? cc=$TAP_CC\""));
-        // Another boot: the framework forgot it, and so does the script.
-        write(new File(root, "boot_id"), "boot-1\n", false);
+        write(new File(root, "drv"), "CN\n", false);
         assertEquals("rc=0 cc=CN", sh(env + "tap_country; echo \"rc=$? cc=$TAP_CC\""));
+        write(new File(root, "drv"), "US\n", false);
         // Clear: the framework's own code again, ours gone.
-        write(new File(root, "boot_id"), "boot-0\n", false);
         out = sh(env + "cmd_country country clear; echo \"rc=$?\"");
         assertTrue(out, out.endsWith("rc=0") && out.contains("COUNTRY_CLEARED"));
         assertFalse(new File(base, "state/country-forced").exists());
@@ -720,6 +718,22 @@ public class AwdlStackScriptTest {
         assertTrue(out, out.endsWith("rc=0") && out.contains("COUNTRY_PENDING the framework has US; the driver still says CN"));
         assertTrue(countryState(), countryState().contains("effective=CN framework=US driver=CN source=ours ours=US"));
         assertTrue(countryState(), countryState().contains("step=framework-only"));
+        // The tap does not push the unchecked code: it has the driver's CN.
+        assertEquals("rc=0 cc=CN", sh(env + "tap_country; echo \"rc=$? cc=$TAP_CC\""));
+        tearDown();
+        setUp();
+        // Framework-only at set time, then Wi-Fi comes on and the driver takes a code that
+        // disables 5745: the app's next apply (the same `set`) finds it and undoes it.
+        env = countryPhone(false);
+        out = sh(env + "cmd_country country set JP; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("COUNTRY_PENDING the framework has JP"));
+        write(new File(root, "wifi-on"), "1\n", false);
+        write(new File(root, "drv"), "JP\n", false);
+        out = sh(env + "cmd_country country set JP; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=31") && out.contains("COUNTRY_REFUSED JP disables 5745 MHz"));
+        assertEquals("CN", read(new File(root, "fw")).trim());
+        assertFalse(new File(base, "state/country-forced").exists());
+        assertTrue(countryState(), countryState().contains("step=refused-awdl-channel"));
         tearDown();
         setUp();
         // The framework refuses: its words, rc 30, nothing recorded as ours.

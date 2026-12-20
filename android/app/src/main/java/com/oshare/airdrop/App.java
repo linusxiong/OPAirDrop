@@ -59,6 +59,7 @@ public final class App extends Application {
         // The Wi-Fi country code the person chose (WifiCountry): the framework forgets it at a
         // reboot, so the first start after one puts it back. Nothing when it follows the system.
         com.oshare.airdrop.net.WifiCountry.reapplySoon(this, "app start");
+        com.oshare.airdrop.net.WifiCountry.install(this);
         // 不传页面：这里没有页面，也不该碰任何一个页面正在用的观察者。
         ReceiveService.follow(this);
         // 连 LSPosed 框架的服务（异步绑定）：首页环境板块的「LSPosed 框架」行读它的
