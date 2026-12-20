@@ -1304,7 +1304,7 @@ public class AwdlStackScriptTest {
             }
         }
         assertEquals("[link_teardown, wonder_down_checked]", deleting.toString());
-        assertEquals("[load_stack, restore_drivers]", unloading.toString());
+        assertEquals("[load_stack, load_wonder, restore_drivers]", unloading.toString());
         for (String f : unloading) {
             String first = bodies.get(f).trim().split("\n")[0];
             assertTrue(f + ": " + first, first.startsWith("stop_failure_refuses"));
@@ -1353,16 +1353,85 @@ public class AwdlStackScriptTest {
         write(new File(root, "dmesg"), "[    1.0][T1] wlan: other\n", false);
         out = sh(ask);
         assertTrue(out, out.contains("fatal=0 why=\n") && out.endsWith("detail=the driver swap failed at rc=16"));
-        // The loop: a cause no retry fixes ends it before the sleep, and every retry line names the cause.
-        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
-        int loop = script.indexOf("        wonder_probe_reason \"$_wp_t0\"\n        if [ \"$WONDER_PROBE_FATAL\" = 1 ]; then\n"
-                + "            say \"WONDER_PROBE_FAILED $WONDER_PROBE_WHY; no retry can fix this, not retrying\"\n"
-                + "            return 16");
-        assertTrue(loop > 0);
-        assertTrue(script.indexOf("defrag_memory\n        sleep \"$delay\"", loop) > loop);
-        assertTrue(script.contains("say \"wonder registered no wiphy (${WONDER_PROBE_WHY:-no reason in the kernel log};"
-                + " mem=$(mem_avail_kb)k max_order=$(mem_max_order)); retry $n in ${delay}s\""));
-        assertTrue(script.contains("boot_receipt \"$rc\" driver-swap \"$(swap_failure_detail \"$rc\" \"$_dm_t0\")\""));
+    }
+
+    /**
+     * load_wonder, driven: each insmod's probe prints its lines after the last one (the fake
+     * kernel log); {@code probe} is what it prints, {@code okAt} the try that registers (0: none).
+     */
+    private String loadWonder(String probe, int okAt, String extra) throws Exception {
+        File k = new File(root, "klog");
+        write(k, "[    1.000000][T1] boot\n", false);
+        String env = "dmesg() { cat '" + k + "'; }; n_ins=0; "
+                + "insmod_safe() { n_ins=$((n_ins + 1)); echo \"insmod $*\" >> '" + fake + "/ld'; "
+                + " printf '[ %d.000000][T1] %s\\n' $((n_ins * 10)) \"$PROBE\" >> '" + k + "'; return 0; }; "
+                + "find_wonder_phy() { [ \"$n_ins\" = \"$OK_AT\" ]; }; rmmod() { :; }; defrag_memory() { :; }; "
+                + "sleep() { echo \"sleep $1\" >> '" + fake + "/ld'; }; mem_avail_kb() { echo 3371884; }; mem_max_order() { echo 8; }; "
+                + "KO_WONDER=wonder.canoe.ko; ";
+        String out = sh(env + "PROBE='" + probe + "'; OK_AT=" + okAt + "; " + extra + " load_wonder; echo \"rc=$?\"");
+        File ld = new File(fake, "ld");
+        String calls = ld.isFile() ? read(ld) : "";
+        ld.delete();
+        return out + "\n--calls--\n" + calls;
+    }
+
+    @Test
+    public void theWonderLoopStopsAtACauseNoRetryFixes() throws Exception {
+        // Report A: no rate control algorithm. One try, no sleep, rc 16, the cause said.
+        String r = loadWonder("ieee80211 wonder: Failed to select rate control algorithm", 0, "");
+        assertTrue(r, r.contains("WONDER_PROBE_FAILED wonder_probe: mac80211 has no rate control algorithm for it"));
+        assertTrue(r, r.contains("rc=16"));
+        assertEquals(r, 1, r.split("insmod ", -1).length - 1);
+        assertFalse(r, r.contains("sleep "));
+        // Out of memory: retried with the backoff, every retry line says why, six tries in all.
+        r = loadWonder("[wonder][mac80211] Failed to register mac80211 hardware. Ret: -12", 0, "");
+        assertTrue(r, r.contains("rc=16") && r.contains("wonder registered no wiphy (wonder_probe: out of memory"
+                + " (Ret: -12); mem=3371884k max_order=8); retry 1 in 3s"));
+        assertEquals(r, 6, r.split("insmod ", -1).length - 1);
+        StringBuilder sleeps = new StringBuilder();
+        for (String line : r.split("\n")) {
+            if (line.startsWith("sleep ")) {
+                sleeps.append(line.substring(6)).append(' ');
+            }
+        }
+        assertEquals("3 5 7 9 11 ", sleeps.toString());
+        // A probe that registers on its third try: rc 0.
+        r = loadWonder("[wonder][mac80211] Failed to register mac80211 hardware. Ret: -12", 3, "");
+        assertTrue(r, r.contains("rc=0"));
+        assertEquals(r, 3, r.split("insmod ", -1).length - 1);
+        // rate_control is passed only when the debug variable asks for it.
+        assertTrue(r, r.contains("insmod " + base + "/wonder.canoe.ko physical_name=wondertap0 virtual_name=wonder0\n"));
+        r = loadWonder("x", 1, "WONDER_RATE_CONTROL=driver;");
+        assertTrue(r, r.contains("virtual_name=wonder0 rate_control=driver\n"));
+    }
+
+    /** A swap that fails at the probe for good: the receipt carries the cause as the kernel's refusal. */
+    @Test
+    public void theReceiptCarriesTheProbesCause() throws Exception {
+        String env = "app_dir() { echo '" + root + "/app'; }; app_uid() { :; }; "
+                + "start_guard() { :; }; stop_guard() { :; }; freezer_off() { :; }; freezer_restore() { :; };"
+                + " stop_daemon() { :; }; check_conflicting_modules() { return 0; }; our_wonder_loaded() { return 1; };"
+                + " loaded() { return 1; }; boot_autoload() { return 1; }; preflight_check() { return 0; };"
+                + " wifi_state() { echo 0; }; wifi_stack_set() { :; }; wifi_wait() { return 0; }; svc() { :; };"
+                + " module_refusal() { :; }; dump_driver_diag() { :; }; restore_drivers() { :; }; dmesg_now() { echo 1.0; };"
+                + " load_stack() { WONDER_PROBE_WHY='wonder_probe: mac80211 has no rate control algorithm for it"
+                + " (Failed to select rate control algorithm, Ret: -2)'; WONDER_PROBE_FATAL=1; return 16; }; ";
+        dir(root, "app");
+        String out = sh(env + "cmd_boot boot Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=16"));
+        String receipt = read(new File(base, "state/stack-state")).trim();
+        assertTrue(receipt, receipt.contains("rc=16 stage=driver-swap detail=the driver swap failed at rc=16;"
+                + " kernel: wonder_probe: mac80211 has no rate control algorithm for it"));
+    }
+
+    /** The fixed wonder says which rate control it uses; the driver diagnostics carry it. */
+    @Test
+    public void theDriverDiagnosticsSayWhichRateControlWonderUses() throws Exception {
+        String env = "export SYS_MODULE='" + root + "/sysmodule'; dmesg() { :; }; ";
+        assertTrue(sh(env + "dump_driver_diag").contains("DIAG_WONDER rate_control=unknown"));
+        write(new File(dir(dir(dir(root, "sysmodule"), "wonder"), "parameters"), "rate_control"), "driver\n", false);
+        assertTrue(sh(env + "dump_driver_diag").contains("DIAG_WONDER rate_control=driver"));
+        assertEquals("rate_control=driver", sh(env + "wonder_rate_control_line"));
     }
 
     // ------------------------------------------------------------------ wakes that keep failing
@@ -1404,13 +1473,50 @@ public class AwdlStackScriptTest {
         assertTrue(read(slip), read(slip).contains("rc=-114") && !read(slip).contains("rc=-16"));
         sh(env + "clear_wake_failure");
         assertFalse(slip.exists());
-        // Both wake entries note a link_up failure and clear on success.
-        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
-        assertTrue(script.contains("say \"WAKE_IFACE_FAILED link_up ($LINK_UP_ERR)\"\n"
-                + "        note_wake_failure \"$_wk_u0\" wake-iface \"$LINK_UP_ERR\""));
-        assertTrue(script.contains("say \"WAKE_FAILED link_up (${LINK_UP_ERR:-unknown})\"\n"
-                + "        note_wake_failure \"$_wk_u0\" wake \"${LINK_UP_ERR:-unknown}\""));
-        assertTrue(script.contains("    clear_wake_failure\n    say 'STACK_WAKE_IFACE ok'"));
+    }
+
+    /**
+     * Both wake entries, driven: a link_up failure names the fixed driver's init stage and keeps
+     * the attempt's lines (OPAIRSHAREINIT, OPAIRSHARECOUNTRY included); a wake that works clears them.
+     */
+    @Test
+    public void aFailedWakeNamesTheDriversStageAndAWorkingOneClears() throws Exception {
+        String env = liveLink(false, "", 0, 0)
+                + "find_wonder_phy() { echo wonder; }; stop_daemon() { :; }; start_daemon() { DAEMON_PID=1; DAEMON_TUN=up; };"
+                + " ensure_tun_route() { :; }; boot_receipt() { :; }; listening() { return 1; }; ctl_daemon() { return 1; };"
+                + " link_up() { if [ -f '" + root + "/link-ok' ]; then return 0; fi;"
+                + " LINK_UP_ERR='RTNETLINK answers: Operation already in progress'; return 1; }; ";
+        File slip = new File(root, "app/wake-fail-first");
+        write(new File(root, "dmesg"), "[  100.000000][T1] wlan: before\n"
+                + "[  200.100000][T5] OPAIRSHARECOUNTRY: tap cc=US curr=US kept\n"
+                + "[  200.200000][T5] OPAIRSHAREINIT: vdev=2 stage=rx_setup rc=-16\n"
+                + "[  200.300000][T5] OPAIRSHAREINIT: vdev=2 stage=rx_auto rc=-114\n", false);
+        String out = sh(env + "cmd_wake_iface; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=1"));
+        assertTrue(out, out.contains("WAKE_IFACE_FAILED link_up (RTNETLINK answers: Operation already in progress;"
+                + " stage=rx_auto rc=-114)"));
+        String first = read(slip);
+        assertTrue(first, first.contains("entry=wake-iface\nreason=RTNETLINK answers: Operation already in progress;"
+                + " stage=rx_auto rc=-114\n"));
+        assertTrue(first, first.contains("OPAIRSHARECOUNTRY: tap cc=US") && first.contains("stage=rx_setup rc=-16"));
+        // The su path says it the same way, and the slip keeps the first.
+        out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=1") && out.contains("WAKE_FAILED link_up (RTNETLINK answers: Operation already"
+                + " in progress; stage=rx_auto rc=-114)"));
+        assertEquals(first, read(slip));
+        // No stage line: the error alone.
+        write(new File(root, "dmesg"), "[  300.000000][T5] [wonder][mac80211] Failed to initialize wondertap0, error: -114\n", false);
+        out = sh(env + "cmd_wake_iface");
+        assertTrue(out, out.contains("WAKE_IFACE_FAILED link_up (RTNETLINK answers: Operation already in progress)"));
+        // A working wake through either entry clears it.
+        write(new File(root, "link-ok"), "", false);
+        assertTrue(sh(env + "cmd_wake_iface").contains("STACK_WAKE_IFACE ok"));
+        assertFalse(slip.exists());
+        sh(env + "rm -f '" + root + "/link-ok'; cmd_wake_iface >/dev/null");
+        assertTrue(slip.exists());
+        write(new File(root, "link-ok"), "", false);
+        assertTrue(sh(env + "cmd_wake wake Air").contains("STACK_AWAKE"));
+        assertFalse(slip.exists());
     }
 
     /** The app's restart: refused, with nothing changed, without a stack of this boot or under the crash guard. */

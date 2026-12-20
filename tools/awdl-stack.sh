@@ -362,8 +362,8 @@ PCI=$SYS_NET
 #
 #   canoe and the op15-* packs (SM8850, kernel 6.12-android16): the factory image
 #         already ships Google's Wonder stack -- `wonder.ko` is loaded at boot, cnss2
-#         creates the provider device from DT and mac80211 has minstrel. Only qca and
-#         wonder are swapped, and the factory `wonder` has to leave first (it owns the
+#         creates the provider device from DT. (Not every build's mac80211 has a rate
+#         control wonder can use: see load_stack.) Only qca and wonder are swapped, and the factory `wonder` has to leave first (it owns the
 #         `wonder` wiphy and binds to the same provider): `PACK_FACTORY_WONDER=replace`.
 #
 # With no pack env at all (modules pushed by hand next to this script) the SM8750 file
@@ -2210,7 +2210,11 @@ load_stack() {
         passthru_pas_discovery_actions=1 \
         $TUNE_INSMOD $PACK_QCA_PARAMS \
         || return 12
-    # A pack without mac80211 (canoe) keeps the factory one: it already has minstrel_ht.
+    # A pack without mac80211 (canoe) keeps the factory one. Not every factory mac80211 has a
+    # rate control algorithm wonder can use: generation-5 builds up to 16.0.5 have none
+    # (report A: `Failed to select rate control algorithm`, see wonder_probe_reason). The fixed
+    # wonder falls back to its own then, and says which it uses in
+    # /sys/module/wonder/parameters/rate_control (`mac80211` or `driver`).
     if [ -n "$KO_MAC" ]; then
         rmmod mac80211 || return 13
         mark mac-swapped
@@ -2254,13 +2258,29 @@ load_stack() {
     # ends the loop at once, and every retry line and the receipt say what the cause was.
     defrag_memory
     stop_hal || say 'HAL would not stop; wonder.ko may fail to register'
+    load_wonder || return $?
+    WONDER_RC_LINE=$(wonder_rate_control_line)
+    say "DRIVER_SWAP_DONE $WONDER_RC_LINE"
+}
+
+# Debug only, never set by the app: `WONDER_RATE_CONTROL=driver` makes the fixed wonder use its
+# own rate control even where mac80211 has one, so that fallback can be tested on a phone whose
+# mac80211 has minstrel. Unset (the default), wonder is loaded exactly as before; an older wonder
+# without the parameter would refuse the insmod, so it is never passed by default.
+WONDER_RATE_CONTROL=${WONDER_RATE_CONTROL:-}
+
+# wonder.ko until it registers its wiphy (see load_stack): 0, or 15 (insmod refused), or 16.
+load_wonder() {
+    # It unloads a wonder that registered nothing: behind the same check as every unload.
+    stop_failure_refuses 'loading wonder' && return "$DRIVER_STOP_RC"
     n=0
     delay=3
     WONDER_PROBE_WHY=
     WONDER_PROBE_FATAL=0
     while :; do
         _wp_t0=$(dmesg_now)
-        insmod_safe "$BASE/$KO_WONDER" physical_name=wondertap0 virtual_name=wonder0 || return 15
+        insmod_safe "$BASE/$KO_WONDER" physical_name=wondertap0 virtual_name=wonder0 \
+            ${WONDER_RATE_CONTROL:+rate_control=$WONDER_RATE_CONTROL} || return 15
         find_wonder_phy >/dev/null && break
         rmmod wonder 2>/dev/null
         n=$((n + 1))
@@ -2278,7 +2298,13 @@ load_stack() {
         sleep "$delay"
         delay=$((delay + 2))
     done
-    say 'DRIVER_SWAP_DONE'
+    return 0
+}
+
+# Which rate control the loaded wonder uses (the fixed wonder's parameter), as one field.
+wonder_rate_control_line() {
+    _wrc=$(cat "$SYS_MODULE/wonder/parameters/rate_control" 2>/dev/null)
+    echo "rate_control=${_wrc:-unknown}"
 }
 
 # Why wonder_probe registered no wiphy, from the kernel's lines after stamp $1. Sets
@@ -3341,6 +3367,7 @@ dump_driver_diag() {
     [ -n "$vmods" ] && say "DIAG_VENDOR_MODS $vmods"
     mods="$(awk '$1 ~ /qca|wlan|mac80211|wonder|cnss/ {printf "%s(%s),",$1,$3}' /proc/modules 2>/dev/null | sed 's/,$//')"
     [ -n "$mods" ] && say "DIAG_LSMOD $mods"
+    say "DIAG_WONDER $(wonder_rate_control_line)"
     dmesg 2>/dev/null \
         | grep -iE 'qca_cld3|module|symbol|vermagic|passthru|wonder|cnss|disagrees|unknown parameter|invalid' \
         | tail -n 12 \
@@ -4985,12 +5012,7 @@ note_wake_failure() {
     [ -d "$_wf_dir" ] || return 0
     _wf=$_wf_dir/$WAKE_FAIL_FILE
     [ "$(sed -n '1s/^boot=//p' "$_wf" 2>/dev/null)" = "$(boot_short)" ] && return 0
-    _wf_now=$(dmesg_now)
-    _wf_t0=
-    if [ -n "$_wf_now" ]; then
-        _wf_t0=$(awk -v now="$_wf_now" -v el="$(( $(uptime_cs) - ${1:-0} + WAKE_DMESG_SLACK_CS ))" \
-            'BEGIN { if (el <= 0 || el > 6000) el = 6000; printf "%.6f", now - el / 100 }')
-    fi
+    _wf_t0=$(attempt_stamp "${1:-0}")
     {
         echo "boot=$(boot_short)"
         echo "entry=$2"
@@ -5008,6 +5030,23 @@ note_wake_failure() {
 
 clear_wake_failure() { rm -f "$(app_dir)/$WAKE_FAIL_FILE" 2>/dev/null; }
 
+# The kernel log stamp an attempt began at, from its /proc/uptime start $1 (see above).
+attempt_stamp() {
+    _as_now=$(dmesg_now)
+    [ -n "$_as_now" ] || return 0
+    awk -v now="$_as_now" -v el="$(( $(uptime_cs) - ${1:-0} + WAKE_DMESG_SLACK_CS ))" \
+        'BEGIN { if (el <= 0 || el > 6000) el = 6000; printf "%.6f", now - el / 100 }'
+}
+
+# What a failed wake says to the app: link_up's error ($2), and the stage the fixed driver
+# names in its last `OPAIRSHAREINIT: ... stage=<x> rc=<n>` line of the attempt that began at
+# /proc/uptime $1, when there is one -- the app's "same way twice" then tells stages apart.
+wake_failure_reason() {
+    _wr_st=$(kernel_lines_since "$(attempt_stamp "${1:-0}")" 'OPAIRSHAREINIT:' 200 \
+        | sed -n 's/.*OPAIRSHAREINIT:.*stage=\([^ ]*\) rc=\(-\{0,1\}[0-9][0-9]*\).*/stage=\1 rc=\2/p' | tail -n 1)
+    printf '%s%s' "${2:-unknown}" "${_wr_st:+; $_wr_st}"
+}
+
 # Lightweight interface-only resume invoked by `awdld` before it re-opens AF_PACKET/TUN.
 cmd_wake_iface() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
@@ -5024,8 +5063,9 @@ cmd_wake_iface() {
     if ! link_up; then
         FAST_WAKE=
         LINK_UP_MAX_TRIES=
-        say "WAKE_IFACE_FAILED link_up ($LINK_UP_ERR)"
-        note_wake_failure "$_wk_u0" wake-iface "$LINK_UP_ERR"
+        _wk_why=$(wake_failure_reason "$_wk_u0" "$LINK_UP_ERR")
+        say "WAKE_IFACE_FAILED link_up ($_wk_why)"
+        note_wake_failure "$_wk_u0" wake-iface "$_wk_why"
         return 1
     fi
     FAST_WAKE=
@@ -5113,8 +5153,9 @@ cmd_wake() {
                 return $?
                 ;;
         esac
-        say "WAKE_FAILED link_up (${LINK_UP_ERR:-unknown})"
-        note_wake_failure "$_wk_u0" wake "${LINK_UP_ERR:-unknown}"
+        _wk_why=$(wake_failure_reason "$_wk_u0" "${LINK_UP_ERR:-unknown}")
+        say "WAKE_FAILED link_up ($_wk_why)"
+        note_wake_failure "$_wk_u0" wake "$_wk_why"
         return 1
     fi
     FAST_WAKE=
