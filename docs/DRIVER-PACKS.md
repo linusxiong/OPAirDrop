@@ -48,6 +48,12 @@ kernel/packs/<id>/
 
 除 `canoe` 在一加 15T 上之外，所有组合都**没有实机验证**；它们的开机自动加载都要先手动装成功一次。
 
+**2026-12-20 的驱动（[`kernel/packs/fixes`](../kernel/packs/fixes/README.md) 的 0001-0010，未实机验证）。** 七个包的 qca 和 wonder 都换成了各自源码树打上这十个修复编出来的版本，provider 没变；补丁在各包 `source/fixes-*`，哈希在各包 README。导入的名字与 CRC 与上一版逐个相同，所以下面离线核对的选择与判定不变。行为上的差别：
+
+- 停不下来的停止、清理不了的启动都由驱动保留，可以重试（`opairshare_teardown_retry`），不再崩溃或在旧的上下文上再分配一个；脚本按失败的停止处理：本次开机标记，不删接口、不卸模块。
+- **35 个存档的第 5 代内核构建（一加 15、15T、真我 GT8 Pro 的 16.0.5.70x 及更早，清单在 fixes README 的 0006 一节）**：原厂 `mac80211.ko` 没有编进任何速率控制算法，之前的 wonder 在这些系统上注册失败（`Failed to select rate control algorithm`，`ieee80211_register_hw` -2）。现在 wonder 在 -ENOENT 时改用 `HAS_RATE_CONTROL` 重新注册（速率本来就由 qca 定）。它们选到的包（`op15-kmi5`，15T 为 `n6-kmi5`）因此应当能装上，**没有实机验证**：帧头 duration 由谁填、A-MSDU 上限固定在 4095 的影响都还要实测。wonder 的只读参数 `rate_control` 读出 `mac80211` 或 `driver`，脚本把它写进 `DRIVER_SWAP_DONE` 行和诊断；调试时 `WONDER_RATE_CONTROL=driver` 让有 minstrel 的手机也走这条路径。
+- tap 的开始和停止不再改手机已经允许 5745 的国家（以前每次都设成 CN，6 GHz 上的 STA 会被断开）；6 GHz 从 5935 MHz 算起。
+
 上游的 `sun`（SM8750）包把模块留在 `kernel/` 根目录（`payload_dir: "../.."`），APK 里的文件名不变，所以已装用户覆盖升级不受影响。
 
 ## `pack.json`

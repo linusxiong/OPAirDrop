@@ -23,7 +23,7 @@
 | # | 源码位置 | 现状逻辑 | 导致的实际故障 / 限制 |
 | --- | --- | --- | --- |
 | **B1** | `kernel/source/driver/wlan_policy_mgr_opairshare_sta_coexist.h:45-82` (`opairshare_sta_counterpart`) | 强校验 `mode ∈ {PM_STA_MODE, PM_PASSTHRU_MODE}` 且 `opposite == 1, own <= 1, !unexpected` | **一刀切封杀多接口**：遇到 `PM_SAP_MODE`（热点）、第 2 条 `PM_STA_MODE`（双 WLAN 加速）、Wi-Fi 7 MLO 双链路时全部判 `unexpected = true` 回退原厂表被拒绝。 |
-| **B2** | `kernel/source/driver/wlan_policy_mgr_opairshare_sta_coexist.h:96-128` (`policy_mgr_opairshare_sta_freq_allowed`) | 仅放行 `5745`、`2412–2484`、非 DFS 5G（`coex=3`）或全 5G（`coex=4`） | **完全漏掉 6 GHz（5955–7115 MHz）**；`coex=3` 默认拦截 5G DFS（ch 52–144）。 |
+| **B2** | `kernel/source/driver/wlan_policy_mgr_opairshare_sta_coexist.h:96-128` (`policy_mgr_opairshare_sta_freq_allowed`) | 仅放行 `5745`、`2412–2484`、非 DFS 5G（`coex=3`）或全 5G（`coex=4`） | **完全漏掉 6 GHz（5935–7115 MHz）**；`coex=3` 默认拦截 5G DFS（ch 52–144）。 |
 | **B3** | `wlan_policy_mgr_get_set_utils.c:10633-10651` + `wlan_policy_mgr_core.c:4360` (`policy_mgr_allow_new_home_channel`) + `tools/awdl-stack.sh:2440-2455` (`cmd_sleep`) | 1. 5G **ch 36 @ 160 MHz** 绑定 ch 36–64（跨 UNII-2A DFS 信道 52–64），`wlan_reg_get_5g_bonded_channel_state_for_pwrmode()` 判定 `is_dfs_ch = true`；<br>2. `cmd_sleep()` 只删了 `wonder0`，未彻底拆除 `opairsharerx0`（`QDF_MONITOR_MODE`）及清除 `opairshare_aux_flags_owned` | **解释了为何“AWDL 休眠仍连不上 5G ch 36 160 MHz”**：160 MHz 触发 DFS 并发/带宽审查，而休眠态残留的 `opairsharerx0` monitor 会话或未恢复的 SMM/160 MHz 硬件模式阻塞了 160 MHz 建链；活跃态则直接被 DFS+MCC 策略拒绝。 |
 | **B4** | `kernel/source/driver/wlan_policy_mgr_action.c:1140-1146` + `wlan_hdd_wondertap.c:209-251` | 仅对 `PM_PASSTHRU_5 + 2.4G` 显式下发 `PM_DBS` | 未对 **低 5G + ch149** 或 **6G + ch149** 显式请求 `PM_SBS` / `PM_DBS`，导致固件默认把 5G 非 149 STA 与 AWDL 挤在同一个 `mac0` 上跑 MCC 掉速。 |
 | **B5** | `kernel/source/driver/wlan_hdd_scan.c:518-541` | `PM_PASSTHRU_MODE` 在线时仅允许 `QDF_STA_MODE` 扫描且过滤掉非白名单信道 | 6 GHz 与 DFS 信道在扫描阶段即被裁掉，系统根本搜不到 6G/DFS 路由器；SAP/第二 STA 扫描直接返回 `-EINVAL`。 |
@@ -54,8 +54,14 @@
 | **B3** | 连接 5 GHz 非 149 非 DFS（ch 36–48 / 153–165，20/40/80 MHz）+ AWDL | 低 5G（ch 36–48）优先尝试 **SBS 双 MAC**；高 5G（ch 153–165）走 **5G MCC** | ✅ 已验证 5220 MHz 20MHz 可共存 | **Phase 2**：<br>1. `wlan_policy_mgr_action.c` 对 ch 36–48 + ch149 尝试触发 `PM_SBS`（若 FW 广告支持 `PASSTHRU` SBS 则直接零损耗双 MAC）；<br>2. 若 FW 仍落同 MAC MCC，发现期正常共存，高速传输期提供可选“按需独占/MCC 稳态”策略 | 发现正常；SBS 若通则满速，MCC 则中高速共存 |
 | **B4** | 连接 5 GHz **ch 36–48 160 MHz**（跨 UNII-2A DFS ch 52–64）+ AWDL | 160 MHz 覆盖 5170–5330 MHz，被内核判 `is_dfs_ch = true`，且需 160 MHz 硬件模式 | ✅ 休眠态已修复通过；活跃态已有用户实测可共存 | **Phase 0 + Phase 2**：<br>1. **Phase 0（休眠零干扰）**：彻底修复 `cmd_sleep()`，休眠时拆除 `opairsharerx0` 并释放 `PM_PASSTHRU_MODE`/`QDF_MONITOR_MODE` 全部状态，确保休眠态 160 MHz 100% 原生秒连；<br>2. **Phase 2（活跃共存）**：允许主信道为非 DFS 的 160 MHz AP 在 AWDL 活跃时通过 SBS 或动态降宽至 80 MHz（UNII-1 非 DFS）建链，绝不直接拒绝连接 | 休眠态原生 160 MHz 满血；活跃态不断网/可建链 |
 | **B5** | 连接 5 GHz 纯 DFS 信道（ch 52–144，20/40/80/160 MHz）+ AWDL | 含雷达检测限制，高通策略禁止单 MAC DFS MCC | 🟡 驱动已放开（待 DFS AP 实测） | **Phase 0 + Phase 2**：休眠态 100% 原生放行；活跃态若位于低 DFS（ch 52–64）且硬件支持 SBS 则走 SBS，否则在扫描/连接阶段放行并在高速传输期采用按需独占或提示 | 休眠态无影响；活跃态可连 Wi-Fi |
-| **B6** | 连接 **6 GHz Wi-Fi（Wi-Fi 6E / Wi-Fi 7，80/160/320 MHz）**+ AWDL | 6 GHz（5955–7115 MHz）与 5 GHz ch149（5745 MHz）在 WCN7851 上可走 **SBS / 异频双 MAC**（320 MHz 需检查是否占满双 MAC） | 🟡 驱动已放开 6G 扫描与白名单（待 6G AP 实测） | **Phase 2**：<br>1. `policy_mgr_opairshare_sta_freq_allowed()` 与 `wlan_policy_mgr_pcl.c` 放开 `WLAN_REG_IS_6GHZ_CHAN_FREQ(sta)`；<br>2. `wlan_hdd_scan.c` 放开 6G 信道扫描；<br>3. `wlan_policy_mgr_action.c` 引导 6G STA 与 ch149 PAS 分落不同 MAC（若 6G 320 MHz 需独占双 MAC，则休眠态满血 320 MHz，活跃期降 160/80 MHz SBS 并发） | 6G 80/160 MHz 真双 MAC 满速并发 |
+| **B6** | 连接 **6 GHz Wi-Fi（Wi-Fi 6E / Wi-Fi 7，80/160/320 MHz）**+ AWDL | 6 GHz（5935–7115 MHz）与 5 GHz ch149（5745 MHz）在 WCN7851 上可走 **SBS / 异频双 MAC**（320 MHz 需检查是否占满双 MAC） | 🟡 驱动已放开 6G 扫描与白名单；国家码见下「6 GHz 现状」（待 6G AP 实测） | **Phase 2**：<br>1. `policy_mgr_opairshare_sta_freq_allowed()` 与 `wlan_policy_mgr_pcl.c` 放开 `WLAN_REG_IS_6GHZ_CHAN_FREQ(sta)`；<br>2. `wlan_hdd_scan.c` 放开 6G 信道扫描；<br>3. `wlan_policy_mgr_action.c` 引导 6G STA 与 ch149 PAS 分落不同 MAC（若 6G 320 MHz 需独占双 MAC，则休眠态满血 320 MHz，活跃期降 160/80 MHz SBS 并发） | 6G 80/160 MHz 真双 MAC 满速并发 |
 | **B7** | 连接 **Wi-Fi 7 MLO（2.4G+5G / 5G+6G / 2.4G+6G 多链路）**+ AWDL | 1 个逻辑 STA 对应 **2 条 `PM_STA_MODE` 链路 vdev**，触发现役 `own > 1` 拒绝 | 🟡 驱动已合入 MLO 链路归并（待 MLO AP 实测） | **Phase 2**：<br>1. `opairshare_sta_counterpart()` 识别 `wlan_vdev_mlme_is_mlo_link_vdev(vdev)`，允许同一 MLO STA 的多条链路进入白名单判定；<br>2. 优先保留与 ch149 无冲突的链路（如 2.4G 或 6G 链路走 DBS/SBS，或 5G ch149 走 SCC）；若另一条链路为 5G 非 149/DFS，利用驱动已有 `policy_mgr_mlo_sta_set_link()` 在 AWDL 传输期临时停用冲突链路（单链路保活不断网），传完调用 `policy_mgr_clear_ml_links_settings_in_fw()` 恢复 MLO 双链路 | **Wi-Fi 7 MLO 不断网 + AWDL 满速**（体验最优） |
+
+### 6 GHz 现状（2026-12-20）
+
+- **频段边界**：6 GHz 从 5935 MHz（2 号信道，只有 20 MHz）算起，到 7115 MHz。驱动的 `opairshare_freq_is_6g()` 原来从 5955 算（[`kernel/packs/fixes`](../kernel/packs/fixes/README.md) 0007 改了），5935 上的 STA 在 AWDL 旁边会被拒。App（`StaBand`、`CoexArbiter`、诊断）、`awdld`（stainfo）和脚本（`pick_sta_link`）用同一条链路规则：5000–5924 MHz 且不是 5745 的链路与 AWDL 分时，优先算它；其次是 5745 上窄于 80 MHz 的；否则取第一条。三边的测试共用一张表。
+- **国家码**：能不能用 6 GHz 由手机 Wi-Fi 的国家决定，CN 没有 6 GHz。国行手机在国外可以在功能页手动选国家（`cmd wifi force-country-code`，默认关；只撤销我们自己设的，状态不是本次开机读到的就写「状态未知」）；设上之后 5745 被禁用的国家（例如 JP）会立即撤销并报错（rc 31）。tap 喂的是驱动自己当前的国家，而且只在这个国家下 5745 完全可用时才喂，否则不带国家（`wonder-ven` 的 CN），并说明原因；停止前若国家变了，先用一次 `iw reg get` 更新 tap 的缓存。旧驱动的 tap 每次开始和停止都把国家设成喂给它的那个；0007 起，已经允许 5745 的国家不再被改动，US 手机上的 6 GHz STA 不会因为 AWDL 被断开。
+- **没有实测的**：6 GHz AP + AWDL 同时工作（5745 与 6 GHz 是否分到两个 MAC 取决于固件给的 `sbs_lower_band_end_freq`，分不开就是分时）；MLO 的 5 GHz（非 149）+ 6 GHz 链路时 AWDL 启动可能被拒（-EPERM）；连接状态下扫描被收窄到当前信道、5745 和 2.4 GHz；320 MHz STA 与 80 MHz AWDL 的分时；手机所在国家不允许 5745 时，驱动仍临时设请求的国家（是否改为拒绝，未定）。
 
 ### C 类：个人热点（SAP）并发 + AWDL
 
@@ -119,12 +125,12 @@
 
 1. **重构并发策略核心（`wlan_policy_mgr_opairshare_sta_coexist.h`）**：
    - 新增精细化共存等级 `passthru_sta_coexist=5`（全频段智能模式，向后兼容旧 `0..4`）：
-     - **6 GHz 全面放开**：允许 `WLAN_REG_IS_6GHZ_CHAN_FREQ(freq)`（`5955–7115 MHz`）进入 PCL 白名单与 `wlan_hdd_scan.c` 扫描白名单；
+     - **6 GHz 全面放开**：允许 `WLAN_REG_IS_6GHZ_CHAN_FREQ(freq)`（`5935–7115 MHz`）进入 PCL 白名单与 `wlan_hdd_scan.c` 扫描白名单；
      - **5G 160 MHz（如 ch 36–48）与 DFS 分类处理**：
        - 在 `policy_mgr_is_concurrency_allowed()` 中识别 `PM_PASSTHRU_MODE` 共存场景：当 STA 主信道在 UNII-1（ch 36–48）但请求 160 MHz（跨 UNII-2A DFS）时，不再直接返回 `false` 导致连接彻底失败，而是优先检查 **SBS 能力**（低 5G vs 高 5G ch149 分落双 MAC）；若固件不支持 `PASSTHRU` 的 SBS，则允许 STA **自动降宽至 80 MHz（UNII-1 非 DFS）** 建立连接，确保不断网。
        - 纯 DFS 信道（ch 52–144）：扫描阶段放行；连接阶段优先 SBS，无法 SBS 时通过应用层按需让位/传输期独占策略协同。
 2. **解锁 SBS 硬件模式切换（`wlan_policy_mgr_action.c` & `wlan_hdd_wondertap.c`）**：
-   - 在 `wlan_policy_mgr_action.c:1140` 除现有的 `PM_PASSTHRU_5 + 2.4G -> PM_DBS` 外，新增对 `PM_PASSTHRU_5(5745) + 低5G(5180–5320)` 和 `PM_PASSTHRU_5(5745) + 6G(5955–7115)` 的 `policy_mgr_are_sbs_chan(psoc, sta_freq, 5745)` 判定，主动请求 `PM_SBS` / `PM_DBS`，并用实机 `OPAIRSHARECOEXHW` 日志验证固件是否将 `sta_mac` 与 `pas_mac` 分落至不同 MAC。
+   - 在 `wlan_policy_mgr_action.c:1140` 除现有的 `PM_PASSTHRU_5 + 2.4G -> PM_DBS` 外，新增对 `PM_PASSTHRU_5(5745) + 低5G(5180–5320)` 和 `PM_PASSTHRU_5(5745) + 6G(5935–7115)` 的 `policy_mgr_are_sbs_chan(psoc, sta_freq, 5745)` 判定，主动请求 `PM_SBS` / `PM_DBS`，并用实机 `OPAIRSHARECOEXHW` 日志验证固件是否将 `sta_mac` 与 `pas_mac` 分落至不同 MAC。
 3. **Wi-Fi 7 MLO（Multi-Link Operation）原生适配**：
    - 在 `opairshare_sta_counterpart()` 中遍历 `pm_conc_connection_list` 时，通过 `wlan_vdev_mlme_is_mlo_vdev(vdev)` / `wlan_vdev_mlme_is_mlo_link_vdev(vdev)` 将同一 MLO STA 的两条链路归并计为“1 个逻辑 STA”，不再因 `own > 1` 误拒。
    - **链路调度策略**：
