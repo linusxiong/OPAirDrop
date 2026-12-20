@@ -20,19 +20,30 @@ final class IwOutput {
                 && !infoOutput.contains("channel");
     }
 
-    /** Frequency from `iw dev <if> link`; 0 when not connected or unparsable. */
+    /**
+     * Frequency from `iw dev <if> link`; 0 when not connected or unparsable. With MLO it can name
+     * one `freq:` per link; the one that counts is {@link StaBand#pickLink}'s, not the first.
+     */
     static int linkFreq(String linkOutput) {
         if (linkOutput == null || !linkOutput.contains("Connected to")) {
             return 0;
         }
         Matcher m = LINK_FREQ.matcher(linkOutput);
-        if (!m.find()) {
+        java.util.List<Integer> found = new java.util.ArrayList<>();
+        while (m.find()) {
+            try {
+                found.add(Integer.parseInt(m.group(1)));
+            } catch (NumberFormatException ignored) {
+                // not a frequency
+            }
+        }
+        if (found.isEmpty()) {
             return 0;
         }
-        try {
-            return Integer.parseInt(m.group(1));
-        } catch (NumberFormatException ignored) {
-            return 0;
+        int[] mhz = new int[found.size()];
+        for (int i = 0; i < mhz.length; i++) {
+            mhz[i] = found.get(i);
         }
+        return mhz[StaBand.pickLink(mhz, null)];
     }
 }

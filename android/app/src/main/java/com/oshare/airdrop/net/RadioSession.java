@@ -425,6 +425,9 @@ public final class RadioSession {
         if (output == null || output.isEmpty()) {
             return null;
         }
+        // One `channel` line without MLO; one per link under `MLD with links` with it (报告 B:
+        // 2462 + 5220). Which link counts is StaBand.pickLink's rule, not the order iw prints.
+        java.util.List<int[]> links = new java.util.ArrayList<>();
         for (String line : output.split("\n")) {
             if (line.contains("channel")) {
                 Matcher fm = IW_FREQ_PATTERN.matcher(line);
@@ -436,12 +439,22 @@ public final class RadioSession {
                         if (wm.find()) {
                             width = Integer.parseInt(wm.group(1));
                         }
-                        return new StaRadio(mhz, width);
+                        links.add(new int[] {mhz, width});
                     } catch (NumberFormatException ignored) {
-                        break;
+                        // a malformed line names no link
                     }
                 }
             }
+        }
+        if (!links.isEmpty()) {
+            int[] mhz = new int[links.size()];
+            int[] width = new int[links.size()];
+            for (int i = 0; i < mhz.length; i++) {
+                mhz[i] = links.get(i)[0];
+                width[i] = links.get(i)[1];
+            }
+            int pick = StaBand.pickLink(mhz, width);
+            return new StaRadio(mhz[pick], width[pick]);
         }
         // Wi-Fi 7 MLO 关联（一加 15T 实测 2026-12-14）时 `iw dev wlan0 info` 只有 ssid、没有
         // channel 行；这不是「未关联」，交给调用方改读 `iw dev wlan0 link` 的 freq。

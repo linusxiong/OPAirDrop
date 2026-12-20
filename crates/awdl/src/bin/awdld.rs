@@ -824,6 +824,112 @@ mod ratectl {
     }
 }
 
+/// Where the station is, read from `iw` (pure, so a host test can check it).
+///
+/// Two shapes of `iw dev wlan0 info` exist on our phones while associated with Wi-Fi 7 MLO:
+/// no `channel` line at all (the 15T, 2026-12-14; `iw dev wlan0 link` still has `freq:`), or
+/// one `channel N (F MHz)` line per link under `MLD with links` (report B: 2462 and 5220).
+/// The one reported is the one that matters for coexistence, chosen as the app's
+/// `StaBand.pickLink` chooses it: a link that time-shares with AWDL on 5745 (5 GHz, not 5745)
+/// first, then one on 5745, else the first.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+mod stainfo {
+    /// Every link's frequency in `iw dev <if> info`, in the order printed.
+    pub fn info_freqs(text: &str) -> Vec<u16> {
+        text.lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("channel ")?;
+                // `44 (5220 MHz), width: ...` -> 5220
+                rest.split('(')
+                    .nth(1)?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect()
+    }
+
+    /// Associated (an `ssid` line) but no channel line: the case `iw dev <if> link` answers.
+    pub fn associated_without_channel(text: &str) -> bool {
+        text.lines().any(|l| l.trim_start().starts_with("ssid "))
+            && !text.lines().any(|l| l.trim_start().starts_with("channel "))
+    }
+
+    /// Every `freq:` of `iw dev <if> link` when it says `Connected to`.
+    pub fn link_freqs(text: &str) -> Vec<u16> {
+        if !text.contains("Connected to") {
+            return Vec::new();
+        }
+        text.lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("freq:")?.trim();
+                let whole = rest.split('.').next()?;
+                whole.parse().ok()
+            })
+            .collect()
+    }
+
+    fn time_shares(mhz: u16) -> bool {
+        (5000..5955).contains(&mhz) && mhz != 5745
+    }
+
+    /// The link to report, by the rule above.
+    pub fn pick(freqs: &[u16]) -> Option<u16> {
+        freqs
+            .iter()
+            .copied()
+            .find(|&f| time_shares(f))
+            .or_else(|| freqs.iter().copied().find(|&f| f == 5745))
+            .or_else(|| freqs.first().copied())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const REPORT_B: &str =
+            "Interface wlan0\n\tifindex 47\n\tssid X\n\ttype managed\n\twiphy 0\n\
+            \tMLD with links:\n\t - link ID  0 link addr 02:00:00:00:00:01\n\
+            \t   channel 11 (2462 MHz), width: 20 MHz, center1: 2462 MHz\n\
+            \t - link ID  1 link addr 02:00:00:00:00:02\n\
+            \t   channel 44 (5220 MHz), width: 160 MHz, center1: 5250 MHz\n";
+
+        #[test]
+        fn an_mlo_link_that_time_shares_is_the_one_reported() {
+            assert_eq!(info_freqs(REPORT_B), vec![2462, 5220]);
+            assert_eq!(pick(&info_freqs(REPORT_B)), Some(5220));
+            assert!(!associated_without_channel(REPORT_B));
+            // 6 GHz first, 149 second: 149 (it shares the channel; 6 GHz is not ours to judge).
+            assert_eq!(pick(&[6135, 5745]), Some(5745));
+            assert_eq!(pick(&[6135, 2412]), Some(6135));
+            assert_eq!(pick(&[]), None);
+            let one = "Interface wlan0\n\tssid X\n\tchannel 5 (5975 MHz), width: 160 MHz\n";
+            assert_eq!(pick(&info_freqs(one)), Some(5975));
+        }
+
+        #[test]
+        fn mlo_without_a_channel_line_is_read_from_link() {
+            let info = "Interface wlan0\n\tifindex 148\n\tssid X\n\ttype managed\n\twiphy 35\n";
+            assert!(associated_without_channel(info));
+            assert!(info_freqs(info).is_empty());
+            assert!(!associated_without_channel(
+                "Interface wlan0\n\ttype managed\n"
+            ));
+            let link = "Connected to 02:00:00:00:00:02 (on wlan0)\n\tSSID: X\n\
+                \tLink 0 BSSID 02:00:00:00:00:03\n\t\tfreq: 2462.0\n\
+                \tLink 1 BSSID 02:00:00:00:00:04\n\t\tfreq: 5220.0\n";
+            assert_eq!(link_freqs(link), vec![2462, 5220]);
+            assert_eq!(pick(&link_freqs(link)), Some(5220));
+            assert_eq!(
+                link_freqs("Connected to aa (on wlan0)\n\tfreq: 5745\n"),
+                vec![5745]
+            );
+            assert!(link_freqs("Not connected.\n").is_empty());
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod device {
     use std::io::{self, Write};
@@ -2654,17 +2760,25 @@ mod device {
                 return None;
             }
             let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let line = line.trim();
-                let rest = match line.strip_prefix("channel ") {
-                    Some(rest) => rest,
-                    None => continue,
-                };
-                // `44 (5220 MHz)` -> 5220
-                let inside = rest.split('(').nth(1)?;
-                return inside.split_whitespace().next()?.parse().ok();
+            // MLO: one channel line per link, or none at all (see `stainfo`). Without a
+            // channel line, `share` used to wait out ON_LIMIT_US and report "no association"
+            // on a station that was associated.
+            if let Some(mhz) = crate::stainfo::pick(&crate::stainfo::info_freqs(&text)) {
+                return Some(mhz);
             }
-            None
+            if !crate::stainfo::associated_without_channel(&text) {
+                return None;
+            }
+            let link = Command::new("/system/bin/iw")
+                .args(["dev", "wlan0", "link"])
+                .output()
+                .ok()?;
+            if !link.status.success() {
+                return None;
+            }
+            crate::stainfo::pick(&crate::stainfo::link_freqs(&String::from_utf8_lossy(
+                &link.stdout,
+            )))
         }
     }
 }

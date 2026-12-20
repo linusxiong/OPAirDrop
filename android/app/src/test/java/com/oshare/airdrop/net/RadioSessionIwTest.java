@@ -34,6 +34,51 @@ public class RadioSessionIwTest {
         assertEquals(5745, IwOutput.linkFreq("Connected to aa:bb:cc:dd:ee:ff (on wlan0)\n\tfreq: 5745.0\n"));
     }
 
+    /** iw's per-link lines under MLO (report B's two links: 2.4 GHz first, then ch44 160 MHz). */
+    private static String mloLinks(String... channelLines) {
+        StringBuilder sb = new StringBuilder("Interface wlan0\n\tifindex 47\n\tssid ExampleAP\n\ttype managed\n"
+                + "\twiphy 0\n\tMLD with links:\n");
+        int id = 0;
+        for (String c : channelLines) {
+            sb.append("\t - link ID  ").append(id++).append(" link addr 02:00:00:00:00:0").append(id).append('\n')
+                    .append("\t   ").append(c).append('\n');
+        }
+        return sb.append("\ttxpower 23.00 dBm\n").toString();
+    }
+
+    @Test
+    public void anMloLinkThatTimeSharesCountsWhateverItsPlace() {
+        String b = mloLinks("channel 11 (2462 MHz), width: 20 MHz, center1: 2462 MHz",
+                "channel 44 (5220 MHz), width: 160 MHz, center1: 5250 MHz");
+        RadioSession.StaRadio r = RadioSession.parseIwStaRadio(b);
+        assertEquals(5220, r.mhz);
+        assertEquals(160, r.widthMhz);
+        assertTrue(RadioSession.isConflicting5g(r.mhz, r.widthMhz));
+        // A 6 GHz link first, a conflicting 5 GHz one second.
+        r = RadioSession.parseIwStaRadio(mloLinks("channel 37 (6135 MHz), width: 320 MHz, center1: 6105 MHz",
+                "channel 36 (5180 MHz), width: 80 MHz, center1: 5210 MHz"));
+        assertEquals(5180, r.mhz);
+        // 6 GHz with 149 narrower than 80: the narrow 149 decides a transfer.
+        r = RadioSession.parseIwStaRadio(mloLinks("channel 37 (6135 MHz), width: 320 MHz, center1: 6105 MHz",
+                "channel 149 (5745 MHz), width: 40 MHz, center1: 5755 MHz"));
+        assertEquals(5745, r.mhz);
+        assertEquals(40, r.widthMhz);
+        // Nothing conflicting: the first link, as before.
+        r = RadioSession.parseIwStaRadio(mloLinks("channel 37 (6135 MHz), width: 320 MHz, center1: 6105 MHz",
+                "channel 1 (2412 MHz), width: 20 MHz, center1: 2412 MHz"));
+        assertEquals(6135, r.mhz);
+        assertFalse(RadioSession.isConflicting5g(r.mhz, r.widthMhz));
+        // A single 6 GHz association: not a conflict (untested on a 6 GHz AP, see StaBand).
+        r = RadioSession.parseIwStaRadio("Interface wlan0\n\tssid X\n\tchannel 5 (5975 MHz), width: 160 MHz\n");
+        assertEquals(5975, r.mhz);
+        assertFalse(RadioSession.isConflicting5g(r.mhz, r.widthMhz));
+        // iw dev link with one freq per link.
+        assertEquals(5220, IwOutput.linkFreq("Connected to 02:00:00:00:00:02 (on wlan0)\n\tSSID: X\n"
+                + "\tLink 0 BSSID 02:00:00:00:00:03\n\t\tfreq: 2462.0\n"
+                + "\tLink 1 BSSID 02:00:00:00:00:04\n\t\tfreq: 5220.0\n"));
+        assertEquals(6135, IwOutput.linkFreq("Connected to 02:00:00:00:00:02 (on wlan0)\n\tfreq: 6135.0\n"));
+    }
+
     @Test
     public void linkFreqZeroWhenNotConnected() {
         assertEquals(0, IwOutput.linkFreq("Not connected.\n"));

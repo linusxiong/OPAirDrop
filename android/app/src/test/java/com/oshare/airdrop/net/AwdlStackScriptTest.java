@@ -550,6 +550,33 @@ public class AwdlStackScriptTest {
         assertFalse(out, out.contains("keeping the live"));
     }
 
+    /** MLO: the link that time-shares with AWDL counts, wherever iw prints it. */
+    @Test
+    public void theStationIsTheLinkThatMatters() throws Exception {
+        File bin = dir(root, "bin");
+        write(new File(root, "info"), "Interface wlan0\n\tssid X\n\tMLD with links:\n"
+                + "\t - link ID  0 link addr 02:00:00:00:00:01\n\t   channel 11 (2462 MHz), width: 20 MHz\n"
+                + "\t - link ID  1 link addr 02:00:00:00:00:02\n\t   channel 44 (5220 MHz), width: 160 MHz\n", false);
+        write(new File(root, "link"), "Not connected.\n", false);
+        write(new File(bin, "iw"), "#!/bin/sh\ncase \"$3\" in info) cat '" + root + "/info' ;; link) cat '"
+                + root + "/link' ;; esac\n", true);
+        assertEquals("5220", sh("sta_freq"));
+        // 6 GHz and 149: 149.
+        write(new File(root, "info"), "Interface wlan0\n\tssid X\n\t   channel 37 (6135 MHz), width: 320 MHz\n"
+                + "\t   channel 149 (5745 MHz), width: 80 MHz\n", false);
+        assertEquals("5745 sta", sh("AWDL_FREQ=; pick_freq"));
+        // 6 GHz alone: said as it is.
+        write(new File(root, "info"), "Interface wlan0\n\tssid X\n\tchannel 5 (5975 MHz), width: 160 MHz\n", false);
+        assertEquals("5745 sta-on-5975", sh("AWDL_FREQ=; pick_freq"));
+        // No channel line (the 15T): `iw dev wlan0 link`, every link.
+        write(new File(root, "info"), "Interface wlan0\n\tssid X\n\ttype managed\n", false);
+        write(new File(root, "link"), "Connected to 02:00:00:00:00:02 (on wlan0)\n\tLink 0 BSSID x\n\t\tfreq: 2462.0\n"
+                + "\tLink 1 BSSID y\n\t\tfreq: 5180.0\n", false);
+        assertEquals("5180", sh("sta_freq"));
+        write(new File(root, "link"), "Not connected.\n", false);
+        assertEquals("rc=1", sh("sta_freq; echo \"rc=$?\""));
+    }
+
     /** A locked phone is not an uninstall (upstream 7fa8093). */
     @Test
     public void theGuardTellsALockedPhoneFromAnUninstall() throws Exception {

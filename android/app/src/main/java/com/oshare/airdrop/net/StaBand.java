@@ -33,6 +33,30 @@ final class StaBand {
     }
 
     /**
+     * MLO：STA 同时连着几条链路（报告 B：2462 + 5220），{@code iw} 按链路各给一个频率。该看哪一条：
+     * 会分时的那条优先，其次同在 149 却窄于 80 MHz 的，都没有就第一条。以前一律取第一条，2.4 GHz 或
+     * 6 GHz 排在前面时，同时存在的冲突 5 GHz 链路就被看漏了。{@code widthMhz} 可为 null（不知道）。
+     * 返回下标；没有频率时为 -1。
+     */
+    static int pickLink(int[] mhz, int[] widthMhz) {
+        if (mhz == null || mhz.length == 0) {
+            return -1;
+        }
+        for (int i = 0; i < mhz.length; i++) {
+            if (timeShares(mhz[i])) {
+                return i;
+            }
+        }
+        for (int i = 0; i < mhz.length; i++) {
+            int w = widthMhz != null && i < widthMhz.length ? widthMhz[i] : 0;
+            if (conflicting5g(mhz[i], w)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    /**
      * 不用 root 就能排除的情形：系统说 Wi-Fi 没开、没连上、或连在一个不分时的频率上，就不必为
      * 「空闲让路」去跑 {@code su iw}。系统读不出频率（{@code <= 0}）、或 MLO 有一条链路在 5 GHz
      * 时说不准，交给 root 读数去定。

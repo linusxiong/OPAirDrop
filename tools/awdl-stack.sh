@@ -2382,10 +2382,25 @@ iface_freq() {
 sta_freq() {
     # Wi-Fi 7 MLO (OnePlus 15T, 2026-12-14): `iw dev wlan0 info` carries no
     # `channel` line while associated; `iw dev wlan0 link` still prints `freq:`.
-    iface_freq wlan0 && return 0
-    mhz=$(iw dev wlan0 link 2>/dev/null | awk '/freq:/ {print int($2); exit}')
+    # Other builds print one `channel` line per link (report B: 2462 and 5220). The link
+    # that counts is pick_sta_link's, not the first one printed.
+    mhz=$(iw dev wlan0 info 2>/dev/null \
+        | sed -n 's/.*channel [0-9][0-9]* (\([0-9][0-9]*\) MHz).*/\1/p' | pick_sta_link)
+    [ -n "$mhz" ] || mhz=$(iw dev wlan0 link 2>/dev/null | awk '/freq:/ {print int($2)}' | pick_sta_link)
     [ -n "$mhz" ] && [ "$mhz" != 0 ] || return 1
     echo "$mhz"
+}
+
+# One frequency per line in, the link that matters out -- the app's StaBand.pickLink and the
+# daemon's stainfo::pick: one that time-shares with AWDL on 5745 (5 GHz, not 5745), else one
+# on 5745, else the first.
+pick_sta_link() {
+    awk '{ f[NR] = $1 + 0 }
+        END {
+            for (i = 1; i <= NR; i++) if (f[i] >= 5000 && f[i] < 5955 && f[i] != 5745) { print f[i]; exit }
+            for (i = 1; i <= NR; i++) if (f[i] == 5745) { print f[i]; exit }
+            if (NR > 0) print f[1]
+        }'
 }
 
 # Echo `<freq> <source>` for the link to use. The frequency is always the social
