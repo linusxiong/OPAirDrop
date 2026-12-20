@@ -1290,8 +1290,16 @@ public final class Listener {
             meter.close();
             // 暂存里的东西只有两种下场：搬进公共目录，或者被删掉。走到这里时两种都已经发生
             // 过了，剩下的是空目录和搬失败的那几份——留着它们只是让 app 的数据目录一直长大。
-            keepStaged(context, staged);
-            Publish.discard(staged);
+            // 每次接收一个独立目录（{@link Publish#stage}），所以调试留副本与清树放到后台做，
+            // 不挡「接收完成」卡片和前台服务的释放（upstream 674b720）。
+            final File stagedDir = staged;
+            final Context appContext = context == null ? null : context.getApplicationContext();
+            if (stagedDir != null) {
+                com.oshare.airdrop.AppExecutors.io().execute(() -> {
+                    keepStaged(appContext, stagedDir);
+                    Publish.discard(stagedDir);
+                });
+            }
             // 卡片那一侧要收尾，而且它还要从「还没结束的接收」那张表里退出去：一条握手失败的
             // 连接从来没对外说过话，但它在表里占着一个位置，不收回来的话这张表只增不减。
             //
@@ -1753,6 +1761,10 @@ public final class Listener {
                 return;
             }
             reported = true;
+            // /Discover 与 /Ask 本来就不带 totalbytes：只有 /Upload 缺它才值得把原文记下来。
+            if (!text.startsWith("POST /Upload")) {
+                return;
+            }
             Log.i(TAG, "请求头里没有 totalbytes，原文前 600 字节：\n"
                     + text.substring(0, Math.min(600, text.length())).replace("\r\n", " | "));
         }
