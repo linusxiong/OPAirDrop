@@ -606,6 +606,16 @@ pub fn map_of(frame: &[u8]) -> Option<[u8; SLOTS]> {
 /// bytes, the master's address and the two AW counters.
 const SYNC_SEQUENCE_AT: usize = 33;
 
+/// Whether a global operating class (IEEE 802.11 Annex E) is a 6 GHz one.
+///
+/// 6 GHz numbers its channels from 1 again, so the number alone collides with ours: 6 GHz
+/// channel 149 is 6695 MHz, not 5745. A peer whose access point is on 6 GHz announces that
+/// channel in the slots it spends there, and read by number those slots would look like
+/// ours. (Upstream cyan-lamp 3faef7d.)
+fn is_6ghz_opclass(opclass: u8) -> bool {
+    matches!(opclass, 131..=137)
+}
+
 /// Read one sequence structure: `(slots, encoding, duplicates, aws, fill)` then one
 /// `(channel, operating class)` pair per slot.
 ///
@@ -614,6 +624,9 @@ const SYNC_SEQUENCE_AT: usize = 33;
 /// are not pairs, and reading them as pairs yields a map of the right length with the
 /// wrong contents. That is worse than no map at all, because this map gates transmission:
 /// a wrong one silences the link in a way that looks like the peer vanished.
+///
+/// A slot on a 6 GHz channel reads as 0, "not here": the map only ever answers whether
+/// the peer is on our channel, and no channel of ours is a 6 GHz one.
 fn read_sequence(body: &[u8], at: usize) -> Option<[u8; SLOTS]> {
     let count = usize::from(*body.get(at)?) + 1;
     let encoding = *body.get(at + 1)?;
@@ -623,7 +636,9 @@ fn read_sequence(body: &[u8], at: usize) -> Option<[u8; SLOTS]> {
     let start = at + 6;
     let mut map = [0u8; SLOTS];
     for (slot, channel) in map.iter_mut().enumerate() {
-        *channel = *body.get(start + slot * 2)?;
+        let number = *body.get(start + slot * 2)?;
+        let opclass = *body.get(start + slot * 2 + 1)?;
+        *channel = if is_6ghz_opclass(opclass) { 0 } else { number };
     }
     Some(map)
 }
@@ -908,6 +923,39 @@ mod tests {
         let mut body = vec![15u8, 3, 0, 3, 0xff, 0xff];
         body.extend_from_slice(&[149u8; 32]);
         assert_eq!(read_sequence(&body, 0), Some([149u8; SLOTS]));
+    }
+
+    /// A peer on a 6 GHz access point announces 6 GHz channel 149 (6695 MHz) in the slots
+    /// it spends there. Those slots are not ours; the 5 GHz channel 149 slots are.
+    #[test]
+    fn six_ghz_channel_149_is_not_our_channel_149() {
+        let mut body = vec![15u8, 3, 0, 3, 0xff, 0xff];
+        for slot in 0..SLOTS {
+            if slot % 2 == 0 {
+                body.extend_from_slice(&[149, 128]); // 5 GHz, 80 MHz
+            } else {
+                body.extend_from_slice(&[149, 133]); // 6 GHz, 80 MHz
+            }
+        }
+        let got = read_sequence(&body, 0).expect("a valid sequence");
+        for (slot, &channel) in got.iter().enumerate() {
+            assert_eq!(channel, if slot % 2 == 0 { 149 } else { 0 }, "slot {slot}");
+        }
+        // Every 6 GHz class reads as away; the 2.4 and 5 GHz ones we send are kept.
+        for opclass in 131..=137u8 {
+            assert!(is_6ghz_opclass(opclass), "{opclass}");
+        }
+        for opclass in [0u8, 0x51, 0x80, 130, 138] {
+            assert!(!is_6ghz_opclass(opclass), "{opclass}");
+        }
+    }
+
+    /// What we announce reads back unchanged: none of our operating classes is a 6 GHz one.
+    #[test]
+    fn our_own_sequence_reads_back_unchanged() {
+        for channel in [0u8, 6, 44, 149] {
+            assert!(!is_6ghz_opclass(operating_class(channel)), "{channel}");
+        }
     }
 
     /// Remove one TLV from a frame, leaving the rest intact.
