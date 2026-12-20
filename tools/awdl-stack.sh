@@ -2420,7 +2420,12 @@ sta_phy() {
 # nothing when neither names a country (`00` is the world domain, not a country).
 driver_country() {
     _dc=$(sta_phy); _dc=${_dc#phy#}
-    iw reg get 2>/dev/null | awk -v phy="${_dc:-none}" '
+    reg_country "$_dc"
+}
+
+# The same from `iw reg get` alone, for a wiphy index already known ($1; empty: global only).
+reg_country() {
+    iw reg get 2>/dev/null | awk -v phy="${1:-none}" '
         /^global/ { blk = "global"; next }
         /^phy#/ { p = $1; sub(/^phy#/, "", p); blk = (p == phy) ? "ours" : "other"; next }
         /^country [A-Z0-9][A-Z0-9]:/ {
@@ -2430,9 +2435,11 @@ driver_country() {
         END { c = ours; if (c == "") c = glob; if (c ~ /^[A-Z][A-Z]$/) print c }'
 }
 
-# Every channel of the qca wiphy as `<MHz> ok|noir|disabled`, from `iw phy#N info`.
+# Every channel of the qca wiphy as `<MHz> ok|noir|disabled`, from `iw phy#N info` ($1, the
+# `phy#N` when already known).
 phy_channels() {
-    _pc=$(sta_phy) || return 1
+    _pc=${1:-}
+    [ -n "$_pc" ] || _pc=$(sta_phy) || return 1
     iw "$_pc" info 2>/dev/null | awk '
         /^[[:space:]]*\* [0-9.]+ MHz \[[0-9]+\]/ {
             f = $2 + 0; s = "ok"
@@ -2442,19 +2449,21 @@ phy_channels() {
         }'
 }
 
-# Sets TAP_CC (the country for `wonder-ven feed`, or empty) and TAP_CC_WHY (why empty). Only
-# the driver's own current country: a code the framework has not pushed to the driver yet
-# (Wi-Fi off when it was set) was never checked against 5745, and the tap must not be the one
-# to push it.
+# Sets TAP_CC (the country for `wonder-ven feed`, or empty), TAP_CC_WHY (why empty) and
+# TAP_PHY_IDX (the qca wiphy's index, for the stop's cheap re-read). Only the driver's own
+# current country: a code the framework has not pushed to the driver yet (Wi-Fi off when it
+# was set) was never checked against 5745, and the tap must not be the one to push it.
 tap_country() {
     TAP_CC=
     TAP_CC_WHY=
-    _tc=$(driver_country)
+    _tp=$(sta_phy) || _tp=
+    TAP_PHY_IDX=${_tp#phy#}
+    _tc=$(reg_country "$TAP_PHY_IDX")
     if [ -z "$_tc" ]; then
         TAP_CC_WHY="the driver names no country"
         return 1
     fi
-    if [ "$(phy_channels | awk '$1 == 5745 { print $2; exit }')" = disabled ]; then
+    if [ "$(phy_channels "$_tp" | awk '$1 == 5745 { print $2; exit }')" = disabled ]; then
         TAP_CC_WHY="$_tc disables 5745 MHz, the only channel the tap starts on"
         return 1
     fi
@@ -2462,14 +2471,30 @@ tap_country() {
     return 0
 }
 
+# What the tap was fed at its start, for its stop: `<boot> <CC|default> <wiphy index>`.
+TAP_CC_FILE=tap-country
+note_tap_country() {
+    printf '%s %s %s\n' "$(boot_short)" "${TAP_CC:-default}" "${TAP_PHY_IDX:-}" > "$STATE/$TAP_CC_FILE" 2>/dev/null || true
+}
+
 # Before the tap stops: its stop sets the driver to the country it cached at its start, which
-# may no longer be the phone's (a `country set` since, or the framework's country pushed after
-# a cold start). `wonder-ven reg` only updates that cache. Nothing without wonder-ven or wonder0.
+# may no longer be the driver's (a country the framework pushed since -- after a cold start,
+# or a `country set`). `wonder-ven reg` only updates that cache. Every sleep stops the tap, so
+# the usual case costs one `iw reg get`: the driver's country is still what the tap was fed,
+# and nothing else runs. Its time is part of the stop's pre_ms. Nothing without wonder-ven or
+# wonder0, or when the driver names no country.
 tap_country_refresh() {
     [ -x "$BASE/wonder-ven" ] && [ -e "$PCI/$AWDL_IF" ] || return 0
-    tap_country || return 0
-    "$BASE/wonder-ven" "$AWDL_IF" reg "$TAP_CC" >/dev/null 2>&1 \
-        && say "tap_country=$TAP_CC kept for the stop"
+    _tr_boot= _tr_fed= _tr_phy=
+    [ -r "$STATE/$TAP_CC_FILE" ] && read -r _tr_boot _tr_fed _tr_phy < "$STATE/$TAP_CC_FILE" 2>/dev/null
+    [ "$_tr_boot" = "$(boot_short)" ] || { _tr_fed=; _tr_phy=; }
+    if [ -n "$_tr_phy" ]; then _tr_now=$(reg_country "$_tr_phy"); else _tr_now=$(driver_country); fi
+    [ -n "$_tr_now" ] || return 0
+    [ "$_tr_now" = "$_tr_fed" ] && return 0
+    "$BASE/wonder-ven" "$AWDL_IF" reg "$_tr_now" >/dev/null 2>&1 || return 0
+    TAP_CC=$_tr_now TAP_PHY_IDX=$_tr_phy
+    note_tap_country
+    say "tap_country=$_tr_now kept for the stop (fed ${_tr_fed:-?} at the start)"
 }
 
 # ---------------------------------------------------------------------------
@@ -3026,7 +3051,9 @@ link_up() {
         say "tap_country=default ($TAP_CC_WHY; wonder-ven's built-in one, as before)"
     fi
     # shellcheck disable=SC2086  # an empty TAP_CC is no argument, and that is the point
-    if ! "$BASE/wonder-ven" "$AWDL_IF" feed "$freq" "$AWDL_BSSID" $TAP_CC; then
+    if "$BASE/wonder-ven" "$AWDL_IF" feed "$freq" "$AWDL_BSSID" $TAP_CC; then
+        note_tap_country
+    else
         # A vif that was up is down and retuned but may still be holding the
         # radio; a vif that never existed never has this problem. One retry
         # from scratch, because the difference between the two states is not
@@ -3049,6 +3076,7 @@ link_up() {
             say 'wonder-ven feed failed; wondertap0 will not come up'
             return 1
         }
+        note_tap_country
     fi
 
     # Wide profile, off unless `$STATE/wide` exists.

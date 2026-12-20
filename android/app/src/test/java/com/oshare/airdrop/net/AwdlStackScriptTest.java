@@ -770,6 +770,45 @@ public class AwdlStackScriptTest {
         assertTrue(script.contains("        tap_country_refresh\n        _wd_t0=$(dmesg_now)"));
     }
 
+    /** Before every stop: one `iw reg get` when the driver still has what the tap was fed; a reg only if not. */
+    @Test
+    public void theStopKeepsTheDriversCountryCheaply() throws Exception {
+        String env = countryPhone(true);
+        File net = dir(root, "net");
+        dir(net, "wonder0");
+        File iwLog = new File(root, "iw-calls");
+        // Count iw calls: wrap the fake.
+        File iw = new File(root, "bin/iw");
+        java.nio.file.Files.move(iw.toPath(), new File(root, "bin/iw-real").toPath());
+        write(iw, "#!/bin/sh\necho \"$*\" >> '" + iwLog + "'\nexec '" + root + "/bin/iw-real' \"$@\"\n", true);
+        write(new File(base, "wonder-ven"), "#!/bin/sh\necho \"wonder-ven $*\" >> '" + fake + "/ven'\nexit 0\n", true);
+        // The start fed CN on wiphy 0.
+        sh(env + "tap_country; note_tap_country");
+        assertEquals("boot CN 0", read(new File(base, "state/tap-country")).trim());
+        iwLog.delete();
+        String out = sh(env + "tap_country_refresh");
+        assertEquals("", out);
+        assertEquals("reg get", read(iwLog).trim());
+        assertFalse(new File(fake, "ven").exists());
+        // The framework pushed US since: the tap's cache follows, so its stop changes nothing.
+        write(new File(root, "drv"), "US\n", false);
+        out = sh(env + "tap_country_refresh");
+        assertEquals("tap_country=US kept for the stop (fed CN at the start)", out);
+        assertEquals("wonder-ven wonder0 reg US", read(new File(fake, "ven")).trim());
+        assertEquals("boot US 0", read(new File(base, "state/tap-country")).trim());
+        // No wonder0: nothing at all.
+        iwLog.delete();
+        new File(net, "wonder0").delete();
+        assertEquals("", sh(env + "tap_country_refresh"));
+        assertFalse(iwLog.exists());
+        // It sits inside pre_ms: between the stop's first stamp and the stamp before the down.
+        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
+        int c0 = script.indexOf("    _wd_c0=$(uptime_cs)");
+        int refresh = script.indexOf("        tap_country_refresh\n        _wd_t0=$(dmesg_now)");
+        int d0 = script.indexOf("        _wd_d0=$(uptime_cs)\n        ip link set \"$AWDL_IF\" down");
+        assertTrue(c0 > 0 && c0 < refresh && refresh < d0);
+    }
+
     /** A locked phone is not an uninstall (upstream 7fa8093). */
     @Test
     public void theGuardTellsALockedPhoneFromAnUninstall() throws Exception {
