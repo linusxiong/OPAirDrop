@@ -2298,6 +2298,13 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
         self.window_open_for(now_us, group, false)
     }
 
+    /// Whether a unicast control frame sent now would find the peer on our channel: the
+    /// gate's own answer, for a caller outside the link (the daemon's rate controller
+    /// times its firmware ADDBA kick by it).
+    pub fn peer_window_open(&self, now_us: u64) -> bool {
+        self.window_open_for(now_us, false, false)
+    }
+
     fn window_open_for(&self, now_us: u64, group: bool, bulk_data: bool) -> bool {
         let pos = self.slot_position_tu(now_us);
         if self.schedule.owns_now(now_us) {

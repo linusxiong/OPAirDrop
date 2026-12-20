@@ -722,6 +722,69 @@ mod txloop {
     }
 }
 
+/// The decisions of the rate controller (`device::RateController`) that do not touch the
+/// device, so a host test can check them.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+mod ratectl {
+    /// The firmware ADDBA kick that goes with widening the vdev.
+    ///
+    /// The kick makes the firmware send an ADDBA request to the peer at once. Sent while the
+    /// believed map has the peer on another channel, the request is lost and the firmware's
+    /// retry is seconds away, so a transfer's start runs without aggregation for that long.
+    /// So the kick waits for the peer's window. (Upstream cyan-lamp 3faef7d, kept on its
+    /// sm8850 branch in 11b5a19 for the SM8850 driver.)
+    #[derive(Debug, Default)]
+    pub struct AddbaKick {
+        pending: bool,
+    }
+
+    impl AddbaKick {
+        /// The vdev was just widened: kick now when the peer is listening, or remember it.
+        pub fn on_wide(&mut self, window_open: bool) -> bool {
+            self.pending = !window_open;
+            window_open
+        }
+
+        /// Every loop turn: a remembered kick goes out once the peer's window opens.
+        pub fn on_turn(&mut self, window_open: bool) -> bool {
+            if self.pending && window_open {
+                self.pending = false;
+                return true;
+            }
+            false
+        }
+
+        /// The vdev went narrow or the link went away: nothing is owed any more.
+        pub fn cancel(&mut self) {
+            self.pending = false;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_kick_waits_for_the_peers_window_and_goes_once() {
+            let mut k = AddbaKick::default();
+            assert!(k.on_wide(true), "the peer is listening: now");
+            assert!(!k.on_turn(true), "and only once");
+
+            assert!(!k.on_wide(false), "the peer is away: not now");
+            assert!(!k.on_turn(false));
+            assert!(k.on_turn(true), "the window opened");
+            assert!(!k.on_turn(true));
+
+            assert!(!k.on_wide(false));
+            k.cancel();
+            assert!(
+                !k.on_turn(true),
+                "went narrow before the window: nothing owed"
+            );
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod device {
     use std::io::{self, Write};
@@ -1197,7 +1260,11 @@ mod device {
             }
 
             if let Some(rc) = rate_ctl.as_mut() {
-                rc.tick(now_us(), || active_link.schedule().describe_peer());
+                let tick_now = now_us();
+                let window_open = active_link.peer_window_open(tick_now);
+                rc.tick(tick_now, window_open, || {
+                    active_link.schedule().describe_peer()
+                });
             }
 
             let now = now_us();
@@ -1519,6 +1586,7 @@ mod device {
         narrow_args: Vec<String>,
         busy_bytes: u64,
         wide: bool,
+        addba: crate::ratectl::AddbaKick,
         quiet_ticks: u32,
         last_bytes: Option<u64>,
         last_tick_us: u64,
@@ -1563,6 +1631,7 @@ mod device {
                 narrow_args,
                 busy_bytes,
                 wide: false,
+                addba: crate::ratectl::AddbaKick::default(),
                 quiet_ticks: 0,
                 last_bytes: None,
                 last_tick_us: now_us,
@@ -1681,7 +1750,15 @@ mod device {
             }
         }
 
-        fn tick<F: FnOnce() -> String>(&mut self, now_us: u64, peer_map: F) {
+        /// `window_open` is whether the peer is listening on our channel right now
+        /// ([`opairdrop_awdl::Link::peer_window_open`]); it is asked every loop turn, so a
+        /// kick that had to wait goes out at the start of the peer's next window.
+        fn tick<F: FnOnce() -> String>(&mut self, now_us: u64, window_open: bool, peer_map: F) {
+            if self.addba.on_turn(window_open) {
+                let _ = std::fs::write(Self::ADDBA_PARAM, "all:0");
+                println!("RATECTL_ADDBA deferred=1");
+                let _ = io::stdout().flush();
+            }
             if now_us.saturating_sub(self.last_tick_us) < Self::TICK_US {
                 return;
             }
@@ -1705,11 +1782,17 @@ mod device {
                 if ok {
                     self.wide = true;
                     self.quiet_ticks = 0;
-                    let _ = std::fs::write(Self::ADDBA_PARAM, "all:0");
+                    if self.addba.on_wide(window_open) {
+                        let _ = std::fs::write(Self::ADDBA_PARAM, "all:0");
+                    }
                     let _ = std::fs::write(Self::MODEM_ACTIVE_PARAM, "1");
                     self.boost_app_cgroups_async(now_us);
                 }
-                println!("RATECTL_WIDE ok={ok} moved={moved} slots={slots_149} pm={peer_map}");
+                // `addba=0`: the peer was away; the kick follows as `RATECTL_ADDBA deferred=1`.
+                println!(
+                    "RATECTL_WIDE ok={ok} moved={moved} slots={slots_149} pm={peer_map} addba={}",
+                    u8::from(ok && window_open)
+                );
                 let _ = io::stdout().flush();
             } else if self.wide {
                 if moved < self.busy_bytes {
@@ -1729,6 +1812,7 @@ mod device {
                     let ok = self.apply_rate(&self.narrow_args);
                     if ok {
                         self.wide = false;
+                        self.addba.cancel();
                         self.quiet_ticks = 0;
                         let _ = std::fs::write(Self::MODEM_ACTIVE_PARAM, "0");
                     }
@@ -1745,6 +1829,7 @@ mod device {
                 let _ = std::fs::write(Self::MODEM_ACTIVE_PARAM, "0");
             }
             self.wide = false;
+            self.addba.cancel();
             self.quiet_ticks = 0;
             self.last_bytes = None;
         }
