@@ -1443,6 +1443,46 @@ cmd_crash_hold() {
     sync
 }
 
+# ---------------------------------------------------------------------------
+# The restart the app asks for when wakes keep failing (BOOT_REBIND=1)
+#
+# Report B: after one start of the tap was refused (EBUSY), every later start answered
+# EALREADY, through the daemon and through su alike, until the driver was reinstalled. The
+# app (AwdlPower) asks for one restart of the stack when two wakes in a row fail the same
+# way at link_up, at most once per run of failures, never during a transfer. This is the
+# script's half: `boot` with BOOT_REBIND=1 skips the fast path's link_up and takes the
+# rebind branch -- the link's stop judged as every automatic stop is (link_teardown; frames
+# still out is rc 27 and nothing changes, a failed stop is rc 26 and the boot is marked),
+# the factory drivers back, then the cold path with its preflight.
+#
+# Refused, with no receipt and nothing changed (REBIND_SKIPPED_RC), when there is no stack of
+# this boot to restart, or while the crash guard is engaged: the autoload stopped for good,
+# skipped in this boot, or inside the window after this boot's autoload. A load the guard
+# would not allow at boot is not one to make on its own here.
+REBIND_SKIPPED_RC=25
+rebind_allowed() {
+    REBIND_WHY=
+    if ! same_boot "$STATE/stack-boot" && ! same_boot "$BOOT_MODULE_PAYLOAD/state/stack-boot"; then
+        REBIND_WHY='no stack of this boot to restart'
+        return 1
+    fi
+    _rb_dir=$(crash_dir)
+    if [ -s "$_rb_dir/autoload-stopped" ]; then
+        REBIND_WHY="crash guard: autoload stopped ($(head -n 1 "$_rb_dir/autoload-stopped"))"
+        return 1
+    fi
+    _rb_boot=$(boot_id)
+    if [ "$(cat "$_rb_dir/autoload-skip" 2>/dev/null)" = "$_rb_boot" ]; then
+        REBIND_WHY='crash guard: the autoload was skipped in this boot'
+        return 1
+    fi
+    if [ "$(cat "$_rb_dir/autoload-loading" 2>/dev/null)" = "$_rb_boot" ]; then
+        REBIND_WHY="crash guard: inside the ${CRASH_HOLD_S}s window after this boot's autoload"
+        return 1
+    fi
+    return 0
+}
+
 # Why a compat pack ($1 = env) may not be tried here, or nothing. Asked before modcheck:
 # a pack built for another model is only for the same chip, whose factory driver must be
 # loaded so there is something to compare with.
@@ -3868,6 +3908,16 @@ cmd_boot() {
         boot_receipt "$DRIVER_STOP_RC" driver-stop "$(stop_failure_why)"
         return "$DRIVER_STOP_RC"
     fi
+    # A restart the app asked for (BOOT_REBIND=1): asked before anything here changes, and
+    # answered with no receipt when it may not run, so the stack and its receipt stay as
+    # they are.
+    if [ "${BOOT_REBIND:-}" = 1 ]; then
+        if ! rebind_allowed; then
+            say "REBIND_SKIPPED $REBIND_WHY"
+            return "$REBIND_SKIPPED_RC"
+        fi
+        say "REBIND_REQUESTED ${REBIND_REASON:-by the app}"
+    fi
     # First thing, before the branch and before any driver work.
     #
     # The caller is the app, and on this ROM the caller is parked. Measured: a
@@ -3938,31 +3988,42 @@ cmd_boot() {
             freezer_off || true
             had_vif=0
             [ -e "$PCI/$AWDL_IF" ] && had_vif=1
-            LINK_UP_MAX_TRIES=2
-            if link_up; then
-                LINK_UP_MAX_TRIES=
-                if [ "$had_vif" = 0 ]; then
-                    stop_daemon || true
+            _rebind_why=
+            if [ "${BOOT_REBIND:-}" = 1 ]; then
+                # No link_up first: the wakes that asked for this have just run it, twice.
+                _rebind_why="restart asked for (${REBIND_REASON:-by the app})"
+            else
+                LINK_UP_MAX_TRIES=2
+                if link_up; then
+                    LINK_UP_MAX_TRIES=
+                    if [ "$had_vif" = 0 ]; then
+                        stop_daemon || true
+                    fi
+                    DAEMON_PID=
+                    DAEMON_TUN=absent
+                    start_daemon "$BOOT_NAME" || true
+                    ensure_tun_route || true
+                    rm -f "$STATE/boot-running"
+                    clear_wake_failure
+                    boot_receipt 0
+                    return 0
                 fi
-                DAEMON_PID=
-                DAEMON_TUN=absent
-                start_daemon "$BOOT_NAME" || true
-                ensure_tun_route || true
-                rm -f "$STATE/boot-running"
-                boot_receipt 0
-                return 0
+                LINK_UP_MAX_TRIES=
+                if stop_failed_this_boot; then
+                    boot_stop_failed
+                    return "$DRIVER_STOP_RC"
+                fi
+                # link_up 的每个失败出口都写了 LINK_UP_ERR。这里列的都是接口或驱动本身起不来，
+                # 只能整套重绑；空串兜住将来新加却忘了写原因的出口，日志如实写 unknown。
+                case "$LINK_UP_ERR" in
+                    *'Operation not supported'*|*'Invalid argument'*|*'No such device'*|*'wonder'*|*'interface add failed'*|*'freq 80 refused'*|'')
+                        _rebind_why="link_up failed (${LINK_UP_ERR:-unknown})" ;;
+                esac
             fi
-            LINK_UP_MAX_TRIES=
-            if stop_failed_this_boot; then
-                boot_stop_failed
-                return "$DRIVER_STOP_RC"
-            fi
-            # link_up 的每个失败出口都写了 LINK_UP_ERR。这里列的都是接口或驱动本身起不来，
-            # 只能整套重绑；空串兜住将来新加却忘了写原因的出口，日志如实写 unknown。
-            case "$LINK_UP_ERR" in
-                *'Operation not supported'*|*'Invalid argument'*|*'No such device'*|*'wonder'*|*'interface add failed'*|*'freq 80 refused'*|'')
+            case "$_rebind_why" in
+                ?*)
                     wifi_recover_value
-                    say "link_up failed (${LINK_UP_ERR:-unknown}); rebinding full driver stack (wifi=$RECOVER_WIFI)"
+                    say "$_rebind_why; rebinding full driver stack (wifi=$RECOVER_WIFI)"
                     stop_daemon || true
                     link_teardown "$STOP_DRAIN_TRIES_STOP"
                     case $? in
@@ -4133,6 +4194,7 @@ cmd_boot() {
     if ! boot_autoload && [ -e "$PCI/$AWDL_IF" ]; then
         record_install
     fi
+    [ -e "$PCI/$AWDL_IF" ] && clear_wake_failure
     boot_receipt 0
     if boot_autoload; then
         crash_guard_hold
@@ -4532,6 +4594,63 @@ cmd_sleep_iface() {
     say 'STACK_SLEEPING_IFACE wakelocks released'
 }
 
+# ---------------------------------------------------------------------------
+# The first failed wake keeps its kernel lines
+#
+# When automatic wake gives up (the app pauses it after three failures in a row), its
+# report is collected then, and the kernel log tail it carries shows only the last attempts.
+# In report B the decisive line was the first attempt's: `Device or resource busy` at the
+# first `up` after a sleep, after which every start answered EALREADY. So the first failure
+# of a run of them writes its own lines into the app's files (`wake-fail-first`): who failed
+# (wake or wake-iface), the reason, and the kernel's lines from the attempt, the first
+# WAKE_DMESG_MAX of them. Later failures leave it alone; a wake that works, or a boot that
+# brings the link up, removes it, and so does the app when it starts counting again.
+#
+# The attempt's start is taken from /proc/uptime, not from dmesg: one read of the whole
+# kernel log on every wake is what a wake should not pay for. Over the few seconds of one
+# attempt the two clocks run together; WAKE_DMESG_SLACK_CS covers the difference.
+WAKE_FAIL_FILE=wake-fail-first
+WAKE_DMESG_RE='wonder|OPAIRSHARE|wondertap|vdev_mgr_start|vdev_start_resp|passthru'
+WAKE_DMESG_MAX=80
+WAKE_DMESG_SLACK_CS=100
+
+# The kernel's lines after stamp $1 that match $2, the first $3, each cut to 240 characters.
+kernel_lines_since() {
+    [ -n "${1:-}" ] || return 0
+    dmesg 2>/dev/null | awk -v t0="$1" -v re="$2" '
+        { s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s); if (s + 0 <= t0 + 0) next }
+        $0 ~ re { print substr($0, 1, 240) }' | head -n "${3:-$WAKE_DMESG_MAX}"
+}
+
+# $1 = /proc/uptime in centiseconds when the attempt began, $2 = entry, $3 = reason.
+note_wake_failure() {
+    _wf_dir=$(app_dir)
+    [ -d "$_wf_dir" ] || return 0
+    _wf=$_wf_dir/$WAKE_FAIL_FILE
+    [ "$(sed -n '1s/^boot=//p' "$_wf" 2>/dev/null)" = "$(boot_short)" ] && return 0
+    _wf_now=$(dmesg_now)
+    _wf_t0=
+    if [ -n "$_wf_now" ]; then
+        _wf_t0=$(awk -v now="$_wf_now" -v el="$(( $(uptime_cs) - ${1:-0} + WAKE_DMESG_SLACK_CS ))" \
+            'BEGIN { if (el <= 0 || el > 6000) el = 6000; printf "%.6f", now - el / 100 }')
+    fi
+    {
+        echo "boot=$(boot_short)"
+        echo "entry=$2"
+        echo "reason=$3"
+        echo "at=$(date +%s)"
+        echo '---'
+        kernel_lines_since "$_wf_t0" "$WAKE_DMESG_RE" "$WAKE_DMESG_MAX"
+    } > "$_wf.new" 2>/dev/null || { rm -f "$_wf.new"; return 0; }
+    _wf_u=$(app_uid)
+    [ -n "$_wf_u" ] && chown "$_wf_u" "$_wf.new" 2>/dev/null
+    chmod 0644 "$_wf.new" 2>/dev/null
+    mv -f "$_wf.new" "$_wf" 2>/dev/null || rm -f "$_wf.new"
+    say "WAKE_FAIL_NOTED $2 kept the first failure's kernel lines for the report"
+}
+
+clear_wake_failure() { rm -f "$(app_dir)/$WAKE_FAIL_FILE" 2>/dev/null; }
+
 # Lightweight interface-only resume invoked by `awdld` before it re-opens AF_PACKET/TUN.
 cmd_wake_iface() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
@@ -4541,6 +4660,7 @@ cmd_wake_iface() {
         say 'WAKE_IFACE_SKIPPED driver not loaded'
         return 1
     fi
+    _wk_u0=$(uptime_cs)
     rm -f "$STATE/stack-sleeping"
     FAST_WAKE=1
     LINK_UP_MAX_TRIES=2
@@ -4548,10 +4668,12 @@ cmd_wake_iface() {
         FAST_WAKE=
         LINK_UP_MAX_TRIES=
         say "WAKE_IFACE_FAILED link_up ($LINK_UP_ERR)"
+        note_wake_failure "$_wk_u0" wake-iface "$LINK_UP_ERR"
         return 1
     fi
     FAST_WAKE=
     LINK_UP_MAX_TRIES=
+    clear_wake_failure
     say 'STACK_WAKE_IFACE ok'
 }
 
@@ -4611,9 +4733,11 @@ cmd_wake() {
     if [ ! -e "$STATE/stack-sleeping" ] && [ -e "$PCI/$AWDL_IF" ] && \
        ctl_daemon >/dev/null 2>&1 && tun_dev >/dev/null 2>&1; then
         ensure_tun_route
+        clear_wake_failure
         say 'WAKE_ALREADY_UP'
         return 0
     fi
+    _wk_u0=$(uptime_cs)
     # If a dormant `awdld` is still alive while waking via fallback `su`, stop it so
     # `start_daemon` launches a fresh active instance attached to the new `wonder0`.
     if [ -e "$STATE/stack-sleeping" ] || [ ! -e "$PCI/$AWDL_IF" ]; then
@@ -4633,6 +4757,7 @@ cmd_wake() {
                 ;;
         esac
         say "WAKE_FAILED link_up (${LINK_UP_ERR:-unknown})"
+        note_wake_failure "$_wk_u0" wake "${LINK_UP_ERR:-unknown}"
         return 1
     fi
     FAST_WAKE=
@@ -4641,6 +4766,7 @@ cmd_wake() {
     DAEMON_TUN=absent
     start_daemon "$BOOT_NAME" || { say 'WAKE_FAILED start_daemon'; return 1; }
     ensure_tun_route
+    clear_wake_failure
     boot_receipt 0
     if listening; then
         start_guard || true

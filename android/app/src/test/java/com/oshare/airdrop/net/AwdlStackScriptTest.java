@@ -969,6 +969,131 @@ public class AwdlStackScriptTest {
         assertTrue(bodies.get("restore_drivers").contains("[ \"$_rd_rc\" = 0 ] || return \"$_rd_rc\""));
     }
 
+    // ------------------------------------------------------------------ wakes that keep failing
+
+    /** The first attempt of report B: the start refused with EBUSY, then EALREADY. */
+    private static final String DMESG_WAKE_EBUSY =
+            "[  200.000000][T1] wlan: an older line\n"
+            + "[  209.100000][T5] [wonder][wondertap] Channel: Freq=5745, Bw=2\n"
+            + "[  209.200000][T5] OPAIRSHARERXAUTO: start vdev=2 freq=5745 bandwidth_enum=2 rc=-16 active=0 used=1\n"
+            + "[  209.300000][T5] wlan: an unrelated line\n"
+            + "[  209.400000][T5] [wonder][mac80211] Failed to initialize wondertap0, error: -16\n";
+    private static final String DMESG_WAKE_EALREADY =
+            "[  230.000000][T5] OPAIRSHARERXAUTO: start vdev=2 freq=5745 bandwidth_enum=2 rc=-114 active=0 used=1\n"
+            + "[  230.100000][T5] [wonder][mac80211] Failed to initialize wondertap0, error: -114\n";
+
+    /** The first failure of a run keeps its kernel lines; later ones leave them; a working wake clears them. */
+    @Test
+    public void theFirstFailedWakeKeepsItsKernelLines() throws Exception {
+        String env = liveLink(false, "", 0, 0);
+        File slip = new File(root, "app/wake-fail-first");
+        write(new File(root, "dmesg"), DMESG_WAKE_EBUSY, false);
+        String out = sh(env + "note_wake_failure \"$(uptime_cs)\" wake-iface 'RTNETLINK answers: Operation already in progress'");
+        assertTrue(out, out.contains("WAKE_FAIL_NOTED wake-iface"));
+        String first = read(slip);
+        assertTrue(first, first.startsWith("boot=boot\nentry=wake-iface\nreason=RTNETLINK answers: Operation already in progress\nat="));
+        assertTrue(first, first.contains("rc=-16 active=0 used=1"));
+        assertTrue(first, first.contains("Failed to initialize wondertap0, error: -16"));
+        // Only this attempt's lines, and only the driver's.
+        assertFalse(first, first.contains("an older line") || first.contains("unrelated"));
+        // The next failure does not replace it.
+        write(new File(root, "dmesg"), DMESG_WAKE_EBUSY + DMESG_WAKE_EALREADY, false);
+        out = sh(env + "note_wake_failure \"$(uptime_cs)\" wake 'RTNETLINK answers: Operation already in progress'");
+        assertFalse(out, out.contains("WAKE_FAIL_NOTED"));
+        assertEquals(first, read(slip));
+        // One from an earlier boot is replaced.
+        write(new File(root, "boot_id"), "other-1\n", false);
+        sh(env + "note_wake_failure \"$(uptime_cs)\" wake 'x'");
+        assertTrue(read(slip), read(slip).startsWith("boot=other\nentry=wake\n"));
+        assertTrue(read(slip), read(slip).contains("rc=-114") && !read(slip).contains("rc=-16"));
+        sh(env + "clear_wake_failure");
+        assertFalse(slip.exists());
+        // Both wake entries note a link_up failure and clear on success.
+        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
+        assertTrue(script.contains("say \"WAKE_IFACE_FAILED link_up ($LINK_UP_ERR)\"\n"
+                + "        note_wake_failure \"$_wk_u0\" wake-iface \"$LINK_UP_ERR\""));
+        assertTrue(script.contains("say \"WAKE_FAILED link_up (${LINK_UP_ERR:-unknown})\"\n"
+                + "        note_wake_failure \"$_wk_u0\" wake \"${LINK_UP_ERR:-unknown}\""));
+        assertTrue(script.contains("    clear_wake_failure\n    say 'STACK_WAKE_IFACE ok'"));
+    }
+
+    /** The app's restart: refused, with nothing changed, without a stack of this boot or under the crash guard. */
+    @Test
+    public void aRestartIsRefusedWithoutAStackOrUnderTheCrashGuard() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0)
+                + "start_guard() { echo GUARD_STARTED; }; stop_guard() { :; }; ";
+        File state = dir(base, "state");
+        String boot = "BOOT_REBIND=1; REBIND_REASON='wake failed twice: x'; cmd_boot boot Air; echo \"rc=$?\"";
+        String out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=25"));
+        assertTrue(out, out.contains("REBIND_SKIPPED no stack of this boot to restart"));
+        assertFalse(out, out.contains("GUARD_STARTED"));
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "stack-sleeping"), "1\n", false);
+        String[][] guards = {
+                {"autoload-stopped", "the driver was loaded at boot and the phone went down\n", "autoload stopped"},
+                {"autoload-skip", "boot-0\n", "skipped in this boot"},
+                {"autoload-loading", "boot-0\n", "window after this boot's autoload"}};
+        for (String[] g : guards) {
+            write(new File(state, g[0]), g[1], false);
+            out = sh(env + boot);
+            assertTrue(g[0] + ": " + out, out.endsWith("rc=25") && out.contains("REBIND_SKIPPED crash guard: "));
+            assertTrue(g[0] + ": " + out, out.contains(g[2]));
+            new File(state, g[0]).delete();
+        }
+        // Nothing was touched: still asleep, no receipt, no teardown.
+        assertTrue(new File(state, "stack-sleeping").exists());
+        assertFalse(new File(state, "stack-state").exists());
+        assertEquals("", netLog());
+        // An autoload marker of another boot is the guard's business at the next autoload, not here.
+        write(new File(state, "autoload-loading"), "boot-9\n", false);
+        assertTrue(sh(env + "rebind_allowed; echo \"rc=$?\"").endsWith("rc=0"));
+    }
+
+    /** The restart is the stop every automatic teardown makes: frames out or a failed stop changes nothing. */
+    @Test
+    public void aRestartStopsTheCheckedWayFirst() throws Exception {
+        String quiet = "start_guard() { :; }; stop_guard() { :; }; stop_daemon() { :; }; freezer_off() { :; }; "
+                + "wifi_recover_value() { RECOVER_WIFI=1; }; ";
+        String boot = "BOOT_REBIND=1; REBIND_REASON='wake failed twice: x'; cmd_boot boot Air; echo \"rc=$?\"";
+        File state = dir(base, "state");
+        // Frames still out: rc 27, nothing unloaded, and no link_up was tried first.
+        String env = liveLink(true, DMESG_STOP_OK, 7, 0) + quiet;
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "qca-swapped"), "boot-0\n", false);
+        String out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=27"));
+        assertTrue(out, out.contains("REBIND_REQUESTED wake failed twice: x"));
+        assertTrue(out, out.contains("restart asked for (wake failed twice: x); rebinding full driver stack (wifi=1)"));
+        assertFalse(out, out.contains("WONDER0_UP") || out.contains("link_freq="));
+        assertFalse(netLog(), netLog().contains("rmmod") || netLog().contains("ip link set wonder0 down"));
+        tearDown();
+        setUp();
+        // The driver's stop failed: rc 26, the boot marked, nothing unloaded.
+        env = liveLink(true, DMESG_STOP_FAILED, 0, 0) + quiet;
+        state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "qca-swapped"), "boot-0\n", false);
+        out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=26"));
+        assertTrue(new File(state, "driver-stop-failed").exists());
+        assertFalse(netLog(), netLog().contains("rmmod"));
+        tearDown();
+        setUp();
+        // A clean stop: the factory drivers go back before the cold path loads ours again.
+        env = liveLink(true, DMESG_STOP_OK, 0, 0) + quiet;
+        state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "qca-swapped"), "boot-0\n", false);
+        out = sh(env + boot);
+        assertTrue(out, out.contains("rebinding full driver stack") && out.contains("verdict=ok"));
+        assertTrue(out, out.indexOf("rebinding full driver stack") < out.indexOf("verdict=ok"));
+        String calls = netLog();
+        assertTrue(calls, calls.contains("iw dev wonder0 del") && calls.contains("rmmod qca_cld3_peach_v2"));
+        assertTrue(calls, calls.indexOf("iw dev wonder0 del") < calls.indexOf("rmmod qca_cld3_peach_v2"));
+        assertFalse(new File(state, "driver-stop-failed").exists());
+    }
+
     private void pciWcn7851() throws IOException {
         File wlan = dir(dir(root, "pci"), "0000:01:00.0");
         write(new File(wlan, "vendor"), "0x17cb\n", false);
