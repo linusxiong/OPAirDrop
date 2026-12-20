@@ -2008,6 +2008,44 @@ public class AwdlStackScriptTest {
                 + " conns=sta:5180,p2p-go:2437)", sh(env + "wake_failure_reason \"$(uptime_cs)\" x"));
     }
 
+    /**
+     * A wake refused while the station reconnects right after a firmware restart (the phone: the
+     * next try worked every time): said as "Wi-Fi restarted, reconnecting", the seconds apart, and
+     * no restart of the stack for two of them. The same stage with no restart before it is the
+     * ordinary failure it was.
+     */
+    @Test
+    public void aWakeRefusedWhileWifiReconnectsAfterAFirmwareRestartAsksNoRestart() throws Exception {
+        String env = liveLink(false, "", 0, 0)
+                + "find_wonder_phy() { echo wonder; }; stop_daemon() { :; }; ctl_daemon() { return 1; };"
+                + " link_up() { LINK_UP_ERR='RTNETLINK answers: Device or resource busy'; return 1; }; cmd_boot() { echo REBOUND; }; ";
+        String refused = "[  200.200000][T5] OPAIRSHAREINIT: start failed stage=sta-connection-in-progress rc=-114 vdev=2\n";
+        write(new File(root, "dmesg"), "[  150.000000][T1] cnss: fatal: Asserted in wlan_fw.c:1234\n"
+                + "[  150.100000][T1] icnss: Received firmware hang event\n" + refused, false);
+        WakeRun run = new WakeRun();
+        for (int i = 0; i < 2; i++) {
+            String out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+            assertTrue(out, out.endsWith("rc=1") && out.contains("WAKE_FAILED link_up (RTNETLINK answers: Device or resource busy;"
+                    + " stage=sta-connection-in-progress rc=-114; fw-restarted: Wi-Fi restarted, reconnecting)"));
+            assertTrue(out, out.matches("(?s).*FW_RESTART_BEFORE_WAKE the firmware restarted \\d+s before this wake.*"));
+            String signature = AwdlPower.Policy.wakeFailureSignature(java.util.Arrays.asList(out.split("\n")));
+            assertEquals(WakeRun.Verdict.COUNTED, run.onFailure(signature, 1, i, false, false, false));
+        }
+        assertFalse(run.restartTried);
+        // A restart long before (more than FW_RECENT_S): the stage alone, the ordinary failure, and
+        // two of them ask the restart as they always did.
+        write(new File(root, "dmesg"), "[   10.000000][T1] cnss: fatal: Asserted in wlan_fw.c:1234\n" + refused, false);
+        run = new WakeRun();
+        WakeRun.Verdict last = null;
+        for (int i = 0; i < 2; i++) {
+            String out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+            assertFalse(out, out.contains("fw-restarted") || out.contains("FW_RESTART_BEFORE_WAKE"));
+            last = run.onFailure(AwdlPower.Policy.wakeFailureSignature(java.util.Arrays.asList(out.split("\n"))), 1, i,
+                    false, false, false);
+        }
+        assertEquals(WakeRun.Verdict.RESTART, last);
+    }
+
     /** The station's 6 GHz link from one `iw dev wlan0 link`, into the country status the app reads. */
     @Test
     public void theStationsSixGhzLinkIsReadActiveOrInactive() throws Exception {

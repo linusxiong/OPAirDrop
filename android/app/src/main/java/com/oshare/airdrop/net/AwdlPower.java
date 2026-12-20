@@ -1523,9 +1523,10 @@ public final class AwdlPower {
                                      boolean transferBusy, boolean stopFailed, boolean crashGuard) {
             // A start the driver refused for the station's links (the script's `coex-refused`:
             // a Wi-Fi multi-link connection with 5 GHz and 6 GHz both active) is the STA's state,
-            // which reloading the drivers would not change.
+            // which reloading the drivers would not change. Nor is one refused while the station
+            // reconnects right after a firmware restart (`fw-restarted`): the next try works.
             return failure != null && failure.equals(previous) && !triedThisRun
-                    && !failure.contains("coex-refused")
+                    && !failure.contains("coex-refused") && !failure.contains("fw-restarted")
                     && code != DriverSetup.DRIVER_STOP_RC && code != DriverSetup.DRIVER_BUSY_RC
                     && !transferBusy && !stopFailed && !crashGuard;
         }

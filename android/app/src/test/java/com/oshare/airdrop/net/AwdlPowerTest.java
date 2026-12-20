@@ -178,6 +178,10 @@ public class AwdlPowerTest {
         String coex = "link_up: RTNETLINK answers: Operation not permitted; stage=concurrency rc=-1; coex-refused: Wi-Fi"
                 + " multi-link (5 GHz + 6 GHz) conflicts with AirDrop's channel (reason=channels conns=sta:5180,sta:6455)";
         assertFalse(AwdlPower.Policy.shouldRestart(coex, coex, false, 1, false, false, false));
+        // Nor one refused while Wi-Fi reconnects right after a firmware restart: the next try works.
+        String fw = "link_up: RTNETLINK answers: Device or resource busy; stage=sta-connection-in-progress rc=-114;"
+                + " fw-restarted: Wi-Fi restarted, reconnecting";
+        assertFalse(AwdlPower.Policy.shouldRestart(fw, fw, false, 1, false, false, false));
         assertEquals("AWDL wake failed 4 times in a row; automatic wake paused: Wi-Fi multi-link (5 GHz + 6 GHz)"
                 + " conflicts with AirDrop's channel", AwdlPower.Policy.pausedTitle(4, coex));
         assertEquals("AWDL wake failed 4 times in a row; automatic wake paused",
