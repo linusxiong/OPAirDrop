@@ -355,117 +355,32 @@ public final class Publish {
             long afterPrepareNs = System.nanoTime();
 
             // 阶段 2：按目标目录分组，单次（或按 64 份分片）su 批量同卷零拷贝原子 mv（每组仅 1 次 stat/chown/chmod/chcon）。
-            tryBatchFastMove(pending);
+            tryBatchFastMove(resolver, pending);
             long afterMoveNs = System.nanoTime();
 
             // 阶段 3：仅对极少数未命中零拷贝的条目回退流式写入，统一提交 IS_PENDING=0 入库。
-            // 按 (directory, lowercase name) 分组：
+            // 4 份及以上按 (directory, lowercase name) 分组：
             // 1) 不同名条目全部在 4 线程池并发提交；
             // 2) 同名组先由调用线程顺序提交以保留系统原生 (1)..(32) 命名；一旦触发 MediaProvider
             //    32 个同名上限（hitUniqueLimit），同组剩余条目立即可免探测直接赋唯一兜底名并
             //    扇出到 4 线程池并发提交（无嵌套 f.get()，杜绝死锁）。
-            if (pending.size() >= 4) {
-                if (pool == null) {
-                    pool = Executors.newFixedThreadPool(Math.min(4, pending.size()));
-                }
-                // Results by the sender's order (pending's), whichever thread committed them: the
-                // card lists the files as they were sent.
-                Entry[] byIndex = new Entry[pending.size()];
-                java.util.IdentityHashMap<PendingItem, Integer> indexOf = new java.util.IdentityHashMap<>();
-                for (int i = 0; i < pending.size(); i++) {
-                    indexOf.put(pending.get(i), i);
-                }
-                java.util.LinkedHashMap<String, List<PendingItem>> byTarget = groupByTargetKey(pending);
-                List<Future<CommitOutcome>> futures = new ArrayList<>(pending.size());
-                List<PendingItem> futureItems = new ArrayList<>(pending.size());
-                List<List<PendingItem>> dupGroups = new ArrayList<>();
-                for (List<PendingItem> group : byTarget.values()) {
-                    if (group.size() == 1) {
-                        PendingItem single = group.get(0);
-                        futures.add(pool.submit(() -> commitSafely(resolver, single, false, 0)));
-                        futureItems.add(single);
-                    } else {
-                        dupGroups.add(group);
-                    }
-                }
-                int saltSeq = 1;
-                for (List<PendingItem> group : dupGroups) {
-                    boolean saturated = false;
-                    for (int i = 0; i < group.size(); i++) {
-                        PendingItem item = group.get(i);
-                        if (saturated) {
-                            int salt = saltSeq++;
-                            futures.add(pool.submit(() -> commitSafely(resolver, item, true, salt)));
-                            futureItems.add(item);
-                            continue;
-                        }
-                        CommitOutcome outcome = commitSafely(resolver, item, false, saltSeq++);
-                        if (outcome.entry != null) {
-                            byIndex[indexOf.get(item)] = outcome.entry;
-                        } else {
-                            Log.w(TAG, "could not publish " + outcome.failedName + ": " + outcome.failure);
-                            skipped.add(outcome.failedName);
-                            if (reason.isEmpty() && outcome.failure != null) {
-                                reason = outcome.failure.getMessage() == null
-                                        ? outcome.failure.toString() : outcome.failure.getMessage();
-                            }
-                        }
-                        if (item.hitUniqueLimit) {
-                            saturated = true;
-                        }
-                    }
-                }
-                // Every worker is waited for, interrupt or not: none may still be renaming rows
-                // after this returns; what landed is reported, the interrupt is passed on.
-                Gathered<CommitOutcome> got = gatherAll(futures);
-                for (int i = 0; i < futures.size(); i++) {
-                    CommitOutcome outcome = got.results.get(i);
-                    PendingItem item = futureItems.get(i);
-                    if (outcome == null) {
-                        // An Error in the worker: commitSafely did not get to remove its row.
-                        Throwable cause = got.errors.get(i);
-                        Log.w(TAG, "could not publish " + item.name + ": " + cause);
-                        abandon(resolver, java.util.Collections.singletonList(item));
-                        skipped.add(item.name);
-                        if (reason.isEmpty()) {
-                            reason = String.valueOf(cause);
-                        }
-                        continue;
-                    }
-                    if (outcome.entry != null) {
-                        byIndex[indexOf.get(item)] = outcome.entry;
-                    } else {
-                        Log.w(TAG, "could not publish " + outcome.failedName + ": " + outcome.failure);
-                        skipped.add(outcome.failedName);
-                        if (reason.isEmpty() && outcome.failure != null) {
-                            reason = outcome.failure.getMessage() == null
-                                    ? outcome.failure.toString() : outcome.failure.getMessage();
-                        }
-                    }
-                }
-                for (Entry e : inSenderOrder(byIndex)) {
-                    entries.add(e);
-                    landed += e.size;
-                }
-                if (got.interrupted) {
-                    Thread.currentThread().interrupt();
-                    if (reason.isEmpty()) {
-                        reason = "publish interrupted";
-                    }
-                }
-            } else {
-                for (PendingItem item : pending) {
-                    try {
-                        Entry entry = commitPending(resolver, item, false, 0);
-                        entries.add(entry);
-                        landed += entry.size;
-                    } catch (IOException | RuntimeException failure) {
-                        Log.w(TAG, "could not publish " + item.name + ": " + failure);
-                        skipped.add(item.name);
-                        if (reason.isEmpty()) {
-                            reason = failure.getMessage() == null ? failure.toString() : failure.getMessage();
-                        }
-                    }
+            // 不足 4 份时逐个顺序提交。规则见 commitAll。
+            if (pending.size() >= 4 && pool == null) {
+                pool = Executors.newFixedThreadPool(Math.min(4, pending.size()));
+            }
+            Committed phase = commitAll(pending, pending.size() >= 4 ? pool : null,
+                    (item, unique, salt) -> commitSafely(resolver, item, unique, salt),
+                    item -> abandon(resolver, java.util.Collections.singletonList(item)));
+            entries.addAll(phase.entries);
+            landed += phase.landed;
+            skipped.addAll(phase.skipped);
+            if (reason.isEmpty()) {
+                reason = phase.reason;
+            }
+            if (phase.interrupted) {
+                Thread.currentThread().interrupt();
+                if (reason.isEmpty()) {
+                    reason = "publish interrupted";
                 }
             }
             long afterCommitNs = System.nanoTime();
@@ -566,7 +481,9 @@ public final class Publish {
             return PrepareOutcome.ok(new PendingItem(
                     spec.source, spec.fileName, spec.directory, uri, expectedSize,
                     lowerSrc, lowerDst, spec.renamedInPrepare));
-        } catch (IOException | RuntimeException failure) {
+        } catch (Throwable failure) {
+            // An Error as well: the row would stay IS_PENDING, and no caller has its Uri to remove
+            // it. Nothing has been moved into it yet, so it holds nothing but a placeholder.
             if (uri != null) {
                 try {
                     resolver.delete(uri, null, null);
@@ -586,8 +503,10 @@ public final class Publish {
         final String lowerSrc;
         final String lowerDst;
         final boolean renamedInPrepare;
-        boolean fastMoved;
+        volatile boolean fastMoved;
         volatile boolean hitUniqueLimit;
+        /** Its IS_PENDING=0 went through: the row is published, whatever is thrown after. */
+        volatile boolean committed;
 
         PendingItem(File source, String name, String directory, Uri uri,
                     long expectedSize, String lowerSrc, String lowerDst, boolean renamedInPrepare) {
@@ -658,14 +577,166 @@ public final class Publish {
         return out;
     }
 
-    /** Best effort: the IS_PENDING rows of items that will not be committed go. */
+    /**
+     * A row may be deleted only while its bytes are still in staging. A committed row is the
+     * received file in the library; one a fast move filled -- or whose staged source is gone, the
+     * move's answer lost -- may hold the only copy. Kept, a row that is still IS_PENDING stays
+     * hidden, and MediaProvider expires it; deleted, the file would be gone.
+     */
+    static boolean mayDelete(PendingItem item) {
+        return !item.committed && !item.fastMoved && item.source != null && item.source.exists();
+    }
+
+    /** Best effort: the IS_PENDING rows of items that will not be committed go, those that may (mayDelete). */
     private static void abandon(ContentResolver resolver, List<PendingItem> items) {
         for (PendingItem item : items) {
+            if (!mayDelete(item)) {
+                Log.w(TAG, "not deleting the row of " + item.name + ": its bytes are only there"
+                        + (item.committed ? " (published)" : item.fastMoved ? " (moved)" : " (staged copy gone)"));
+                continue;
+            }
             try {
                 resolver.delete(item.uri, null, null);
             } catch (RuntimeException ignored) {
                 // The row stays pending, invisible to the media library; MediaProvider expires it.
             }
+        }
+    }
+
+    /** One commit of the commit phase ({@link #commitSafely} on the phone). */
+    interface Committer {
+        CommitOutcome commit(PendingItem item, boolean preferUniqueName, int salt);
+    }
+
+    /** What the commit phase gave: the entries in the sender's order and their bytes, what was not saved, the first reason, an interrupt. */
+    static final class Committed {
+        final List<Entry> entries = new ArrayList<>();
+        final List<String> skipped = new ArrayList<>();
+        long landed;
+        String reason = "";
+        boolean interrupted;
+    }
+
+    /**
+     * 阶段 3: every pending item committed through {@code commit}, the entries in the sender's
+     * order (pending's) whichever thread committed them -- the card lists the files as they were
+     * sent. With {@code pool} (4 or more files): different target names in parallel; a group of
+     * one name on the calling thread in order, keeping the system's own (1)..(32), until one of
+     * them meets the 32-name limit, after which the rest of that group goes to the pool with a
+     * unique name at once (no nested get, so no deadlock). Without: one after another, as named.
+     *
+     * <p>A commit that throws -- an Error included, which commitSafely does not catch -- is the one
+     * file's: no worker is left running, the others are reported. That file is saved if its row
+     * was published before the throw (said under the name asked for); otherwise not, and its row
+     * goes ({@code delete}) only if {@link #mayDelete} allows -- never a committed or moved one.
+     */
+    static Committed commitAll(List<PendingItem> pending, ExecutorService pool, Committer commit,
+                               java.util.function.Consumer<PendingItem> delete) {
+        Committed out = new Committed();
+        Entry[] byIndex = new Entry[pending.size()];
+        java.util.IdentityHashMap<PendingItem, Integer> indexOf = new java.util.IdentityHashMap<>();
+        for (int i = 0; i < pending.size(); i++) {
+            indexOf.put(pending.get(i), i);
+        }
+        if (pool == null) {
+            for (PendingItem item : pending) {
+                commitHere(out, byIndex, indexOf, item, commit, delete, false, 0);
+            }
+        } else {
+            List<Future<CommitOutcome>> futures = new ArrayList<>(pending.size());
+            List<PendingItem> futureItems = new ArrayList<>(pending.size());
+            List<List<PendingItem>> dupGroups = new ArrayList<>();
+            for (List<PendingItem> group : groupByTargetKey(pending).values()) {
+                if (group.size() == 1) {
+                    PendingItem single = group.get(0);
+                    futures.add(pool.submit(() -> commit.commit(single, false, 0)));
+                    futureItems.add(single);
+                } else {
+                    dupGroups.add(group);
+                }
+            }
+            int saltSeq = 1;
+            for (List<PendingItem> group : dupGroups) {
+                boolean saturated = false;
+                for (PendingItem item : group) {
+                    if (saturated) {
+                        int salt = saltSeq++;
+                        futures.add(pool.submit(() -> commit.commit(item, true, salt)));
+                        futureItems.add(item);
+                        continue;
+                    }
+                    commitHere(out, byIndex, indexOf, item, commit, delete, false, saltSeq++);
+                    if (item.hitUniqueLimit) {
+                        saturated = true;
+                    }
+                }
+            }
+            // Every worker is waited for, interrupt or not: none may still be renaming rows after
+            // this returns; what landed is reported, the interrupt is passed on.
+            Gathered<CommitOutcome> got = gatherAll(futures);
+            for (int i = 0; i < futures.size(); i++) {
+                PendingItem item = futureItems.get(i);
+                CommitOutcome outcome = got.results.get(i);
+                if (outcome == null) {
+                    thrown(out, byIndex, indexOf, item, got.errors.get(i), delete);
+                } else {
+                    take(out, byIndex, indexOf, item, outcome);
+                }
+            }
+            out.interrupted = got.interrupted;
+        }
+        for (Entry e : inSenderOrder(byIndex)) {
+            out.entries.add(e);
+            out.landed += e.size;
+        }
+        return out;
+    }
+
+    private static void commitHere(Committed out, Entry[] byIndex, java.util.IdentityHashMap<PendingItem, Integer> indexOf,
+                                   PendingItem item, Committer commit, java.util.function.Consumer<PendingItem> delete,
+                                   boolean unique, int salt) {
+        CommitOutcome outcome;
+        try {
+            outcome = commit.commit(item, unique, salt);
+        } catch (Throwable failed) {
+            thrown(out, byIndex, indexOf, item, failed, delete);
+            return;
+        }
+        take(out, byIndex, indexOf, item, outcome);
+    }
+
+    private static void take(Committed out, Entry[] byIndex, java.util.IdentityHashMap<PendingItem, Integer> indexOf,
+                             PendingItem item, CommitOutcome outcome) {
+        if (outcome.entry != null) {
+            byIndex[indexOf.get(item)] = outcome.entry;
+            return;
+        }
+        Log.w(TAG, "could not publish " + outcome.failedName + ": " + outcome.failure);
+        out.skipped.add(outcome.failedName);
+        if (out.reason.isEmpty() && outcome.failure != null) {
+            out.reason = outcome.failure.getMessage() == null
+                    ? outcome.failure.toString() : outcome.failure.getMessage();
+        }
+    }
+
+    private static void thrown(Committed out, Entry[] byIndex, java.util.IdentityHashMap<PendingItem, Integer> indexOf,
+                               PendingItem item, Throwable cause, java.util.function.Consumer<PendingItem> delete) {
+        if (item.committed) {
+            // Published before the throw (the name read back after it is what failed): it is in
+            // the library, and said so under the name asked for.
+            Log.w(TAG, "published " + item.name + ", then: " + cause);
+            byIndex[indexOf.get(item)] = new Entry(item.name, strip(item.directory), item.expectedSize, item.uri);
+            return;
+        }
+        Log.w(TAG, "could not publish " + item.name + ": " + cause);
+        if (mayDelete(item)) {
+            delete.accept(item);
+        } else {
+            Log.w(TAG, "keeping the pending row of " + item.name + ": its bytes are only there");
+        }
+        out.skipped.add(item.name);
+        if (out.reason.isEmpty()) {
+            out.reason = String.valueOf(cause);
         }
     }
 
@@ -746,6 +817,7 @@ public final class Publish {
                 if (resolver.update(item.uri, committed, null, null) != 1) {
                     throw new IOException(L10n.fmt("保存「%s」失败", "儲存「%s」失敗", "Failed to save %s", "「%s」の保存に失敗しました", "'%s' 저장 실패", item.name));
                 }
+                item.committed = true;
             } catch (IllegalStateException taken) {
                 // Android 14–17 的 MediaProvider 在 insert(IS_PENDING=1) 阶段只建临时
                 // `.pending-<ts>-<name>`（必然唯一，不会触发重名上限），真正校验 32 次同名
@@ -773,6 +845,7 @@ public final class Publish {
                     try {
                         if (resolver.update(item.uri, retry, null, null) == 1) {
                             updated = true;
+                            item.committed = true;
                             break;
                         }
                     } catch (IllegalStateException again) {
@@ -784,10 +857,15 @@ public final class Publish {
                 }
             }
         } catch (IOException | RuntimeException failure) {
-            try {
-                resolver.delete(item.uri, null, null);
-            } catch (RuntimeException ignored) {
-                // 删不掉也不能盖住真正的原因，那一行本来就还挂着 IS_PENDING，媒体库看不见它。
+            if (mayDelete(item)) {
+                try {
+                    resolver.delete(item.uri, null, null);
+                } catch (RuntimeException ignored) {
+                    // 删不掉也不能盖住真正的原因，那一行本来就还挂着 IS_PENDING，媒体库看不见它。
+                }
+            } else {
+                // A moved item's bytes are in this row and nowhere else: kept, still IS_PENDING.
+                Log.w(TAG, "keeping the pending row of " + item.name + ": the moved file is only there");
             }
             throw failure;
         }
@@ -811,12 +889,12 @@ public final class Publish {
         return new Entry(finalName, strip(finalDirectory), copied, item.uri);
     }
 
-    private static final class CommitOutcome {
+    static final class CommitOutcome {
         final Entry entry;
         final String failedName;
         final Throwable failure;
 
-        private CommitOutcome(Entry entry, String failedName, Throwable failure) {
+        CommitOutcome(Entry entry, String failedName, Throwable failure) {
             this.entry = entry;
             this.failedName = failedName;
             this.failure = failure;
@@ -875,7 +953,7 @@ public final class Publish {
      * {@code su} 脚本中批量原子 {@code mv} 并一次性还原属主/权限/SELinux 标签；单条失败仅影响该条，
      * 由调用方回退流式写入。
      */
-    private static void tryBatchFastMove(List<PendingItem> pending) {
+    private static void tryBatchFastMove(ContentResolver resolver, List<PendingItem> pending) {
         List<PendingItem> candidates = new ArrayList<>();
         for (PendingItem item : pending) {
             if (item.lowerSrc != null && item.lowerDst != null) {
@@ -945,7 +1023,7 @@ public final class Publish {
                 for (int idx : batchIndices) {
                     batch.add(candidates.get(idx));
                 }
-                int found = reconcileMoved(batch);
+                int found = reconcileMoved(batch, item -> rowSize(resolver, item));
                 if (found > 0) {
                     Log.w(TAG, "零拷贝：" + found + " 份已经搬走但没收到脚本回答，按已就位处理");
                     movedCount += found;
@@ -961,17 +1039,36 @@ public final class Publish {
 
     /**
      * Marks as moved every item of {@code batch} whose staged source no longer exists although no
-     * FM_OK said so: only the fast move takes it away. Returns how many it marked.
+     * FM_OK said so -- only the fast move takes it away -- and whose target ({@code targetSize},
+     * -1 when it cannot be read) holds every byte. Returns how many it marked. One whose target
+     * does not is neither published (a truncated file would) nor streamed (there is no source);
+     * its row is kept, the bytes it has being the only ones left (mayDelete).
      */
-    static int reconcileMoved(List<PendingItem> batch) {
+    static int reconcileMoved(List<PendingItem> batch, java.util.function.ToLongFunction<PendingItem> targetSize) {
         int n = 0;
         for (PendingItem item : batch) {
-            if (!item.fastMoved && item.source != null && !item.source.exists()) {
+            if (item.fastMoved || item.source == null || item.source.exists()) {
+                continue;
+            }
+            long size = targetSize.applyAsLong(item);
+            if (size == item.expectedSize) {
                 item.fastMoved = true;
                 n++;
+            } else {
+                Log.w(TAG, "零拷贝：" + item.name + " 的暂存文件已不在，目标却是 " + size + " B（应为 "
+                        + item.expectedSize + " B）：不当作已就位");
             }
         }
         return n;
+    }
+
+    /** The size of the file behind a pending row of ours, or -1 when it cannot be read. */
+    private static long rowSize(ContentResolver resolver, PendingItem item) {
+        try (android.os.ParcelFileDescriptor fd = resolver.openFileDescriptor(item.uri, "r")) {
+            return fd == null ? -1L : fd.getStatSize();
+        } catch (IOException | RuntimeException unreadable) {
+            return -1L;
+        }
     }
 
     @SuppressWarnings("deprecation")
