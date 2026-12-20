@@ -278,6 +278,15 @@ public final class DriverSetup {
         public boolean driverBusy() {
             return problem.isEmpty() && code == DRIVER_BUSY_RC;
         }
+
+        /**
+         * The script ran and refused because another stack operation held its lock
+         * ({@link #STACK_BUSY_RC} with its {@code STACK_BUSY} line). {@link #problem()} is then the
+         * busy sentence: an answer of the script, to be asked again later, not root's refusal.
+         */
+        public boolean stackBusy() {
+            return code == STACK_BUSY_RC && !detectStackBusy(code, lines).isEmpty();
+        }
     }
 
     /**
@@ -607,8 +616,9 @@ public final class DriverSetup {
         File local = dir(context);
         try {
             unpackRuntimeOnly(context, local);
-        } catch (IOException ignored) {
-            // Fall back to existing script/daemon in files/kernel if assets cannot unpack.
+        } catch (IOException | RuntimeException ignored) {
+            // Fall back to existing script/daemon in files/kernel if assets cannot unpack, for
+            // any reason the asset manager gives (a missing asset is a NotFoundException too).
         }
         String d = local.getAbsolutePath();
         String cmd = "D=" + quote(d) + "\n"

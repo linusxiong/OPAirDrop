@@ -105,7 +105,7 @@ public final class Log {
         if (level >= DEBUG) {
             Diagnostics.write("debug", tag, message);
         }
-        return android.util.Log.v(tag, message);
+        return logcat(android.util.Log.VERBOSE, tag, message);
     }
 
     public static int d(String tag, String message) {
@@ -113,7 +113,7 @@ public final class Log {
         if (level >= DEBUG) {
             Diagnostics.write("debug", tag, message);
         }
-        return android.util.Log.d(tag, message);
+        return logcat(android.util.Log.DEBUG, tag, message);
     }
 
     public static int i(String tag, String message) {
@@ -121,7 +121,7 @@ public final class Log {
         if (level >= INFO) {
             Diagnostics.write("info", tag, message);
         }
-        return android.util.Log.i(tag, message);
+        return logcat(android.util.Log.INFO, tag, message);
     }
 
     public static int w(String tag, String message) {
@@ -129,7 +129,7 @@ public final class Log {
         if (level >= WARN) {
             Diagnostics.write("warn", tag, message);
         }
-        return android.util.Log.w(tag, message);
+        return logcat(android.util.Log.WARN, tag, message);
     }
 
     public static int e(String tag, String message) {
@@ -137,7 +137,20 @@ public final class Log {
         if (level >= ERROR) {
             Diagnostics.write("error", tag, message);
         }
-        return android.util.Log.e(tag, message);
+        return logcat(android.util.Log.ERROR, tag, message);
+    }
+
+    /**
+     * The logcat half. Off the phone -- the JVM the unit tests run on -- {@code android.util.Log} is
+     * a stub whose every method throws; a line that cannot reach logcat is no reason for the code
+     * that wrote it to fail, so a test can drive code that logs (WifiCountry.apply, DriverSetup).
+     */
+    private static int logcat(int priority, String tag, String message) {
+        try {
+            return android.util.Log.println(priority, tag, message);
+        } catch (RuntimeException stub) {
+            return 0;
+        }
     }
 
     /**

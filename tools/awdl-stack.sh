@@ -2659,6 +2659,10 @@ country_tap_refresh() {
 
 cmd_country() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
+    # Every answer below is the script's, not root's refusal: the app tells the two apart by
+    # this line (DriverSetup.detectRootFailure), so a busy lock (23), the framework's no (30)
+    # and an undone code (31) reach WifiCountry as what they are.
+    say 'STACK_SCRIPT_BEGIN'
     mkdir -p "$STATE"
     case "${2:-status}" in
         status)
@@ -5331,6 +5335,7 @@ cmd_link() {
 # and enforces a 2-hour cooldown to avoid repeated Wi-Fi resets in 2.4G-only environments.
 cmd_heal_5g() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
+    say 'STACK_SCRIPT_BEGIN'
     stop_failure_refuses heal-5g && return "$DRIVER_STOP_RC"
     [ -e /sys/module/qca_cld3_peach_v2/parameters/passthru_sta_coexist ] || return 0
     [ ! -e "$PCI/$AWDL_IF" ] || return 0

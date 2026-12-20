@@ -106,6 +106,24 @@ public final class WifiCountry {
             boot = f.getOrDefault("boot", "");
         }
 
+        /**
+         * The status this run of the script printed ({@code COUNTRY country ...}, its last), or
+         * null. The same line the script publishes as {@code files/country-state}, but of this
+         * attempt for certain.
+         */
+        static Status fromLines(java.util.List<String> lines) {
+            if (lines == null) {
+                return null;
+            }
+            for (int i = lines.size() - 1; i >= 0; i--) {
+                String l = lines.get(i);
+                if (l != null && l.startsWith("COUNTRY country ")) {
+                    return parse(l.substring("COUNTRY ".length()));
+                }
+            }
+            return null;
+        }
+
         /** Null for anything that is not such a line. */
         public static Status parse(String line) {
             if (line == null) {
@@ -351,8 +369,9 @@ public final class WifiCountry {
 
     /**
      * Stores {@code code} (empty = follow the system) and applies it now. Blocking (su): never on
-     * the main thread. A choice refused for a busy moment stays stored and is applied later by
-     * {@link #reapplySoon}.
+     * the main thread. A choice the script refused for a busy stack lock (rc 23) stays stored and
+     * is applied again shortly ({@link #retryWhileBusy}); one refused by the app's own gate, by
+     * {@link #reapplySoon} at the next trigger.
      */
     public static Outcome choose(Context context, String code) {
         Context app = context.getApplicationContext();
@@ -392,16 +411,33 @@ public final class WifiCountry {
         if (!APPLYING.compareAndSet(false, true)) {
             return new Outcome(-1, refusal(false, true), readCurrent(app));
         }
+        String what = c.isEmpty() ? "clear" : "set " + c;
         try {
-            DriverSetup.Result r = DriverSetup.country(app, c.isEmpty() ? "clear" : "set " + c);
+            DriverSetup.Result r = DriverSetup.country(app, what);
+            // This attempt's own status line; the published file says the same on a phone.
+            Status mine = Status.fromLines(r.lines());
+            if (r.stackBusy()) {
+                // The script ran, and another stack operation held its lock (rc 23): nothing was
+                // changed -- or, at `undo-pending`, a code that disables 5745 was set and could not
+                // be undone yet. An answer of the script either way, not root's refusal; the same
+                // apply runs again shortly (retryWhileBusy), and that one undoes what is owed.
+                prefs(app).edit().putString(KEY_LAST_PROBLEM, "").apply();
+                Log.i(TAG, "country| " + what + " rc=23: the stack is busy"
+                        + (mine != null && "undo-pending".equals(mine.step) ? ", the undo is owed" : "")
+                        + "; trying again shortly");
+                retryWhileBusy(app);
+                return new Outcome(r.code(), refusal(false, true), mine != null ? mine : readCurrent(app));
+            }
             if (!r.problem().isEmpty()) {
                 // The script did not run (no root, su denied): whatever status there is, it is
                 // not this attempt's.
                 prefs(app).edit().putString(KEY_LAST_PROBLEM, r.problem()).apply();
-                Log.w(TAG, "country| " + (c.isEmpty() ? "clear" : "set " + c) + " did not run: " + r.problem());
+                Log.w(TAG, "country| " + what + " did not run: " + r.problem());
                 return new Outcome(r.code(), r.problem(), null);
             }
+            BUSY_TRIES.set(0);
             prefs(app).edit().putString(KEY_LAST_PROBLEM, "").apply();
+            Status s = mine != null ? mine : readCurrent(app);
             if (c.isEmpty() && r.code() == 0) {
                 prefs(app).edit().putBoolean(KEY_CLEAR_OWED, false).apply();
             }
@@ -409,17 +445,62 @@ public final class WifiCountry {
                 // Undone by the script: follow the system again, and say why.
                 prefs(app).edit().putString(KEY_CODE, "").putBoolean(KEY_CLEAR_OWED, false).apply();
                 Log.w(TAG, "country| " + c + " disables AirDrop's channel; back to the system's code");
-                Status s = readCurrent(app);
                 if (tell && s != null) {
                     toast(app, s.sentence(c));
                 }
             }
-            Log.i(TAG, "country| " + (c.isEmpty() ? "clear" : "set " + c) + " rc=" + r.code());
-            String no2 = r.code() == DriverSetup.STACK_BUSY_RC ? refusal(false, true) : null;
-            return new Outcome(r.code(), no2, readCurrent(app));
+            // 30 (the framework refused) keeps the choice: nothing was changed on the phone, and
+            // the page says the refusal from the status.
+            Log.i(TAG, "country| " + what + " rc=" + r.code());
+            return new Outcome(r.code(), null, s);
         } finally {
             APPLYING.set(false);
         }
+    }
+
+    /** Applies in a row that met the stack lock (rc 23), or the app's gate on a retry; any other answer resets it. */
+    private static final java.util.concurrent.atomic.AtomicInteger BUSY_TRIES =
+            new java.util.concurrent.atomic.AtomicInteger();
+    /** One busy retry waits at a time. */
+    private static final AtomicBoolean BUSY_RETRY = new AtomicBoolean(false);
+    /** Busy retries before the next trigger (an app start, Wi-Fi on, a driver operation) has to do it. */
+    static final int BUSY_TRIES_MAX = 6;
+    /** The first busy retry's wait; each later one waits twice as long, up to ten times this. Tests shorten it. */
+    static volatile long busyRetryUnitMs = 3_000L;
+
+    /** The wait before busy retry {@code n} (1-based): 3, 6, 12, 24, 30, 30 s -- about as long as a driver swap takes, twice. */
+    static long busyRetryDelayMs(int n, long unit) {
+        return Math.min(10 * unit, unit << Math.min(Math.max(n, 1) - 1, 4));
+    }
+
+    /**
+     * After the stack lock refused an apply: the same re-apply again, a little later, while the
+     * tries last. Without it a choice refused for a busy moment -- and, at {@code undo-pending}, a
+     * code left set that disables AirDrop's 5745 -- waited for the next app start or Wi-Fi on.
+     */
+    private static void retryWhileBusy(Context app) {
+        int n = BUSY_TRIES.incrementAndGet();
+        if (n > BUSY_TRIES_MAX) {
+            BUSY_TRIES.set(0);
+            Log.w(TAG, "country| the stack stayed busy through " + BUSY_TRIES_MAX
+                    + " tries; the next app start, Wi-Fi on or driver operation applies it");
+            return;
+        }
+        if (!BUSY_RETRY.compareAndSet(false, true)) {
+            return;
+        }
+        long wait = busyRetryDelayMs(n, busyRetryUnitMs);
+        com.oshare.airdrop.AppExecutors.io().execute(() -> {
+            try {
+                Thread.sleep(wait);
+            } catch (InterruptedException stop) {
+                BUSY_RETRY.set(false);
+                Thread.currentThread().interrupt();
+                return;
+            }
+            BUSY_RETRY.set(false);
+            reapplyNow(app, "the stack was busy, try " + n, true, true);
+        });
     }
 
     private static void toast(Context app, String text) {
@@ -490,26 +571,38 @@ public final class WifiCountry {
         if (reapplyAction(chosen(app), prefs(app).getBoolean(KEY_CLEAR_OWED, false), null, "", true) == null) {
             return;
         }
-        com.oshare.airdrop.AppExecutors.io().execute(() -> {
-            try {
-                for (int i = 0; i < 30; i++) {
-                    if (refusal(SendSession.busy() || Listener.transferring(), DriverSetup.busy()) == null) {
-                        break;
-                    }
-                    Thread.sleep(2_000L);
+        com.oshare.airdrop.AppExecutors.io().execute(() -> reapplyNow(app, why, force, false));
+    }
+
+    /**
+     * The re-apply itself, on the calling (background) thread: up to a minute for a transfer or
+     * the app's own driver operation to end, then whatever {@link #reapplyAction} says now.
+     * {@code afterBusy}: a retry after the stack lock refused; the app's gate still closed then
+     * counts as one more busy try instead of ending it.
+     */
+    private static void reapplyNow(Context app, String why, boolean force, boolean afterBusy) {
+        try {
+            for (int i = 0; i < 30; i++) {
+                if (refusal(SendSession.busy() || Listener.transferring(), DriverSetup.busy()) == null) {
+                    break;
                 }
-                String now = reapplyAction(chosen(app), prefs(app).getBoolean(KEY_CLEAR_OWED, false),
-                        readCurrent(app), StackState.currentBoot(), force);
-                if (now == null) {
-                    return;
-                }
-                Log.i(TAG, "country| re-applying " + (now.isEmpty() ? "clear" : now) + " (" + why + ")");
-                apply(app, now, true);
-            } catch (InterruptedException stop) {
-                Thread.currentThread().interrupt();
-            } catch (Throwable failed) {
-                Log.w(TAG, "country| re-apply failed: " + failed);
+                Thread.sleep(2_000L);
             }
-        });
+            String now = reapplyAction(chosen(app), prefs(app).getBoolean(KEY_CLEAR_OWED, false),
+                    readCurrent(app), StackState.currentBoot(), force);
+            if (now == null) {
+                BUSY_TRIES.set(0);
+                return;
+            }
+            Log.i(TAG, "country| re-applying " + (now.isEmpty() ? "clear" : now) + " (" + why + ")");
+            Outcome o = apply(app, now, true);
+            if (afterBusy && o.code == -1) {
+                retryWhileBusy(app);
+            }
+        } catch (InterruptedException stop) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable failed) {
+            Log.w(TAG, "country| re-apply failed: " + failed);
+        }
     }
 }
