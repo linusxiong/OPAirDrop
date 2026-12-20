@@ -78,4 +78,15 @@ public class RadioSessionTest {
         assertFalse(RadioSession.shouldExecuteDelayedRestore(5, 5, 1, true));
         assertFalse(RadioSession.shouldExecuteDelayedRestore(5, 5, 0, false));
     }
+
+    /** wlan0 is only brought back up when we took it down, or when Wi-Fi itself is on. */
+    @Test
+    public void wlanIsRestoredOnlyWhenWeTookItDownOrWifiIsOn() {
+        assertTrue(RadioSession.restoreWlanAfterSession(true, null));
+        assertTrue(RadioSession.restoreWlanAfterSession(true, false));
+        assertTrue(RadioSession.restoreWlanAfterSession(false, true));
+        // Airplane mode, Wi-Fi switched off, or the switch unreadable: leave it down.
+        assertFalse(RadioSession.restoreWlanAfterSession(false, false));
+        assertFalse(RadioSession.restoreWlanAfterSession(false, null));
+    }
 }

@@ -542,6 +542,7 @@ public final class RadioSession {
                 && (ACTIVE_TRANSFERS.get() > 0 || (session && restoreScheduled))) {
             return;
         }
+        boolean wasPausedByUs = pausedForTransfer;
         TRANSFER_EPOCH.incrementAndGet();
         cancelPendingRestore();
         stopConflictMonitor();
@@ -553,8 +554,36 @@ public final class RadioSession {
             Log.w("OPAirDrop", "射频请求写不进去：" + failed);
         }
         if (isDown()) {
-            action("自动共存：恢复 Wi-Fi 接口连接");
-            bringUp();
+            Boolean wifiOn = wifiEnabled(app);
+            if (restoreWlanAfterSession(wasPausedByUs, wifiOn)) {
+                action("自动共存：恢复 Wi-Fi 接口连接");
+                bringUp();
+            } else {
+                Log.i("OPAirDrop", "射频自动共存：wlan0 是关着的，但不是我们关的、Wi-Fi 也没开（wifi="
+                        + wifiOn + "，飞行模式或用户关了 Wi-Fi），不去拉起");
+            }
+        }
+    }
+
+    /**
+     * 会话变化时 wlan0 是 DOWN，要不要把它拉起来（upstream ede3c9b）。
+     *
+     * <p>只有两种情况是「该拉」：这次是我们为冲突 5G 传输关的；或者 Wi-Fi 总开关是开着的——那样
+     * 的 DOWN 只能是被谁留下的（例如我们关掉之后进程被杀，{@link #pausedForTransfer} 跟着没了）。
+     * 飞行模式、用户关了 Wi-Fi、栈的独占模式关了 Wi-Fi 时 wlan0 本来就该是 DOWN，以前这里照样
+     * {@code ip link set wlan0 up}，在框架背后把接口打开。读不到开关（{@code null}）按「没开」算。
+     */
+    static boolean restoreWlanAfterSession(boolean pausedByUs, Boolean wifiEnabled) {
+        return pausedByUs || Boolean.TRUE.equals(wifiEnabled);
+    }
+
+    /** Wi-Fi 总开关；读不到时 {@code null}。 */
+    private static Boolean wifiEnabled(Context app) {
+        try {
+            android.net.wifi.WifiManager wifi = app.getSystemService(android.net.wifi.WifiManager.class);
+            return wifi == null ? null : wifi.isWifiEnabled();
+        } catch (RuntimeException unreadable) {
+            return null;
         }
     }
 
