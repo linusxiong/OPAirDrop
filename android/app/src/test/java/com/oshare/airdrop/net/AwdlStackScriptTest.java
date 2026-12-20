@@ -1071,6 +1071,10 @@ public class AwdlStackScriptTest {
         return "export SYS_MODULE='" + root + "/sysmodule'; app_dir() { echo '" + app + "'; }; ";
     }
 
+    /** What a driver that can retry a failed stop is said to need (the script's restart_advice / restart_needed). */
+    private static final String RETRY_ADVICE = "stop the driver from the app page (Uninstall) to finish it; restart the phone only if that is refused again";
+    private static final String RETRY_SHORT = "stop it from the app page first, restart only if that is refused";
+
     private String netLog() throws IOException {
         File log = new File(fake, "net");
         return log.isFile() ? read(log) : "";
@@ -1100,6 +1104,8 @@ public class AwdlStackScriptTest {
         String out = sh(env + "link_teardown; echo \"rc=$?\"");
         assertTrue(out, out.endsWith("rc=26"));
         assertTrue(out, out.contains("DRIVER_STOP_FAILED the driver's stop failed:"));
+        // A driver without the retry: nothing but a restart finishes it, and the line says so as it always did.
+        assertTrue(out, out.contains("; nothing deleted or unloaded; the phone needs a restart"));
         assertEquals("iw dev wonder0 ibss leave\nip link set wonder0 down\n", netLog());
         assertEquals("boot-0", read(new File(base, "state/driver-stop-failed")).trim());
         assertTrue(read(new File(base, "state/driver-stop-why")).contains("WonderTap stop failed -110"));
@@ -1307,6 +1313,9 @@ public class AwdlStackScriptTest {
         assertEquals(1, out.split("STOP_RETRY try=", -1).length - 1);
         assertFalse(netLog(), netLog().contains(" del"));
         assertTrue(read(new File(base, "state/driver-stop-why")).trim().endsWith("(retry possible)"));
+        // A driver that can retry: the page's stop finishes it, a restart only after that.
+        assertTrue(out, out.contains("; nothing deleted or unloaded; " + RETRY_ADVICE));
+        assertFalse(out, out.contains("the phone needs a restart"));
         // A person's stop tries a few times before it gives up.
         tearDown();
         setUp();
@@ -1362,6 +1371,8 @@ public class AwdlStackScriptTest {
             // A driver without the retained/teardown parameters cannot say it finished: the mark
             // stands until the restart, as it always did.
             assertFalse(entry + ": " + out, out.contains("DRIVER_STOP_RECOVERED") || out.contains("the driver says now"));
+            assertTrue(entry + ": " + out, out.contains("WonderTap stop failed -110); restart the phone")
+                    && !out.contains("app page"));
         }
         assertTrue(new File(state, "driver-stop-failed").exists());
         assertEquals("", netLog());
@@ -1452,7 +1463,7 @@ public class AwdlStackScriptTest {
                 assertTrue(e[0] + ": " + out, out.endsWith("rc=26"));
                 assertTrue(out, out.contains("DRIVER_STOP_FAILED_EARLIER") && out.contains("(the driver's stop failed:"
                         + " opairshare_wondertap_retained=1 (retry possible)); the driver says now: opairshare_wondertap_retained="
-                        + d[0] + ", " + d[1] + "; restart the phone"));
+                        + d[0] + ", " + d[1] + "; " + RETRY_ADVICE));
                 assertFalse(out, out.contains("DRIVER_STOP_RECOVERED") || out.contains("STOP_RETRY") || out.contains(e[1]));
                 assertTrue(new File(base, "state/driver-stop-failed").exists());
                 assertTrue(read(new File(root, "app/stack-state")).contains(" rc=26 stage=driver-stop "));
@@ -1759,7 +1770,7 @@ public class AwdlStackScriptTest {
     public void aStartTheDriverKeptIsHandledAsAFailedStop() throws Exception {
         String env = failedStartPhone("RTNETLINK answers: Connection timed out");
         String out = sh(env + retryWrite(false) + "link_up; echo \"rc=$? err=$LINK_UP_ERR\"");
-        assertTrue(out, out.endsWith("rc=26 err=the driver kept a failed start; restart needed"));
+        assertTrue(out, out.endsWith("rc=26 err=the driver kept a failed start; " + RETRY_SHORT));
         assertTrue(out, out.contains("START_RETAINED the driver kept a failed start (opairshare_wondertap_retained=1,"
                 + " state=retained reason=init_cleanup"));
         assertEquals(1, out.split("STOP_RETRY try=", -1).length - 1);
@@ -1801,7 +1812,7 @@ public class AwdlStackScriptTest {
     @Test
     public void aWakeWhoseStartTheDriverKeptIsNotAWakeFailure() throws Exception {
         String[] first = {"cmd_wake wake Air", "cmd_wake_iface"};
-        String[] said = {"WAKE_REFUSED the driver kept a failed start; restart needed",
+        String[] said = {"WAKE_REFUSED the driver kept a failed start; " + RETRY_SHORT,
                 "WAKE_IFACE_REFUSED the driver kept a failed start"};
         for (int i = 0; i < first.length; i++) {
             if (i > 0) {

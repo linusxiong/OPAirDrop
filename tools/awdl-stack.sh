@@ -1889,7 +1889,7 @@ mark_stop_failed() {
             printf '%s\n' "$1" > "$_sm/driver-stop-why" 2>/dev/null
         fi
     done
-    say "DRIVER_STOP_FAILED $1; nothing deleted or unloaded; the phone needs a restart"
+    say "DRIVER_STOP_FAILED $1; nothing deleted or unloaded; $(restart_advice 'the phone needs a restart')"
     _ms_counts="pending=$(qca_param opairshare_bridge_pending) submitted=$(qca_param opairshare_bridge_submitted) completed=$(qca_param opairshare_bridge_completed) dropped=$(qca_param opairshare_bridge_dropped) last_status=$(qca_param opairshare_bridge_last_status)"
     note_fault driver-stop-failed "reason=$1
 bridge=$_ms_counts
@@ -1916,7 +1916,7 @@ stop_failure_refuses() {
     stop_failed_this_boot || return 1
     stop_failure_lifted && return 1
     _sr_live=$(stop_state_live) || _sr_live=
-    say "DRIVER_STOP_FAILED_EARLIER $1 refused: the driver could not stop its link earlier in this boot ($(stop_failure_why))${_sr_live:+; the driver says now: $_sr_live}; restart the phone"
+    say "DRIVER_STOP_FAILED_EARLIER $1 refused: the driver could not stop its link earlier in this boot ($(stop_failure_why))${_sr_live:+; the driver says now: $_sr_live}; $(restart_advice 'restart the phone')"
     return 0
 }
 
@@ -1964,6 +1964,26 @@ stop_failure_lifted() {
 }
 
 driver_can_retry() { [ -e "$SYS_MODULE/qca_cld3_peach_v2/parameters/$STOP_RETRY_PARAM" ]; }
+
+# What a person can do about a stop the driver could not make, said where it is refused. A driver
+# that can retry it (STOP_RETRY_PARAM) finishes it at a person's stop -- the page's Uninstall,
+# recover_failed_stop -- so that comes first, and the restart only if that is refused again; an
+# older driver keeps it until the restart, and its lines keep their old words ($1).
+# restart_needed is the short form for one-line reasons.
+restart_advice() {
+    if driver_can_retry; then
+        echo 'stop the driver from the app page (Uninstall) to finish it; restart the phone only if that is refused again'
+    else
+        echo "$1"
+    fi
+}
+restart_needed() {
+    if driver_can_retry; then
+        echo 'stop it from the app page first, restart only if that is refused'
+    else
+        echo 'restart needed'
+    fi
+}
 
 # One write of a write-only driver parameter; its status is the driver's answer.
 qca_param_write() {
@@ -3164,7 +3184,7 @@ link_up() {
     LINK_UP_ERR=
     # `up` would run the vendor init over the context a failed stop retained (wonder_down_checked).
     if stop_failure_refuses 'bringing the link up'; then
-        LINK_UP_ERR='driver stop failed; restart needed'
+        LINK_UP_ERR="driver stop failed; $(restart_needed)"
         return "$DRIVER_STOP_RC"
     fi
     phy=$(find_wonder_phy) || {
@@ -3283,7 +3303,7 @@ link_up() {
         case "$_lu_rc" in
             0) ;;
             "$DRIVER_BUSY_RC") LINK_UP_ERR='frames still with the firmware; try again later'; return "$_lu_rc" ;;
-            *) LINK_UP_ERR='driver stop failed; restart needed'; return "$_lu_rc" ;;
+            *) LINK_UP_ERR="driver stop failed; $(restart_needed)"; return "$_lu_rc" ;;
         esac
         iw phy "$phy" interface add "$AWDL_IF" type ibss 2>/dev/null \
             || { LINK_UP_ERR='interface add failed on retry'; say "$LINK_UP_ERR"; return 1; }
@@ -3379,7 +3399,7 @@ link_up() {
         # The init failed and could not clean up after itself: from here every `up` is refused,
         # and the driver holds what a stop would have to free (start_failure_retained).
         if start_failure_retained "$_lu_u0"; then
-            LINK_UP_ERR='the driver kept a failed start; restart needed'
+            LINK_UP_ERR="the driver kept a failed start; $(restart_needed)"
             return "$DRIVER_STOP_RC"
         fi
         # canoe: after a few failed tap inits ColorOS sets

@@ -1130,7 +1130,8 @@ public final class AwdlPower {
         if (next == WakeRun.Next.HOLD) {
             // The restart met a driver that could not stop: no retry, no "paused" report on top of
             // the script's driver-stop-failed one.
-            Log.w(TAG, "power| the restart's stop failed; no automatic wake until the phone restarts");
+            Log.w(TAG, "power| the restart's stop failed; no automatic wake until the stop is finished (the page's"
+                    + " Uninstall, on a driver that can retry it) or the phone restarts");
             CrashReporter.poll();
             refreshSurfaces(app);
             return;
@@ -1897,10 +1898,11 @@ public final class AwdlPower {
             } else if (verdict == WakeRun.Verdict.STOP_FAILED) {
                 // Not a wake that failed: the driver could not stop its link (a start it kept, or a
                 // stop that failed earlier). The script marked the boot and wrote the receipt that
-                // keeps every later wake off and has the feature page ask for a restart; its slip
+                // keeps every later wake off and has the feature page say what finishes it (the
+                // page's Uninstall on a driver that can retry, else a restart); its slip
                 // is this fault's one report, collected now rather than at the next app start.
-                Log.w(TAG, "power| wake refused: the driver could not stop its link; no automatic"
-                        + " wake until the phone restarts");
+                Log.w(TAG, "power| wake refused: the driver could not stop its link; no automatic wake until"
+                        + " the stop is finished (the page's Uninstall, on a driver that can retry it) or the phone restarts");
                 CrashReporter.poll();
                 refreshSurfaces(app);
             } else if (verdict != null) {

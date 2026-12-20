@@ -1015,14 +1015,18 @@ public final class StackState {
             return detail().contains("retry possible") ? driverStopRetrySentence() : driverStopSentence();
         }
 
-        /** {@link #driverStopSentence()} for a driver that can still finish the stop. */
+        /**
+         * {@link #driverStopSentence()} for a driver that can still finish the stop: the page's
+         * uninstall asks it to (the script's recover_failed_stop), so that comes first, and the
+         * restart only if that is refused again.
+         */
         public static String driverStopRetrySentence() {
             return L10n.tr(
-                    "驱动暂时卸载不了：稍后再点一次卸载，还不行就重启手机",
-                    "驅動暫時無法卸載：稍後再按一次卸載，仍不行就重新啟動手機",
-                    "The driver could not be unloaded yet; tap uninstall again in a moment, or restart the phone",
-                    "ドライバをまだアンロードできません。少し待ってからもう一度アンインストールするか、再起動してください",
-                    "아직 드라이버를 내릴 수 없습니다. 잠시 후 다시 제거를 누르거나 휴대폰을 재시작하세요");
+                    "驱动的停止还没做完：先在本页点「卸载」，让驱动把它做完；仍被拒绝时再重启手机",
+                    "驅動的停止尚未完成：先在本頁點「卸載」，讓驅動把它完成；仍被拒絕時再重新啟動手機",
+                    "The driver has not finished stopping: tap Uninstall on this page to let it finish; restart the phone only if that is refused again",
+                    "ドライバの停止がまだ終わっていません。まずこのページで「アンインストール」をタップして停止を完了させてください。それでも拒否された場合のみ再起動してください",
+                    "드라이버 중지가 아직 끝나지 않았습니다. 먼저 이 페이지에서 '제거'를 눌러 중지를 마치세요. 그래도 거부될 때만 휴대폰을 재시작하세요");
         }
 
         /** The one sentence for {@link #driverStopFailed()}, wherever it is shown. */
