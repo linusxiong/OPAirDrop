@@ -760,6 +760,29 @@ mod ratectl {
         }
     }
 
+    /// Whether one tick's traffic is an outbound transfer: more out than in, and busy.
+    pub fn outbound(rx_delta: u64, tx_delta: u64, busy_bytes: u64) -> bool {
+        tx_delta > rx_delta && tx_delta >= busy_bytes
+    }
+
+    /// Whether a wide vdev that went quiet is re-applied (narrow, then wide) on this tick.
+    ///
+    /// Only after an outbound transfer stalled outright: the second quiet tick, our
+    /// channel in at least ten of the peer's sixteen slots, this wide period having carried
+    /// an outbound transfer, and nothing at all moving either way this tick. Re-applying
+    /// during a receive, whose quiet ticks are the sender's own pauses, interrupted the
+    /// incoming transfer with a narrow vdev. (Upstream cyan-lamp 74ac636, kept on its
+    /// sm8850 branch.)
+    pub fn recover_wide_due(
+        quiet_ticks: u32,
+        slots_149: usize,
+        tx_active: bool,
+        rx_delta: u64,
+        tx_delta: u64,
+    ) -> bool {
+        quiet_ticks == 2 && slots_149 >= 10 && tx_active && rx_delta == 0 && tx_delta == 0
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -781,6 +804,22 @@ mod ratectl {
                 !k.on_turn(true),
                 "went narrow before the window: nothing owed"
             );
+        }
+
+        #[test]
+        fn only_a_stalled_outbound_transfer_is_re_widened() {
+            let busy = 32 * 1024;
+            assert!(outbound(1_000, 4 * busy, busy));
+            assert!(!outbound(4 * busy, busy, busy), "a receive with its acks");
+            assert!(!outbound(0, busy - 1, busy));
+
+            assert!(recover_wide_due(2, 16, true, 0, 0));
+            assert!(!recover_wide_due(2, 16, false, 0, 0), "a receive pausing");
+            assert!(!recover_wide_due(2, 16, true, 0, 120), "acks still moving");
+            assert!(!recover_wide_due(2, 16, true, 300, 0));
+            assert!(!recover_wide_due(1, 16, true, 0, 0), "first quiet tick");
+            assert!(!recover_wide_due(3, 16, true, 0, 0), "once per quiet run");
+            assert!(!recover_wide_due(2, 9, true, 0, 0), "peer mostly away");
         }
     }
 }
@@ -1587,8 +1626,11 @@ mod device {
         busy_bytes: u64,
         wide: bool,
         addba: crate::ratectl::AddbaKick,
+        /// This wide period carried an outbound transfer ([`crate::ratectl::outbound`]).
+        tx_active: bool,
         quiet_ticks: u32,
-        last_bytes: Option<u64>,
+        last_rx: Option<u64>,
+        last_tx: Option<u64>,
         last_tick_us: u64,
         last_boost_us: u64,
     }
@@ -1632,14 +1674,17 @@ mod device {
                 busy_bytes,
                 wide: false,
                 addba: crate::ratectl::AddbaKick::default(),
+                tx_active: false,
                 quiet_ticks: 0,
-                last_bytes: None,
+                last_rx: None,
+                last_tx: None,
                 last_tick_us: now_us,
                 last_boost_us: 0,
             }
         }
 
-        fn read_total_bytes(&self) -> Option<u64> {
+        /// The tunnel's `(rx_bytes, tx_bytes)`.
+        fn read_counters(&self) -> Option<(u64, u64)> {
             let rx = std::fs::read_to_string(&self.rx_path)
                 .ok()?
                 .trim()
@@ -1650,7 +1695,7 @@ mod device {
                 .trim()
                 .parse::<u64>()
                 .ok()?;
-            Some(rx.saturating_add(tx))
+            Some((rx, tx))
         }
 
         fn apply_rate(&self, spec: &[String]) -> bool {
@@ -1764,23 +1809,25 @@ mod device {
             }
             self.last_tick_us = now_us;
             let peer_map = peer_map();
-            let moved = match self.read_total_bytes() {
-                Some(total) => {
-                    let delta = self
-                        .last_bytes
-                        .map(|prev| total.saturating_sub(prev))
-                        .unwrap_or(0);
-                    self.last_bytes = Some(total);
-                    delta
+            let (rx_delta, tx_delta) = match self.read_counters() {
+                Some((rx, tx)) => {
+                    let drx = self.last_rx.map_or(0, |prev| rx.saturating_sub(prev));
+                    let dtx = self.last_tx.map_or(0, |prev| tx.saturating_sub(prev));
+                    self.last_rx = Some(rx);
+                    self.last_tx = Some(tx);
+                    (drx, dtx)
                 }
-                None => 0,
+                None => (0, 0),
             };
+            let moved = rx_delta.saturating_add(tx_delta);
+            let outbound = crate::ratectl::outbound(rx_delta, tx_delta, self.busy_bytes);
             let slots_149 = peer_map.split(',').filter(|s| *s == "149").count();
 
             if !self.wide && moved >= self.busy_bytes {
                 let ok = self.apply_rate(&self.wide_args) || self.apply_rate(&self.wide_args);
                 if ok {
                     self.wide = true;
+                    self.tx_active = outbound;
                     self.quiet_ticks = 0;
                     if self.addba.on_wide(window_open) {
                         let _ = std::fs::write(Self::ADDBA_PARAM, "all:0");
@@ -1795,13 +1842,20 @@ mod device {
                 );
                 let _ = io::stdout().flush();
             } else if self.wide {
+                self.tx_active |= outbound;
                 if moved < self.busy_bytes {
                     self.quiet_ticks += 1;
                 } else {
                     self.quiet_ticks = 0;
                     self.boost_app_cgroups_async(now_us);
                 }
-                if self.quiet_ticks == 2 && slots_149 >= 10 {
+                if crate::ratectl::recover_wide_due(
+                    self.quiet_ticks,
+                    slots_149,
+                    self.tx_active,
+                    rx_delta,
+                    tx_delta,
+                ) {
                     let _ = self.apply_rate(&self.narrow_args);
                     let ok = self.apply_rate(&self.wide_args);
                     println!(
@@ -1813,6 +1867,7 @@ mod device {
                     if ok {
                         self.wide = false;
                         self.addba.cancel();
+                        self.tx_active = false;
                         self.quiet_ticks = 0;
                         let _ = std::fs::write(Self::MODEM_ACTIVE_PARAM, "0");
                     }
@@ -1830,8 +1885,10 @@ mod device {
             }
             self.wide = false;
             self.addba.cancel();
+            self.tx_active = false;
             self.quiet_ticks = 0;
-            self.last_bytes = None;
+            self.last_rx = None;
+            self.last_tx = None;
         }
     }
 
