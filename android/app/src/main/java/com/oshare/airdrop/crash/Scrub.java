@@ -128,6 +128,34 @@ public final class Scrub {
      * 保留结尾的版本：日志尾巴最后几行才是有用的那几行。先按行截出结尾、再脱敏——
      * {@link #text} 的长度上限留的是开头，日志一长，有用的结尾就先被它截没了。
      */
+    /**
+     * Scrubbed, at most {@code max} characters, keeping the start: for text whose first lines are
+     * the point (the first failed attempt's kernel lines), where {@link #tail} would cut them.
+     * Cut at a line break, with a trailing ellipsis line when anything was cut.
+     */
+    public static String head(String raw, int max) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        String r = raw;
+        int keep = max + max / 2;
+        if (r.length() > keep) {
+            int cut = r.lastIndexOf('\n', keep);
+            r = cut > 0 ? r.substring(0, cut + 1) : r.substring(0, keep);
+        }
+        boolean cutRaw = r.length() < raw.length();
+        String s = scrub(r);
+        if (s.length() > max) {
+            int cut = s.lastIndexOf('\n', max - 2);
+            s = cut > 0 ? s.substring(0, cut + 1) : s.substring(0, max - 2);
+            cutRaw = true;
+        }
+        if (!cutRaw) {
+            return s;
+        }
+        return s.endsWith("\n") ? s + "…" : s + "\n…";
+    }
+
     public static String tail(String raw, int max) {
         if (raw == null || raw.isEmpty()) {
             return "";

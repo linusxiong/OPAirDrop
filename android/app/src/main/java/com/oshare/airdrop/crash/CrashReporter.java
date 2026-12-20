@@ -239,6 +239,66 @@ public final class CrashReporter {
         });
     }
 
+    /** One extra of a severe report, with its own budget, trimmed from the end or (head) kept from the start. */
+    public static final class Extra {
+        final String name;
+        final String text;
+        final int max;
+        final boolean head;
+
+        public Extra(String name, String text, int max, boolean head) {
+            this.name = name;
+            this.text = text;
+            this.max = max;
+            this.head = head;
+        }
+
+        public String name() {
+            return name;
+        }
+
+        /** Puts it on {@code event}, scrubbed and trimmed on its own budget. */
+        public void applyTo(CrashEvent event) {
+            if (head) {
+                event.extraTextHead(name, text, max);
+            } else {
+                event.extraText(name, text, max);
+            }
+        }
+    }
+
+    /**
+     * A severe fault whose parts each need their own room: every extra is scrubbed and trimmed
+     * on its own budget, so a long one cannot push a short, decisive one out (one {@code detail}
+     * keeps only its last 8 KB).
+     */
+    public static void severe(String key, String message, List<Extra> extras, String... fingerprint) {
+        if (!admit(key)) {
+            return;
+        }
+        List<CrashEvent.Breadcrumb> crumbs = snapshotRing();
+        List<CrashEvent.Breadcrumb> lines = snapshotLogRing();
+        AppExecutors.io().execute(() -> {
+            try {
+                CrashEvent event = CrashEvent.message(key, message, System.currentTimeMillis(),
+                        env(crumbs, null));
+                event.tag("fault", key);
+                event.extraText("app_log", formatLog(lines), APP_LOG_MAX);
+                for (Extra x : extras) {
+                    x.applyTo(event);
+                }
+                String[] fp = new String[fingerprint.length + 1];
+                fp[0] = key;
+                System.arraycopy(fingerprint, 0, fp, 1, fingerprint.length);
+                event.fingerprint(fp);
+                queue(event);
+                flush();
+            } catch (Throwable failed) {
+                android.util.Log.w(TAG, "crash-report| severe() failed", failed);
+            }
+        });
+    }
+
     /** 没有异常可带的严重故障。{@code detail} 是附加文本（如脚本输出尾巴），会脱敏、截尾。 */
     public static void severe(String key, String message, String detail, String... fingerprint) {
         if (!admit(key)) {

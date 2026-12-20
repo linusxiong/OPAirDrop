@@ -1132,18 +1132,13 @@ public final class AwdlPower {
             // 到这一步本机对附近设备已经隐身，且不会自己恢复：这是要上报的那种故障。报告收集时内核
             // 日志的尾巴只剩最后几次；决定性的往往是第一次（报告 B 里第一次的 EBUSY），所以带上
             // 脚本给第一次留下的那几行，还有这一串里重启栈的结果。
-            String first = readSmallFile(new java.io.File(app.getFilesDir(), WAKE_FAIL_FILE), 16 * 1024);
-            if (keptFirst != null && !keptFirst.isEmpty()) {
-                first = keptFirst + (first.isEmpty() ? "" : "--- first failure after the restart ---\n" + first);
-            }
-            String detail = Policy.pausedReportDetail(failure, first, restart);
+            String now = readSmallFile(new java.io.File(app.getFilesDir(), WAKE_FAIL_FILE), 16 * 1024);
+            java.util.List<CrashReporter.Extra> extras = Policy.pausedReportExtras(failure, keptFirst, now, restart);
+            String title = "AWDL wake failed " + failures + " times in a row; automatic wake paused";
             if (failure == null) {
-                CrashReporter.severe("awdl-wake-paused",
-                        "AWDL wake failed " + failures + " times in a row; automatic wake paused", detail);
+                CrashReporter.severe("awdl-wake-paused", title, extras);
             } else {
-                CrashReporter.severe("awdl-wake-paused",
-                        "AWDL wake failed " + failures + " times in a row; automatic wake paused", detail,
-                        failure);
+                CrashReporter.severe("awdl-wake-paused", title, extras, failure);
             }
             return;
         }
@@ -1528,24 +1523,47 @@ public final class AwdlPower {
         }
 
         /**
-         * The {@code detail} of the "automatic wake paused" report: the last failure, the first
-         * failure's kernel lines the script kept ({@code wake-fail-first}; the report's own kernel
-         * log tail only reaches the last attempts), and the restart, if one was made.
+         * The "automatic wake paused" report's own extras, each on its own budget so that nothing
+         * decisive is cut: the last failure and the restart's answer (short, first), the first
+         * failure's slip head (who, why, when) and its kernel lines kept from the start (the first
+         * lines are the point: report B's EBUSY), and the first failure after the restart only
+         * when it is another slip. {@code keptBeforeRestart} is the slip as it was before the
+         * restart, {@code fileNow} the slip file now; the same slip is never sent twice.
          */
-        static String pausedReportDetail(String lastFailure, String firstFailureFile, String restart) {
-            StringBuilder sb = new StringBuilder();
-            sb.append("last failure: ").append(lastFailure == null ? "not at link_up" : lastFailure).append('\n');
-            sb.append("stack restart: ").append(restart == null ? "not tried" : restart).append('\n');
-            sb.append("--- first failure (awdl-stack.sh wake-fail-first) ---\n");
-            if (firstFailureFile == null || firstFailureFile.isEmpty()) {
-                sb.append("none kept\n");
-            } else {
-                sb.append(firstFailureFile);
-                if (!firstFailureFile.endsWith("\n")) {
-                    sb.append('\n');
+        static java.util.List<CrashReporter.Extra> pausedReportExtras(String lastFailure,
+                String keptBeforeRestart, String fileNow, String restart) {
+            String first = keptBeforeRestart != null && !keptBeforeRestart.isEmpty() ? keptBeforeRestart : fileNow;
+            String later = keptBeforeRestart != null && !keptBeforeRestart.isEmpty()
+                    && fileNow != null && !fileNow.isEmpty() && !fileNow.equals(keptBeforeRestart) ? fileNow : null;
+            java.util.List<CrashReporter.Extra> x = new java.util.ArrayList<>();
+            x.add(new CrashReporter.Extra("wake_last_failure",
+                    lastFailure == null ? "not at link_up" : lastFailure, 512, false));
+            x.add(new CrashReporter.Extra("wake_restart", restart == null ? "not tried" : restart, 1024, false));
+            String[] f = splitSlip(first);
+            x.add(new CrashReporter.Extra("wake_first_failure", f[0].isEmpty() ? "none kept" : f[0], 512, true));
+            if (!f[1].isEmpty()) {
+                x.add(new CrashReporter.Extra("wake_first_kernel", f[1], 8 * 1024, true));
+            }
+            if (later != null) {
+                String[] l = splitSlip(later);
+                x.add(new CrashReporter.Extra("wake_after_restart", l[0], 512, true));
+                if (!l[1].isEmpty()) {
+                    x.add(new CrashReporter.Extra("wake_after_restart_kernel", l[1], 3 * 1024, true));
                 }
             }
-            return sb.toString();
+            return x;
+        }
+
+        /** A wake-fail-first slip as {head, kernel lines}: the script writes them around a {@code ---} line. */
+        static String[] splitSlip(String slip) {
+            if (slip == null || slip.isEmpty()) {
+                return new String[] {"", ""};
+            }
+            int sep = slip.indexOf("\n---\n");
+            if (sep < 0) {
+                return new String[] {slip.trim(), ""};
+            }
+            return new String[] {slip.substring(0, sep).trim(), slip.substring(sep + 5)};
         }
 
         /** 链路没起来时，按失败退避判断此刻能不能再自动试一次唤醒。 */

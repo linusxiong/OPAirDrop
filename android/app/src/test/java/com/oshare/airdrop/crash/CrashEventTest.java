@@ -242,6 +242,22 @@ public class CrashEventTest {
 
     // ------------------------------------------------------------------ 事件
 
+    /** head keeps the start, cut at a line, and says it cut; short text passes as it is. */
+    @Test
+    public void headKeepsTheStart() {
+        assertEquals("first\nsecond\n", Scrub.head("first\nsecond\n", 100));
+        StringBuilder long1 = new StringBuilder("decisive first line\n");
+        for (int i = 0; i < 200; i++) {
+            long1.append("filler line ").append(i).append('\n');
+        }
+        String h = Scrub.head(long1.toString(), 300);
+        assertTrue(h, h.startsWith("decisive first line\nfiller line 0\n"));
+        assertTrue(h, h.endsWith("\n…") && h.length() <= 300);
+        assertFalse(h, h.contains("filler line 199"));
+        // Scrubbed like tail: a MAC is still masked.
+        assertFalse(Scrub.head("peer aa:bb:cc:dd:ee:ff joined\n", 100).contains("aa:bb:cc:dd:ee:ff"));
+    }
+
     private static CrashEvent.Env env() {
         CrashEvent.Env env = new CrashEvent.Env();
         env.release = "com.oshare.airdrop.sm8850@1.0.6.4-sm8850";

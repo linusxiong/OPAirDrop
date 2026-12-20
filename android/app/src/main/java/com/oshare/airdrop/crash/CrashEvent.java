@@ -340,6 +340,14 @@ public final class CrashEvent {
     }
 
         /** 附加文本，先脱敏、再保留结尾 {@code max} 个字符。 */
+    /** Like {@link #extraText}, keeping the start of {@code text} instead of its end. */
+    public CrashEvent extraTextHead(String key, String text, int max) {
+        if (text != null && !text.isEmpty()) {
+            extra.put(key, Scrub.head(text, max));
+        }
+        return this;
+    }
+
     public CrashEvent extraText(String key, String text, int max) {
         if (text != null && !text.isEmpty()) {
             extra.put(key, Scrub.tail(text, max));

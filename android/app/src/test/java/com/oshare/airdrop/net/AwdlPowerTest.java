@@ -188,18 +188,57 @@ public class AwdlPowerTest {
                 "BOOT_RESULT stack failed boot=4f1c rc=27 stage=driver-busy"));
         assertEquals("rc=27, postponed, the stop found frames still out; nothing unloaded, the link comes back with the next wake: "
                 + "BOOT_RESULT stack failed boot=4f1c rc=27 stage=driver-busy", restart);
-        String detail = AwdlPower.Policy.pausedReportDetail(
-                "link_up: RTNETLINK answers: Operation already in progress", first, restart);
-        assertTrue(detail, detail.startsWith("last failure: link_up: RTNETLINK answers: Operation already in progress\n"
-                + "stack restart: rc=27, postponed, the stop found frames still out"));
-        assertTrue(detail, detail.contains("--- first failure (awdl-stack.sh wake-fail-first) ---\nboot=4f1c\n"));
-        assertTrue(detail, detail.contains("rc=-16 active=0 used=1"));
         assertEquals("rc=25, refused by the script: REBIND_SKIPPED crash guard: autoload stopped (x)",
                 AwdlPower.Policy.restartOutcome(25, false, lines("REBIND_SKIPPED crash guard: autoload stopped (x)")));
         assertEquals("rc=0, link up", AwdlPower.Policy.restartOutcome(0, true, null));
-        String none = AwdlPower.Policy.pausedReportDetail(null, "", null);
-        assertEquals("last failure: not at link_up\nstack restart: not tried\n"
-                + "--- first failure (awdl-stack.sh wake-fail-first) ---\nnone kept\n", none);
+    }
+
+    /** Each part on its own budget, the kernel lines kept from the start, and one slip never twice. */
+    @Test
+    public void thePausedReportKeepsEachPartAndNeverRepeatsASlip() {
+        StringBuilder kernel = new StringBuilder();
+        kernel.append("[ 9201.100000][T5] OPAIRSHARERXAUTO: start vdev=2 rc=-16 active=0 used=1\n");
+        for (int i = 0; i < 300; i++) {
+            kernel.append("[ 9202.").append(i).append("][T5] OPAIRSHARECOEX: mode=7 pcl_channels=1 line ").append(i).append('\n');
+        }
+        String first = "boot=4f1c\nentry=wake-iface\nreason=RTNETLINK answers: Device or resource busy\n"
+                + "at=1766150216\n---\n" + kernel;
+        String last = "link_up: RTNETLINK answers: Operation already in progress";
+        java.util.List<com.oshare.airdrop.crash.CrashReporter.Extra> x =
+                AwdlPower.Policy.pausedReportExtras(last, first, first, "rc=1, link still down");
+        assertEquals("[wake_last_failure, wake_restart, wake_first_failure, wake_first_kernel]",
+                names(x).toString());
+        // Through a real event: the decisive lines survive, the budget holds.
+        com.oshare.airdrop.crash.CrashEvent ev = com.oshare.airdrop.crash.CrashEvent.message("k", "m", 0L,
+                new com.oshare.airdrop.crash.CrashEvent.Env());
+        for (com.oshare.airdrop.crash.CrashReporter.Extra e : x) {
+            e.applyTo(ev);
+        }
+        String json = ev.toJson();
+        assertTrue(json, json.contains("Operation already in progress"));
+        assertTrue(json, json.contains("rc=1, link still down"));
+        assertTrue(json, json.contains("reason=RTNETLINK answers: Device or resource busy"));
+        assertTrue(json, json.contains("rc=-16 active=0 used=1"));
+        assertFalse(json, json.contains("line 299"));
+        assertTrue(json, json.length() < 16 * 1024);
+        // A restart that cleared nothing: the file is the same slip, sent once.
+        assertEquals(0L, names(AwdlPower.Policy.pausedReportExtras(last, first, first, "r")).stream()
+                .filter(n -> n.startsWith("wake_after")).count());
+        // A slip written after the restart is sent too, on its own budget.
+        String after = "boot=4f1c\nentry=wake\nreason=x\nat=2\n---\n[ 9300.0][T5] OPAIRSHAREINIT: stage=rx_auto rc=-114\n";
+        assertEquals("[wake_last_failure, wake_restart, wake_first_failure, wake_first_kernel, wake_after_restart,"
+                + " wake_after_restart_kernel]", names(AwdlPower.Policy.pausedReportExtras(last, first, after, "r")).toString());
+        // No restart, no slip: said, not empty.
+        x = AwdlPower.Policy.pausedReportExtras(null, null, "", null);
+        assertEquals("[wake_last_failure, wake_restart, wake_first_failure]", names(x).toString());
+    }
+
+    private static java.util.List<String> names(java.util.List<com.oshare.airdrop.crash.CrashReporter.Extra> x) {
+        java.util.List<String> n = new java.util.ArrayList<>();
+        for (com.oshare.airdrop.crash.CrashReporter.Extra e : x) {
+            n.add(e.name());
+        }
+        return n;
     }
 
     @Test

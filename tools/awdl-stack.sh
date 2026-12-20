@@ -5019,7 +5019,7 @@ cmd_sleep_iface() {
 # attempt the two clocks run together; WAKE_DMESG_SLACK_CS covers the difference.
 WAKE_FAIL_FILE=wake-fail-first
 WAKE_DMESG_RE='wonder|OPAIRSHARE|wondertap|vdev_mgr_start|vdev_start_resp|passthru'
-WAKE_DMESG_MAX=80
+WAKE_DMESG_MAX=32
 WAKE_DMESG_SLACK_CS=100
 
 # The kernel's lines after stamp $1 that match $2, the first $3, each cut to 240 characters.
