@@ -2091,6 +2091,86 @@ public class AwdlStackScriptTest {
         assertEquals(WakeRun.Verdict.RESTART, last);
     }
 
+    /** Replaces the fixture's dmesg with one that counts its calls (fake/dmesg-calls). */
+    private void countKernelLogReads() throws IOException {
+        write(new File(root, "bin/dmesg"), "#!/bin/sh\necho x >> '" + fake + "/dmesg-calls'\ncat '" + root + "/dmesg'\n", true);
+        new File(fake, "dmesg-calls").delete();
+    }
+
+    private int kernelLogReads() throws IOException {
+        File f = new File(fake, "dmesg-calls");
+        int n = f.isFile() ? read(f).split("\n").length : 0;
+        f.delete();
+        return n;
+    }
+
+    /**
+     * Device phase 4: on a boot with a long kernel log (17,568 lines) one read of it costs
+     * 140-150 ms, and the sleep's pre_ms went 130 -> 250. Counted through the real entries
+     * (BEFORE: the counts before this change, measured with the same test; AFTER: now):
+     *
+     * <pre>
+     *                                                     BEFORE  AFTER
+     *   sleep, the driver reports its stop (retained param)   1      0
+     *   sleep, an older driver (no retained param)            2      2   the stamp must come before the down
+     *   a successful wake from sleep                          0      0
+     *   the first failed wake of the boot, after a restart    8      1
+     *   a later failed wake (the slip is kept already)        6      1
+     * </pre>
+     *
+     * The lines each check parses are the same: what is read once is read after the attempt.
+     */
+    @Test
+    public void theHotPathsReadTheKernelLogAtMostOnce() throws Exception {
+        int[] got = new int[5];
+        // Sleep, a driver with the retained parameter: its own word decides, no stamp is needed.
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0);
+        write(new File(root, "sysmodule/qca_cld3_peach_v2/parameters/opairshare_wondertap_retained"), "0\n", false);
+        countKernelLogReads();
+        String out = sh(env + "cmd_sleep; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("STOP_CHECK pending=0 t0=param verdict=ok"));
+        got[0] = kernelLogReads();
+        tearDown();
+        setUp();
+        // Sleep, an older driver: a stamp before the down, the stop's lines after it.
+        env = liveLink(true, DMESG_STOP_FAILED, 0, 0);
+        countKernelLogReads();
+        out = sh(env + "cmd_sleep; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26") && out.contains("verdict=failed"));
+        got[1] = kernelLogReads();
+        tearDown();
+        setUp();
+        // A wake from sleep that works.
+        env = liveLink(true, DMESG_STOP_OK, 0, 0) + wakeablePhone() + lifeStubs();
+        new File(root, "net/wonder0/flags").delete();
+        new File(root, "net/wonder0/carrier").delete();
+        new File(root, "net/wonder0").delete();
+        write(new File(dir(base, "state"), "stack-sleeping"), "1\n", false);
+        countKernelLogReads();
+        out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("STACK_AWAKE"));
+        got[2] = kernelLogReads();
+        tearDown();
+        setUp();
+        // Failed wakes after a firmware restart: the first of the boot (the slip is written), then a later one.
+        env = liveLink(false, "", 0, 0)
+                + "find_wonder_phy() { echo wonder; }; stop_daemon() { :; }; ctl_daemon() { return 1; };"
+                + " link_up() { LINK_UP_ERR='RTNETLINK answers: Device or resource busy'; return 1; }; ";
+        write(new File(root, "dmesg"), "[  150.000000][T1] cnss: fatal: Asserted in wlan_fw.c:1234\n"
+                + "[  200.200000][T5] OPAIRSHAREINIT: start failed stage=sta-connection-in-progress rc=-114 vdev=2\n", false);
+        countKernelLogReads();
+        for (int i = 3; i < 5; i++) {
+            out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+            assertTrue(out, out.endsWith("rc=1") && out.contains("fw-restarted: Wi-Fi restarted, reconnecting")
+                    && out.contains("FW_RESTART_BEFORE_WAKE"));
+            got[i] = kernelLogReads();
+        }
+        assertTrue(read(new File(root, "app/wake-fail-first")).contains("OPAIRSHAREINIT: start failed stage=sta-connection"));
+        assertEquals("sleep(param) sleep(old) wake-ok wake-fail-first wake-fail-later",
+                "0 2 0 1 1", got[0] + " " + got[1] + " " + got[2] + " " + got[3] + " " + got[4]);
+
+    }
+
     /** The station's 6 GHz link from one `iw dev wlan0 link`, into the country status the app reads. */
     @Test
     public void theStationsSixGhzLinkIsReadActiveOrInactive() throws Exception {

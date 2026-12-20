@@ -1833,7 +1833,7 @@ samples=$BRIDGE_SAMPLES"
 
 # The timestamp of this link's start: the last OPAIRSHAREBRIDGESTART, or nothing.
 last_bridge_start() {
-    dmesg 2>/dev/null | awk '/OPAIRSHAREBRIDGESTART:/ { s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s); t = s } END { if (t != "") print t }'
+    klog | awk '/OPAIRSHAREBRIDGESTART:/ { s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s); t = s } END { if (t != "") print t }'
 }
 
 # Did the driver's stop fail? $1 = the kernel log stamp the stop began after; lines at or
@@ -1851,8 +1851,9 @@ driver_stop_failed() {
         DRIVER_STOP_WHY="$STOP_RETAINED_PARAM=$_ds_p"
         return 0
     fi
-    [ -n "${1:-}" ] || return 1
-    DRIVER_STOP_LINES=$(dmesg 2>/dev/null | awk -v t0="$1" -v re="${2:-$STOP_FAIL_RE}" '
+    # No stamp, or none that is a time (`param`: the driver's own word was expected): no lines to judge.
+    case "${1:-}" in ''|*[!0-9.]*) return 1 ;; esac
+    DRIVER_STOP_LINES=$(klog | awk -v t0="$1" -v re="${2:-$STOP_FAIL_RE}" '
         { s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s); if (s + 0 <= t0 + 0) next }
         $0 ~ re { print substr($0, 1, 300) }' | tail -n 6)
     [ -n "$DRIVER_STOP_LINES" ] || return 1
@@ -2076,6 +2077,11 @@ wonder_down_checked() {
     DRIVER_STOP_LINES=
     [ -e "$PCI/$AWDL_IF" ] || return 0
     _wd_c0=$(uptime_cs)
+    # A driver that reports its stop (STOP_RETAINED_PARAM) is judged by that alone
+    # (driver_stop_failed): no kernel log stamp is taken for it -- one read of a long log is
+    # 140-150 ms of every sleep. An older driver's stop is judged by its lines after the stamp.
+    _wd_own=0
+    [ -n "$(qca_param "$STOP_RETAINED_PARAM")" ] && _wd_own=1
     # The stop sets the driver's country to the tap's cached one: make that the current one
     # first, so nothing runs between the frames' verdict and the down (still part of pre_ms).
     iface_up "$AWDL_IF" && tap_country_refresh
@@ -2088,7 +2094,7 @@ wonder_down_checked() {
             link_rejoin || true
             return "$DRIVER_BUSY_RC"
         fi
-        _wd_t0=$(dmesg_now)
+        if [ "$_wd_own" = 1 ]; then _wd_t0=param; else _wd_t0=$(dmesg_now); fi
         _wd_re=$STOP_FAIL_RE
         _wd_d0=$(uptime_cs)
         ip link set "$AWDL_IF" down 2>/dev/null
@@ -2096,7 +2102,7 @@ wonder_down_checked() {
     else
         # Down already: its stop ran at that earlier down. Judge that one, by what a stop says.
         BRIDGE_SAMPLES=down-already
-        _wd_t0=$(last_bridge_start)
+        if [ "$_wd_own" = 1 ]; then _wd_t0=param; else _wd_t0=$(last_bridge_start); fi
         _wd_re=$STOP_FAIL_RE_LIFE
         _wd_d0=$(uptime_cs)
         _wd_d1=$_wd_d0
@@ -3820,11 +3826,33 @@ dump_driver_diag() {
         done
 }
 
+# The kernel log. On a boot that has run for hours it is long (17,568 lines on the phone) and one
+# read costs 140-150 ms, so an operation that parses it several times -- a failed wake: its stage,
+# a firmware restart before it, the slip's lines -- reads it once: klog_hold copies it to a file
+# that klog answers from until klog_drop. Held only after the attempt, so every line after the
+# attempt's stamp is in the copy; never across anything that changes the driver (a rebind drops it
+# first). Unheld, klog is dmesg.
+klog() {
+    if [ -n "${KLOG_HELD:-}" ] && [ -f "$KLOG_HELD" ]; then
+        cat "$KLOG_HELD"
+    else
+        dmesg 2>/dev/null
+    fi
+}
+klog_hold() {
+    KLOG_HELD=$STATE/klog-held.$$
+    dmesg > "$KLOG_HELD" 2>/dev/null || { rm -f "$KLOG_HELD"; KLOG_HELD=; }
+}
+klog_drop() {
+    [ -n "${KLOG_HELD:-}" ] && rm -f "$KLOG_HELD"
+    KLOG_HELD=
+}
+
 # The newest kernel log line's timestamp, on dmesg's own clock. Not /proc/uptime:
 # printk's clock stops in suspend and uptime does not, so on a phone that has
 # slept the two are minutes apart.
 dmesg_now() {
-    dmesg 2>/dev/null | tail -n 1 | sed -n 's/^\[ *\([0-9][0-9]*\.[0-9]*\)\].*/\1/p'
+    klog | tail -n 1 | sed -n 's/^\[ *\([0-9][0-9]*\.[0-9]*\)\].*/\1/p'
 }
 
 # Why the kernel refused one of our modules after the stamp $1, as one phrase
@@ -5576,7 +5604,7 @@ WAKE_DMESG_SLACK_CS=100
 # The kernel's lines after stamp $1 that match $2, the first $3, each cut to 240 characters.
 kernel_lines_since() {
     [ -n "${1:-}" ] || return 0
-    dmesg 2>/dev/null | awk -v t0="$1" -v re="$2" '
+    klog | awk -v t0="$1" -v re="$2" '
         { s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s); if (s + 0 <= t0 + 0) next }
         $0 ~ re { print substr($0, 1, 240) }' | head -n "${3:-$WAKE_DMESG_MAX}"
 }
@@ -5641,7 +5669,7 @@ say_fw_before() {
 # Seconds from this boot's last firmware-restart line to the kernel stamp $1 (0 when it came after
 # it, during the attempt), when it is no more than FW_RECENT_S before it; nothing otherwise.
 fw_restart_before() {
-    dmesg 2>/dev/null | grep -E "$FW_RESTART_RE" | awk -v t0="${1:-0}" -v win="$FW_RECENT_S" '
+    klog | grep -E "$FW_RESTART_RE" | awk -v t0="${1:-0}" -v win="$FW_RECENT_S" '
         { s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s); t = s + 0 }
         END { if (t > 0 && t0 - t <= win) printf "%d", (t0 - t < 0 ? 0 : t0 - t) }'
 }
@@ -5747,14 +5775,17 @@ cmd_wake_iface() {
             stop_failed_answer
             return "$DRIVER_STOP_RC"
         fi
+        klog_hold
         if [ "$_wk_rc" = "$DRIVER_BUSY_RC" ]; then
             wake_busy wake-iface "$_wk_u0"
+            klog_drop
             return "$DRIVER_BUSY_RC"
         fi
         _wk_why=$(wake_failure_reason "$_wk_u0" "$LINK_UP_ERR")
         say_fw_before "$_wk_u0" "$_wk_why"
         say "WAKE_IFACE_FAILED link_up ($_wk_why)"
         note_wake_failure "$_wk_u0" wake-iface "$_wk_why"
+        klog_drop
         return 1
     fi
     FAST_WAKE=
@@ -5851,7 +5882,9 @@ cmd_wake() {
             return "$DRIVER_STOP_RC"
         fi
         if [ "$_wk_rc" = "$DRIVER_BUSY_RC" ]; then
+            klog_hold
             wake_busy wake "$_wk_u0"
+            klog_drop
             return "$DRIVER_BUSY_RC"
         fi
         case "$LINK_UP_ERR" in
@@ -5861,10 +5894,12 @@ cmd_wake() {
                 return $?
                 ;;
         esac
+        klog_hold
         _wk_why=$(wake_failure_reason "$_wk_u0" "${LINK_UP_ERR:-unknown}")
         say_fw_before "$_wk_u0" "$_wk_why"
         say "WAKE_FAILED link_up ($_wk_why)"
         note_wake_failure "$_wk_u0" wake "$_wk_why"
+        klog_drop
         return 1
     fi
     FAST_WAKE=
