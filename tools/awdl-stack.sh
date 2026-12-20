@@ -598,6 +598,7 @@ stack_lock() {
         if mkdir "$STACK_LOCK" 2>/dev/null; then
             echo "$$ ${2:-?}" > "$STACK_LOCK/pid"
             STACK_LOCK_HELD=1
+            klog_sweep
             return 0
         fi
         STACK_LOCK_BUSY=$(stack_lock_holder)
@@ -3840,8 +3841,29 @@ klog() {
     fi
 }
 klog_hold() {
+    klog_sweep
     KLOG_HELD=$STATE/klog-held.$$
     dmesg > "$KLOG_HELD" 2>/dev/null || { rm -f "$KLOG_HELD"; KLOG_HELD=; }
+}
+
+# A run killed between klog_hold and klog_drop leaves its copy -- megabytes of kernel log -- in the
+# state directory. Removed here, at every hold and when an operation takes the stack lock: any copy
+# not ours whose run is gone, or that is older than KLOG_HELD_MAX_S (a hold lasts seconds; a pid
+# alive that long is another process by now).
+KLOG_HELD_MAX_S=${KLOG_HELD_MAX_S:-600}
+klog_sweep() {
+    _ks_now=$(date +%s)
+    for _ks_f in "$STATE"/klog-held.*; do
+        [ -f "$_ks_f" ] || continue
+        _ks_pid=${_ks_f##*.}
+        [ "$_ks_pid" = "$$" ] && continue
+        _ks_m=$(stat -c %Y "$_ks_f" 2>/dev/null || echo 0)
+        if kill -0 "$_ks_pid" 2>/dev/null && [ $((_ks_now - _ks_m)) -lt "$KLOG_HELD_MAX_S" ]; then
+            continue
+        fi
+        rm -f "$_ks_f"
+        say "KLOG_SWEPT ${_ks_f##*/} (left by a run that did not finish)"
+    done
 }
 klog_drop() {
     [ -n "${KLOG_HELD:-}" ] && rm -f "$KLOG_HELD"

@@ -2219,6 +2219,44 @@ public class AwdlStackScriptTest {
 
     }
 
+    /**
+     * A run killed between klog_hold and klog_drop leaves megabytes of kernel log behind. Swept when
+     * an operation takes the stack lock and at every hold: a copy whose run is gone, or one older
+     * than KLOG_HELD_MAX_S, never a live run's fresh one; a failed wake leaves none of its own.
+     */
+    @Test
+    public void copiesOfTheKernelLogLeftByAKilledRunAreSwept() throws Exception {
+        File state = dir(base, "state");
+        // A live run's fresh copy: the JVM's pid, the test shell's parent.
+        String live = sh("echo $PPID").trim();
+        File dead = new File(state, "klog-held.999999");
+        File fresh = new File(state, "klog-held." + live);
+        File oldAlive = new File(state, "klog-held.1");
+        for (File f : new File[] {dead, fresh, oldAlive}) {
+            write(f, "[  1.0] a copy of the kernel log\n", false);
+        }
+        assertTrue(oldAlive.setLastModified(System.currentTimeMillis() - 3_600_000L));
+        // An operation takes the stack lock.
+        String out = sh("stack_lock 0 test && echo LOCKED; stack_unlock");
+        assertTrue(out, out.contains("LOCKED") && out.contains("KLOG_SWEPT klog-held.999999"));
+        assertFalse(dead.exists());
+        assertTrue("a live run's fresh copy stays", fresh.exists());
+        assertFalse("pid 1 is alive, but no hold lasts an hour", oldAlive.exists());
+        // A failed wake: its hold sweeps too, and its own copy is gone when it answers.
+        write(dead, "x\n", false);
+        String env = liveLink(false, "", 0, 0)
+                + "find_wonder_phy() { echo wonder; }; stop_daemon() { :; }; ctl_daemon() { return 1; };"
+                + " link_up() { LINK_UP_ERR='RTNETLINK answers: Device or resource busy'; return 1; }; ";
+        out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=1") && out.contains("KLOG_SWEPT klog-held.999999"));
+        String[] left = state.list((d, n) -> n.startsWith("klog-held."));
+        assertEquals(java.util.Arrays.toString(left), 1, left.length);
+        assertEquals(fresh.getName(), left[0]);
+        // The bundle reads named files from the state directory, never all of it.
+        String bundle = read(new File(System.getProperty("user.dir"), "src/main/java/com/oshare/airdrop/DiagBundle.java"));
+        assertFalse(bundle.contains("kState + \"/*") || bundle.contains("klog-held") || bundle.contains("ls '\" + kState"));
+    }
+
     /** The station's 6 GHz link from one `iw dev wlan0 link`, into the country status the app reads. */
     @Test
     public void theStationsSixGhzLinkIsReadActiveOrInactive() throws Exception {
