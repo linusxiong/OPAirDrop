@@ -102,23 +102,43 @@ pub enum MapVerdict {
 /// and is good for exactly one decision — whether a frame sent now would be heard.
 #[derive(Debug, Clone)]
 struct PeerMap {
-    /// The last shape offered, slot for slot.
-    offered: [u8; SLOTS],
-    /// Consecutive announcements carrying exactly `offered`.
+    /// The slots of the last shape offered that are on this node's channel, one bit per
+    /// slot (`bit i` set iff `slot[i] == channel`).
+    ///
+    /// The mask and not the sixteen bytes, because the mask is all the gate ever asks
+    /// (every reader compares a slot with `channel`): a phone whose access point is not on
+    /// our channel rotates its other slots between that channel, channel 6 and 0 while its
+    /// slots here stay put, and comparing bytes reset `streak` on every such frame, so a
+    /// roam left the old map believed. (Upstream cyan-lamp 3faef7d.)
+    offered_mask: u16,
+    /// Consecutive announcements carrying `offered_mask`.
     streak: u8,
-    /// The shape being obeyed, once `streak` reached [`SEQ_CONFIRM`].
+    /// The shape being obeyed, once `streak` reached [`SEQ_CONFIRM`]: the latest offer
+    /// with `believed_mask`, so a status line shows where the peer's other slots went.
     believed: Option<[u8; SLOTS]>,
+    /// The on-channel slots of `believed`.
+    believed_mask: u16,
     /// When `believed` was applied, for [`SEQ_HOLD_US`].
     applied_us: Option<u64>,
 }
 
 impl PeerMap {
     const EMPTY: PeerMap = PeerMap {
-        offered: [0; SLOTS],
+        offered_mask: 0,
         streak: 0,
         believed: None,
+        believed_mask: 0,
         applied_us: None,
     };
+
+    /// The slots of `slots` that are on `channel`, one bit each.
+    fn mask_for(slots: &[u8; SLOTS], channel: u8) -> u16 {
+        slots
+            .iter()
+            .enumerate()
+            .filter(|(_, &ch)| ch == channel)
+            .fold(0u16, |mask, (i, _)| mask | (1u16 << i))
+    }
 }
 
 /// How often a node must send a presence frame, in time units.
@@ -204,20 +224,25 @@ impl Schedule {
     /// What it does *not* do is copy the map. Only the gate reads it, and only through
     /// [`Schedule::owns_now`].
     pub fn offer_map(&mut self, theirs: [u8; SLOTS], now_us: u64) -> MapVerdict {
-        if !theirs.contains(&self.channel) {
-            self.peer.offered = theirs;
+        // Two offers agree when they put the peer on this channel in the same slots; where
+        // the rest of its slots go is not something the gate asks (see [`PeerMap`]).
+        let mask = PeerMap::mask_for(&theirs, self.channel);
+        if mask == 0 {
+            self.peer.offered_mask = 0;
             self.peer.streak = 0;
             return MapVerdict::Refused;
         }
-        if theirs != self.peer.offered {
-            self.peer.offered = theirs;
+        if mask != self.peer.offered_mask {
+            self.peer.offered_mask = mask;
             self.peer.streak = 1;
             return MapVerdict::Learning(1);
         }
         self.peer.streak = self.peer.streak.saturating_add(1);
-        if self.peer.believed == Some(theirs) {
+        if self.peer.believed.is_some() && self.peer.believed_mask == mask {
             // Already obeying it. Asking the hold rule here would report "held" for a map
-            // that is in force, which reads as a refusal in a status line.
+            // that is in force, which reads as a refusal in a status line. The bytes are
+            // refreshed, the hold timer is not: nothing the gate reads has changed.
+            self.peer.believed = Some(theirs);
             return MapVerdict::Believed;
         }
         if self.peer.streak < SEQ_CONFIRM {
@@ -229,6 +254,7 @@ impl Schedule {
             }
         }
         self.peer.believed = Some(theirs);
+        self.peer.believed_mask = mask;
         self.peer.applied_us = Some(now_us);
         MapVerdict::Adopted
     }
@@ -740,6 +766,43 @@ mod tests {
         assert_eq!(s.peer_map(), None);
         assert_eq!(s.next_owned_us(0), 0);
         assert!(s.owns_now(0), "a refusal is not a silence");
+    }
+
+    #[test]
+    fn other_slots_rotating_do_not_restart_the_streak() {
+        // A phone whose access point is on channel 36 keeps slots 0 and 8 on 149 and moves
+        // its other slots between 36, 6 and 0 from one frame to the next. The slots on our
+        // channel agree, so the third frame is believed instead of none ever being.
+        let mut s = Schedule::anchored(0, 149);
+        let mut f1 = [36u8; SLOTS];
+        let mut f2 = [6u8; SLOTS];
+        let mut f3 = [0u8; SLOTS];
+        for m in [&mut f1, &mut f2, &mut f3] {
+            m[0] = 149;
+            m[8] = 149;
+        }
+        f2[3] = 36;
+        f3[4] = 44;
+        assert_eq!(s.offer_map(f1, 0), MapVerdict::Learning(1));
+        assert_eq!(s.offer_map(f2, 65_536), MapVerdict::Learning(2));
+        assert_eq!(s.offer_map(f3, 131_072), MapVerdict::Adopted);
+        assert_eq!(s.peer_owned_slots(), 2);
+        assert!(s.owns_now(0));
+        assert!(!s.owns_now(SLOT_US));
+        assert!(s.owns_now(8 * SLOT_US));
+        // Still believed as the other slots keep moving, and the bytes follow the latest
+        // frame (the status line shows where the peer went) without touching the hold.
+        assert_eq!(s.offer_map(f1, 196_608), MapVerdict::Believed);
+        assert_eq!(s.peer_map(), Some(&f1));
+        // A shape that moves the slots on our channel is a new shape.
+        let mut moved = f1;
+        moved[4] = 149;
+        assert_eq!(s.offer_map(moved, 262_144), MapVerdict::Learning(1));
+        assert_eq!(
+            s.peer_map(),
+            Some(&f1),
+            "the old belief stands until confirmed"
+        );
     }
 
     /// Believe `map` on the spot: three agreeing announcements, which is what the air
