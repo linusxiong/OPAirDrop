@@ -1031,6 +1031,7 @@ public class AwdlStackScriptTest {
     private String liveLink(boolean up, String stopOutput, int pending, int drainPerSleep) throws Exception {
         File net = dir(root, "net");
         write(new File(dir(net, "wonder0"), "flags"), up ? "0x1003\n" : "0x1002\n", false);
+        write(new File(net, "wonder0/carrier"), up ? "1\n" : "0\n", false);
         write(new File(dir(net, "opairsharerx0"), "flags"), "0x1003\n", false);
         File params = dir(dir(dir(root, "sysmodule"), "qca_cld3_peach_v2"), "parameters");
         write(new File(params, "opairshare_bridge_pending"), pending + "\n", false);
@@ -1051,7 +1052,8 @@ public class AwdlStackScriptTest {
                 + "  'link del '*) rm -rf '" + net + "'/\"$3\" ;;\n"
                 + "esac\nexit 0\n", true);
         write(new File(bin, "iw"), "#!/bin/sh\necho \"iw $*\" >> " + log + "\n"
-                + "case \"$1 $3\" in 'dev del') rm -rf '" + net + "'/\"$2\" ;; esac\nexit 0\n", true);
+                + "case \"$1 $3\" in 'dev del') rm -rf '" + net + "'/\"$2\" ;; esac\n" + IW_IBSS.replace("NET", net + "")
+                .replace("ROOT", root + "") + "exit 0\n", true);
         write(new File(bin, "sleep"), "#!/bin/sh\necho sleep >> '" + fake + "/sleeps'\n"
                 + "f='" + params + "/opairshare_bridge_pending'\n"
                 + "n=$(cat \"$f\"); d=$(cat '" + root + "/drain-per-sleep'); m=$((n - d)); [ \"$m\" -lt 0 ] && m=0\n"
@@ -1070,6 +1072,19 @@ public class AwdlStackScriptTest {
         File app = dir(root, "app");
         return "export SYS_MODULE='" + root + "/sysmodule'; app_dir() { echo '" + app + "'; }; ";
     }
+
+    /**
+     * The fake iw's IBSS, as mac80211 keeps it: a leave takes wonder0's carrier, a join gives it
+     * back (refused while ROOT/join-refused exists), and `iw dev X link` says which.
+     */
+    private static final String IW_IBSS = "case \"$1 $3 $4\" in\n"
+            + "  'dev ibss leave') echo 0 > 'NET'/\"$2\"/carrier 2>/dev/null ;;\n"
+            + "  'dev ibss join') [ -e 'ROOT/join-refused' ] && exit 1; echo 1 > 'NET'/\"$2\"/carrier ;;\n"
+            + "esac\n"
+            + "if [ \"$1 $3\" = 'dev link' ]; then\n"
+            + "  if grep -q '^1$' 'NET'/\"$2\"/carrier 2>/dev/null; then echo \"Joined IBSS 00:25:00:ff:94:73 (on $2)\";"
+            + " else echo 'Not connected.'; fi\n"
+            + "fi\n";
 
     /** What a driver that can retry a failed stop is said to need (the script's restart_advice / restart_needed). */
     private static final String RETRY_ADVICE = "stop the driver from the app page (Uninstall) to finish it; restart the phone only if that is refused again";
@@ -1130,7 +1145,12 @@ public class AwdlStackScriptTest {
         String out = sh(liveLink(true, DMESG_STOP_OK, 7, 0) + "link_teardown; echo \"rc=$?\"");
         assertTrue(out, out.endsWith("rc=27"));
         assertTrue(out, out.contains("STOP_CHECK pending=7,7,7,7,7,7,7,7,7 verdict=busy"));
-        assertEquals("iw dev wonder0 ibss leave\n", netLog());
+        // The leave let the frames drain; the stop not tried, the join is given back and checked.
+        assertTrue(out, out.contains("LINK_REJOINED wonder0 joined its IBSS again on 5745"));
+        String calls = netLog();
+        assertTrue(calls, calls.startsWith("iw dev wonder0 ibss leave\niw dev wonder0 ibss join awdl0 5745 ")
+                && calls.endsWith(" fixed-freq 00:25:00:ff:94:73\niw dev wonder0 link\n"));
+        assertEquals("1", read(new File(root, "net/wonder0/carrier")).trim());
         // Eight half seconds: a frame can take 1.5 s to come back during a transfer.
         assertEquals(8, read(new File(fake, "sleeps")).split("\n").length);
         assertFalse(new File(base, "state/driver-stop-failed").exists());
@@ -1171,14 +1191,15 @@ public class AwdlStackScriptTest {
         assertEquals("", slip());
     }
 
-    /** A sleep that meets frames still out stays awake and undoes what it had begun. */
+    /** A sleep that meets frames still out stays awake and undoes what it had begun -- over a link joined again. */
     @Test
     public void aSleepThatMeetsFramesStaysAwake() throws Exception {
         for (String entry : new String[] {"cmd_sleep", "cmd_sleep_iface"}) {
             String env = liveLink(true, DMESG_STOP_OK, 7, 0);
             String out = sh(env + entry + "; echo \"rc=$?\"");
             assertTrue(entry + ": " + out, out.endsWith("rc=27"));
-            assertTrue(entry + ": " + out, out.contains("STACK_AWAKE_KEPT"));
+            assertTrue(entry + ": " + out, out.contains("STACK_AWAKE_KEPT") && out.contains("LINK_REJOINED"));
+            assertEquals(entry, "1", read(new File(root, "net/wonder0/carrier")).trim());
             assertFalse(entry, new File(base, "state/stack-sleeping").exists());
             assertEquals(entry, "1", read(new File(root,
                     "sysmodule/qca_cld3_peach_v2/parameters/passthru_coex_modem_active")).trim());
@@ -2259,8 +2280,7 @@ public class AwdlStackScriptTest {
                 + "case \"$1 $3\" in 'dev del') rm -rf " + net + "/\"$2\" ;; esac\n"
                 + "case \"$1 $3 $4\" in\n"
                 + "  'phy interface add') mkdir -p " + net + "/\"$5\"; echo 0x1002 > " + net + "/\"$5\"/flags ;;\n"
-                + "  'dev ibss join') echo 1 > " + net + "/\"$2\"/carrier ;;\n"
-                + "esac\nexit 0\n", true);
+                + "esac\n" + IW_IBSS.replace("NET", root + "/net").replace("ROOT", root + "") + "exit 0\n", true);
         write(new File(base, "wonder-ven"), "#!/bin/sh\necho \"wonder-ven $*\" >> " + log + "\n"
                 + "if [ \"$2\" = feed ]; then case \"$(cat " + net + "/wonder0/flags 2>/dev/null)\" in *[13579bBdDfF]) exit 1 ;; esac; fi\n"
                 + "exit 0\n", true);
@@ -2346,6 +2366,132 @@ public class AwdlStackScriptTest {
         assertFalse(netLog(), netLog().contains("ip link set wonder0 down") || netLog().contains(" del"));
         // The first one keeps its kernel lines for the report, as any failed wake.
         assertTrue(read(new File(root, "app/wake-fail-first")).contains("reason=frames still with the firmware"));
+    }
+
+    /** Stubs that log the daemon's and the guard's comings and goings to fake/life. */
+    private String lifeStubs() {
+        String log = "'" + fake + "/life'";
+        return "start_daemon() { echo start_daemon >> " + log + "; DAEMON_PID=4242; DAEMON_TUN=up; };"
+                + " stop_daemon() { echo stop_daemon >> " + log + "; }; start_guard() { echo start_guard >> " + log + "; };"
+                + " stop_guard() { echo stop_guard >> " + log + "; }; guard_alive() { return 0; }; listening() { return 0; };"
+                + " ensure_tun_route() { :; }; app_uid() { :; }; ";
+    }
+
+    private String life() throws IOException {
+        File f = new File(fake, "life");
+        return f.isFile() ? read(f) : "";
+    }
+
+    /**
+     * The phone, device phase 3: a transfer under way, wonder0 had left its IBSS, and `boot` met
+     * the frames where it rebuilds the vif. It used to answer `stack up` rc 0 over a vif that was
+     * `Not connected.` (0.4 MB/s for ten minutes). Now: no success -- 27, no receipt -- and the
+     * link really as it was: joined again and checked. When the join cannot be had, the stack
+     * sleeps with no daemon on the vif, and the app's next wake rebuilds the link.
+     */
+    @Test
+    public void aBootThatMeetsFramesOutIsNoSuccessAndLeavesTheLinkJoinedOrAsleep() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 7, 0) + wakeablePhone() + lifeStubs();
+        File state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        String up = "stack up boot=boot iface=wonder0 freq=5745 ll=none wifi=1 daemon=4242 tun=up\n";
+        write(new File(root, "app/stack-state"), up, false);
+        // It had left its IBSS before the boot.
+        write(new File(root, "net/wonder0/carrier"), "0\n", false);
+        String out = sh(env + "cmd_boot boot Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=27"));
+        assertTrue(out, out.contains("feed refused; recreating the interface and retrying once")
+                && out.contains("verdict=busy") && out.contains("DRIVER_BUSY "));
+        assertTrue(out, out.contains("LINK_REJOINED wonder0 joined its IBSS again on 5745")
+                && out.contains("BOOT_LINK_BUSY frames still with the firmware; the link was not rebuilt"));
+        assertFalse(out, out.contains("BOOT_RESULT") || out.contains("stack up"));
+        assertEquals(up, read(new File(root, "app/stack-state")));
+        assertEquals("1", read(new File(root, "net/wonder0/carrier")).trim());
+        assertTrue(sh(env + "link_joined; echo \"rc=$?\"").endsWith("rc=0"));
+        assertFalse(life(), life().contains("start_daemon") || life().contains("stop_daemon"));
+        assertFalse(new File(state, "stack-sleeping").exists());
+        assertEquals(DriverSetup.DRIVER_BUSY_RC, 27);
+        // The join refused: the truth, and a stack the next wake rebuilds.
+        new File(fake, "life").delete();
+        write(new File(root, "net/wonder0/carrier"), "0\n", false);
+        write(new File(root, "join-refused"), "", false);
+        out = sh(env + "cmd_boot boot Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=27"));
+        assertTrue(out, out.contains("LINK_NOT_REJOINED wonder0 could not join its IBSS again (the join on 5745 was refused,"
+                + " carrier=0)"));
+        assertTrue(out, out.contains("LINK_LOST wonder0 is outside its IBSS") && out.contains("the stack sleeps until the next"
+                + " wake rebuilds the link"));
+        assertFalse(out, out.contains("BOOT_RESULT") || out.contains("BOOT_LINK_BUSY"));
+        assertTrue(new File(state, "stack-sleeping").exists());
+        assertTrue(life(), life().contains("stop_guard\nstop_daemon\n") && !life().contains("start_daemon"));
+        assertEquals(up, read(new File(root, "app/stack-state")));
+        // The frames come back, the join is possible again: the app's wake rebuilds the link.
+        new File(root, "join-refused").delete();
+        write(new File(root, "sysmodule/qca_cld3_peach_v2/parameters/opairshare_bridge_pending"), "0\n", false);
+        new File(fake, "net").delete();
+        out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("STACK_AWAKE pid=4242") && out.contains("verdict=ok"));
+        String calls = netLog();
+        assertTrue(calls, calls.indexOf("iw dev wonder0 del") < calls.indexOf("iw phy wonder interface add wonder0 type ibss")
+                && calls.indexOf("iw phy wonder interface add") < calls.lastIndexOf("iw dev wonder0 ibss join awdl0 5745"));
+        assertEquals("1", read(new File(root, "net/wonder0/carrier")).trim());
+        assertFalse(new File(state, "stack-sleeping").exists());
+    }
+
+    /**
+     * A sleep or a stop that met frames still out "keeps the stack awake" only over a link joined
+     * again; otherwise the stack sleeps -- no daemon, no guard on the vif -- through each entry.
+     */
+    @Test
+    public void aBusySleepOrStopKeepsTheStackAwakeOnlyOverAJoinedLink() throws Exception {
+        String up = "stack up boot=boot iface=wonder0 freq=5745 ll=none wifi=1 daemon=4242 tun=up\n";
+        for (String entry : new String[] {"cmd_sleep", "cmd_stop", "cmd_sleep_iface"}) {
+            String env = liveLink(true, DMESG_STOP_OK, 7, 0) + lifeStubs();
+            File state = dir(base, "state");
+            write(new File(state, "stack-boot"), "boot-0\n", false);
+            write(new File(root, "app/stack-state"), up, false);
+            String out = sh(env + entry + "; echo \"rc=$?\"");
+            assertTrue(entry + ": " + out, out.endsWith("rc=27") && out.contains("LINK_REJOINED"));
+            assertFalse(entry + ": " + out, out.contains("LINK_LOST"));
+            assertFalse(entry, new File(state, "stack-sleeping").exists());
+            if (!"cmd_sleep_iface".equals(entry)) {
+                assertTrue(entry + ": " + life(), life().contains("start_daemon\nstart_guard\n"));
+            }
+            // The join refused.
+            new File(fake, "life").delete();
+            write(new File(root, "app/stack-state"), up, false);
+            write(new File(root, "join-refused"), "", false);
+            out = sh(env + entry + "; echo \"rc=$?\"");
+            assertTrue(entry + ": " + out, out.endsWith("rc=27") && out.contains("LINK_NOT_REJOINED")
+                    && out.contains("LINK_LOST wonder0 is outside its IBSS"));
+            assertFalse(entry + ": " + out, out.contains("STACK_AWAKE_KEPT"));
+            assertTrue(entry, new File(state, "stack-sleeping").exists());
+            String l = life();
+            assertFalse(entry + ": " + l, l.contains("start_daemon") || l.contains("start_guard"));
+            // sleep-iface is the daemon's own call: its socket and tunnel are closed, it is not stopped here.
+            assertEquals(entry + ": " + l, !"cmd_sleep_iface".equals(entry), l.contains("stop_daemon"));
+            assertEquals(entry, up, read(new File(root, "app/stack-state")));
+            assertFalse(entry + ": " + netLog(), netLog().contains("ip link set wonder0 down"));
+            tearDown();
+            setUp();
+        }
+    }
+
+    /** The guard revives no daemon onto a vif outside its IBSS (said once), and does once it is joined. */
+    @Test
+    public void theGuardRevivesNoDaemonOntoAVifOutsideItsIbss() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0) + lifeStubs() + "note_fault() { :; }; pidof() { return 1; }; ";
+        write(new File(dir(base, "state"), "stack-boot"), "boot-0\n", false);
+        write(new File(dir(dir(root, "net"), "wondertap0"), "carrier"), "1\n", false);
+        write(new File(root, "net/wonder0/carrier"), "0\n", false);
+        String out = sh(env + "revive_n=0; revive_daemon; revive_daemon; echo \"n=$revive_n\"");
+        assertTrue(out, out.endsWith("n=0"));
+        assertEquals(out, 1, out.split("DAEMON_REVIVE_SKIPPED wonder0 is not joined to its IBSS", -1).length - 1);
+        assertEquals("", life());
+        write(new File(root, "net/wonder0/carrier"), "1\n", false);
+        out = sh(env + "revive_n=0; revive_daemon; echo \"n=$revive_n\"");
+        assertTrue(out, out.endsWith("n=1") && out.contains("DAEMON_REVIVE try=1"));
+        assertEquals("start_daemon\n", life());
     }
 
     private void pciWcn7851() throws IOException {

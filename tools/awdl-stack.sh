@@ -1897,9 +1897,14 @@ pack=${PACK_ID:-?} kernel=$(uname -r 2>/dev/null)" "${DRIVER_STOP_LINES:-no kern
 }
 
 # After a teardown that found the frames still out (DRIVER_BUSY_RC) but had already stopped
-# the daemon: the link is still up, so bring the daemon back and say so in the receipt. The
-# guard comes back if something is listening, as after a wake.
+# the daemon: the link is still up and joined again (LINK_KEPT), so bring the daemon back and say
+# so in the receipt. The guard comes back if something is listening, as after a wake. A link that
+# could not be joined again keeps neither: the stack sleeps (link_lost_sleeps), and 1.
 stack_kept_running() {
+    if [ "${LINK_KEPT:-}" != joined ]; then
+        link_lost_sleeps
+        return 1
+    fi
     [ -n "${BOOT_NAME:-}" ] || BOOT_NAME=$(cat "$STATE/boot-name" 2>/dev/null) || BOOT_NAME=
     DAEMON_PID=
     DAEMON_TUN=absent
@@ -2051,9 +2056,18 @@ recover_failed_stop() {
 
 # Takes wonder0 down the checked way and deletes it; $1 = half seconds to give the frames
 # (STOP_DRAIN_TRIES_SLEEP by default). 0: gone (or never there); DRIVER_BUSY_RC: frames still
-# with the firmware, the stop not attempted, wonder0 untouched; DRIVER_STOP_RC: the driver
-# could not stop, and wonder0 is left as it is. One STOP_CHECK line says what was seen.
+# with the firmware, the stop not attempted, wonder0 still up and joined to its IBSS again
+# (LINK_KEPT=joined) or not (=lost, see link_rejoin); DRIVER_STOP_RC: the driver could not stop,
+# and wonder0 is left as it is. One STOP_CHECK line says what was seen.
+#
+# The IBSS is left before the frames' verdict, not after it: the leave is what lets them drain.
+# It takes the carrier away (linkwatch puts the noop qdisc on wonder0, so nothing the stack sends
+# reaches the driver), flushes the stations and stops the beacon -- nothing new enters the bridge
+# while the wait runs, and what is counted is only what was already handed to the firmware. Left
+# joined, a transfer's own frames would keep the count up and the wait would rarely end in
+# anything but busy. So a stop that is not attempted has to give the join back (link_rejoin).
 wonder_down_checked() {
+    LINK_KEPT=
     stop_failure_refuses "taking $AWDL_IF down" && return "$DRIVER_STOP_RC"
     DRIVER_STOP_LINES=
     [ -e "$PCI/$AWDL_IF" ] || return 0
@@ -2067,6 +2081,7 @@ wonder_down_checked() {
             say "STOP_CHECK pending=$BRIDGE_SAMPLES verdict=busy check_ms=$(( ($(uptime_cs) - _wd_c0) * 10 ))"
             say "DRIVER_BUSY frames still with the firmware (opairshare_bridge_pending=$BRIDGE_PENDING); the stop was not attempted, nothing changed"
             note_busy
+            link_rejoin || true
             return "$DRIVER_BUSY_RC"
         fi
         _wd_t0=$(dmesg_now)
@@ -2106,6 +2121,55 @@ wonder_down_checked() {
     rm -f "$STATE/driver-busy"
     iw dev "$AWDL_IF" del 2>/dev/null || ip link del "$AWDL_IF" 2>/dev/null
     return 0
+}
+
+# The IBSS join link_up makes (see there for why every word of it is load bearing): the SSID, the
+# frequency $1, the width (80 MHz in the wide profile, HT20 otherwise), fixed-freq, the BSSID.
+ibss_join() {
+    JOIN_WIDTH=HT20
+    [ "$WIDE_PROFILE" = 1 ] && JOIN_WIDTH=80MHz
+    iw dev "$AWDL_IF" ibss join "$AWDL_SSID" "$1" "$JOIN_WIDTH" fixed-freq "$AWDL_BSSID" 2>/dev/null
+}
+
+# wonder0 in its IBSS: carrier, and `iw dev wonder0 link` not saying `Not connected.`.
+link_joined() {
+    grep -q '^1$' "$PCI/$AWDL_IF/carrier" 2>/dev/null || return 1
+    ! iw dev "$AWDL_IF" link 2>/dev/null | grep -q 'Not connected'
+}
+
+# After a busy verdict (wonder_down_checked): wonder0 joined again as link_up joined it -- on the
+# frequency link_up last noted, 5745 without one -- and checked, so that whoever goes on as if the
+# link were as before ("kept") has a link that is. LINK_KEPT=joined when carrier and `iw link` say
+# so; =lost otherwise, LINK_LOST_WHY saying what was seen (see link_lost_sleeps).
+link_rejoin() {
+    _lr_f=$(cat "$BASE/link-freq" 2>/dev/null)
+    case "$_lr_f" in ''|*[!0-9]*) _lr_f=$SOCIAL_FREQ ;; esac
+    if ibss_join "$_lr_f"; then _lr_j=ok; else _lr_j=refused; fi
+    if wait_carrier "$AWDL_IF" && link_joined; then
+        LINK_KEPT=joined
+        say "LINK_REJOINED $AWDL_IF joined its IBSS again on $_lr_f; the link is as it was before the stop was tried"
+        return 0
+    fi
+    LINK_KEPT=lost
+    LINK_LOST_WHY="the join on $_lr_f was $_lr_j, carrier=$(cat "$PCI/$AWDL_IF/carrier" 2>/dev/null || echo none)"
+    say "LINK_NOT_REJOINED $AWDL_IF could not join its IBSS again ($LINK_LOST_WHY)"
+    return 1
+}
+
+# A teardown answered DRIVER_BUSY_RC and wonder0 could not be joined again (LINK_KEPT=lost). No
+# daemon and no guard go on over a vif outside its IBSS: its tunnel would read to the app as a link
+# that is up, nothing would rebuild it, and the peer would get the 0.4 MB/s the phone measured for
+# ten minutes with `Not connected.`. The stack is marked sleeping, as a postponed restart leaves it
+# (rebind_postponed): no tunnel, so the app's next need wakes it, and the wake rebuilds the link the
+# checked way (link_up: the feed refused on the up vif, wonder_down_checked, a fresh vif). The
+# receipt is left as it is -- this boot's, the sleep said next to it. $1 = keep-daemon when the
+# caller is the daemon itself (sleep-iface: its socket and tunnel are closed already).
+link_lost_sleeps() {
+    date +%s > "$STATE/stack-sleeping"
+    stop_guard || true
+    [ "${1:-}" = keep-daemon ] || stop_daemon || true
+    rm -f "$STATE/boot-running"
+    say "LINK_LOST $AWDL_IF is outside its IBSS ($LINK_LOST_WHY); nothing was unloaded; the stack sleeps until the next wake rebuilds the link"
 }
 
 # The whole link after a stack ran: wonder0 the checked way, then the driver's monitor
@@ -3580,10 +3644,7 @@ link_up() {
         # The width here is mac80211's view, and it is what the peer reads out
         # of the beacons' HT/VHT IEs. HT20 was the only option while the vdev
         # was HT; in the wide profile the join asks for 80 MHz so the two agree.
-        JOIN_WIDTH=HT20
-        [ "$WIDE_PROFILE" = 1 ] && JOIN_WIDTH=80MHz
-        iw dev "$AWDL_IF" ibss join "$AWDL_SSID" "$freq" "$JOIN_WIDTH" fixed-freq "$AWDL_BSSID" 2>/dev/null \
-            || say 'ibss join failed'
+        ibss_join "$freq" || say 'ibss join failed'
         wait_carrier "$AWDL_IF" || say 'carrier still down after 10s'
     fi
 
@@ -3913,8 +3974,7 @@ cmd_stop() {
     case $? in
         0) ;;
         "$DRIVER_BUSY_RC")
-            stack_kept_running
-            [ "$_was_guard" = 1 ] && { start_guard || true; }
+            stack_kept_running && [ "$_was_guard" = 1 ] && { start_guard || true; }
             return "$DRIVER_BUSY_RC"
             ;;
         *)
@@ -4307,6 +4367,17 @@ revive_daemon() {
     # it first, so a link that is already down cannot be resurrected into one.
     [ -e "$PCI/wondertap0" ] || return 0
     same_boot "$STATE/stack-boot" || return 0
+    # Not onto a vif outside its IBSS: the tunnel would read as a link that is up, and nothing
+    # would rebuild it. Without a daemon the app's next need wakes the stack, and that wake
+    # rebuilds the link. Said once for as long as it lasts.
+    if ! grep -q '^1$' "$PCI/$AWDL_IF/carrier" 2>/dev/null; then
+        if [ "${revive_unjoined:-0}" = 0 ]; then
+            say "DAEMON_REVIVE_SKIPPED $AWDL_IF is not joined to its IBSS; no daemon is revived onto it (the next wake rebuilds the link)"
+            revive_unjoined=1
+        fi
+        return 0
+    fi
+    revive_unjoined=0
     if [ "$revive_n" -ge "$DAEMON_REVIVE_MAX" ]; then
         # Said once. Repeating it every tick would bury the line that matters --
         # and the daemon's own reason is still on the last line of its log.
@@ -4642,8 +4713,8 @@ boot_stop_failed() {
 unattended_load() { boot_autoload || [ "${BOOT_REBIND:-}" = 1 ]; }
 
 # The restart's stop found frames still out. Nothing was unloaded or deleted, but the daemon is
-# stopped and wonder0 has left its IBSS (wonder_down_checked leaves before the frames' verdict):
-# the link is down, as after a sleep, and it is left as a sleep leaves it. The sleeping mark, so
+# stopped (wonder0 joined its IBSS again, or could not -- link_rejoin -- and either way the link
+# the wakes could not use is not one to hand back as it stands): it is left as a sleep leaves it. The sleeping mark, so
 # the guard does not revive a daemon onto a link outside the IBSS (its tunnel would read as a
 # link that is up, and nothing would rebuild it). No receipt: the one there is this boot's and
 # not a failure -- the wakes that asked for the restart ran under it -- so the app's next wake
@@ -4655,6 +4726,20 @@ rebind_postponed() {
     stop_guard || true
     rm -f "$STATE/boot-running"
     say 'REBIND_POSTPONED frames still with the firmware; nothing was unloaded; the stack sleeps until the next wake'
+}
+
+# The fast path's link_up met frames still out where it rebuilds the vif (the feed's retry): the
+# link was not rebuilt, so this boot is no success -- no `stack up` for it -- and nothing is broken
+# either: DRIVER_BUSY_RC, as for a stop or a sleep that met them ("try again in a moment"). wonder0
+# joined again: the stack is left as it was before this boot (the daemon as it was, the receipt as
+# it was); not joined: it sleeps until the next wake rebuilds it (link_lost_sleeps).
+boot_link_busy() {
+    rm -f "$STATE/boot-running"
+    if [ "$LINK_KEPT" = joined ]; then
+        say "BOOT_LINK_BUSY frames still with the firmware; the link was not rebuilt and is kept as it was ($AWDL_IF joined again); try again later"
+        return 0
+    fi
+    link_lost_sleeps
 }
 
 # The same exit when the frames were still out: nothing was taken down and nothing is
@@ -4775,7 +4860,9 @@ cmd_boot() {
                 _rebind_why="restart asked for (${REBIND_REASON:-by the app})"
             else
                 LINK_UP_MAX_TRIES=2
-                if link_up; then
+                link_up
+                _fp_rc=$?
+                if [ "$_fp_rc" = 0 ]; then
                     LINK_UP_MAX_TRIES=
                     if [ "$had_vif" = 0 ]; then
                         stop_daemon || true
@@ -4793,6 +4880,10 @@ cmd_boot() {
                 if stop_failed_this_boot; then
                     boot_stop_failed
                     return "$DRIVER_STOP_RC"
+                fi
+                if [ "$_fp_rc" = "$DRIVER_BUSY_RC" ]; then
+                    boot_link_busy
+                    return "$DRIVER_BUSY_RC"
                 fi
                 # link_up 的每个失败出口都写了 LINK_UP_ERR。这里列的都是接口或驱动本身起不来，
                 # 只能整套重绑；空串兜住将来新加却忘了写原因的出口，日志如实写 unknown。
@@ -5326,9 +5417,14 @@ cmd_sleep() {
     case $? in
         0) ;;
         "$DRIVER_BUSY_RC")
-            sleep_busy_undo "$_sl_coex"
-            stack_kept_running
-            [ "$_sl_guard" = 1 ] && { start_guard || true; }
+            # Awake only over a link joined again; otherwise the sleep stands (link_lost_sleeps).
+            if [ "$LINK_KEPT" = joined ]; then
+                sleep_busy_undo "$_sl_coex"
+                stack_kept_running
+                [ "$_sl_guard" = 1 ] && { start_guard || true; }
+            else
+                link_lost_sleeps
+            fi
             return "$DRIVER_BUSY_RC"
             ;;
         *)
@@ -5339,9 +5435,9 @@ cmd_sleep() {
     say 'STACK_SLEEPING wakelocks released'
 }
 
-# A sleep that met frames still out: stays awake. Undoes what it had done -- the
-# `stack-sleeping` mark and the coex flag; the caller brings back the daemon (if it had
-# stopped it) and then the guard -- and the next idle moment tries again.
+# A sleep that met frames still out, over a link joined again (LINK_KEPT=joined): stays awake.
+# Undoes what it had done -- the `stack-sleeping` mark and the coex flag; the caller brings back
+# the daemon (if it had stopped it) and then the guard -- and the next idle moment tries again.
 sleep_busy_undo() {
     rm -f "$STATE/stack-sleeping"
     case "$1" in
@@ -5380,8 +5476,12 @@ cmd_sleep_iface() {
     case $? in
         0) ;;
         "$DRIVER_BUSY_RC")
-            sleep_busy_undo "$_sl_coex"
-            [ "$_sl_guard" = 1 ] && { start_guard || true; }
+            if [ "$LINK_KEPT" = joined ]; then
+                sleep_busy_undo "$_sl_coex"
+                [ "$_sl_guard" = 1 ] && { start_guard || true; }
+            else
+                link_lost_sleeps keep-daemon
+            fi
             return "$DRIVER_BUSY_RC"
             ;;
         *)
@@ -5619,7 +5719,9 @@ cmd_wake() {
         say 'WAKE_SKIPPED driver not loaded'
         return 2
     fi
+    # Up means joined too: a daemon over a vif outside its IBSS is rebuilt below, not kept.
     if [ ! -e "$STATE/stack-sleeping" ] && [ -e "$PCI/$AWDL_IF" ] && \
+       grep -q '^1$' "$PCI/$AWDL_IF/carrier" 2>/dev/null && \
        ctl_daemon >/dev/null 2>&1 && tun_dev >/dev/null 2>&1; then
         ensure_tun_route
         clear_wake_failure
@@ -5629,7 +5731,8 @@ cmd_wake() {
     _wk_u0=$(uptime_cs)
     # If a dormant `awdld` is still alive while waking via fallback `su`, stop it so
     # `start_daemon` launches a fresh active instance attached to the new `wonder0`.
-    if [ -e "$STATE/stack-sleeping" ] || [ ! -e "$PCI/$AWDL_IF" ]; then
+    if [ -e "$STATE/stack-sleeping" ] || [ ! -e "$PCI/$AWDL_IF" ] \
+        || ! grep -q '^1$' "$PCI/$AWDL_IF/carrier" 2>/dev/null; then
         stop_daemon || true
     fi
     rm -f "$STATE/stack-sleeping"
