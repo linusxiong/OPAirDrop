@@ -7,10 +7,17 @@ import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 
 import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -229,5 +236,96 @@ public class DiagBundleTest {
 
         assertTrue(entries.containsKey("pstore.log"));
         assertTrue(entries.get("pstore.log").contains("Kernel panic peer=aa:bb:cc:**:**:**"));
+    }
+
+    /**
+     * The crash-log scan, run for real in a POSIX shell ({@code TEST_SH}, e.g. mksh, or the
+     * system's {@code sh}) against a fixture tree laid out like a 15T after a kernel panic.
+     */
+    @Test
+    public void crashLogScriptFindsColorOsPanicLogsAndKeepsOnlyText() throws Exception {
+        File root = Files.createTempDirectory("opairdrop-crashlogs").toFile();
+        try {
+            File backup = new File(root, "data/persist_log/backup");
+            assertTrue(backup.mkdirs());
+            write(new File(backup, "SYSTEM_LAST_KMSG.txt"),
+                    "[    1.0] boot\n\u0001\u0002[ 9152.1] Kernel panic - not syncing: Fatal exception\n");
+
+            File md = new File(root, "mnt/vendor/oplusreserve/media/log/minidump");
+            assertTrue(md.mkdirs());
+            File staging = new File(root, "staging");
+            assertTrue(staging.mkdirs());
+            StringBuilder bin = new StringBuilder();
+            bin.append("\u0000\u0007ELF\u0003junk\nSECRET_FAR_AWAY\n");
+            for (int i = 0; i < 100; i++) {
+                bin.append("filler ").append(i).append("\n");
+            }
+            bin.append("\u0001[ 9164.2] kernel BUG at net/core/dev.c:10888!\u0002\n");
+            bin.append("[ 9164.2] Call trace:\n netdev_run_todo+0x2c4/0x2d0\n");
+            write(new File(staging, "minidump.bin"), bin.toString());
+            write(new File(staging, "summary.txt"), "summary: panic in netdev_run_todo\n");
+            File archive = new File(md, "SYSTEM_LAST_KMSG@2026-12-16_22-42-01.dat.gz");
+            ProcessBuilder tar = new ProcessBuilder("tar", "-czf", archive.getPath(), "-C",
+                    staging.getPath(), "minidump.bin", "summary.txt").redirectErrorStream(true);
+            tar.environment().put("COPYFILE_DISABLE", "1");
+            Process t = tar.start();
+            String tarOut = new String(t.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(tarOut, 0, t.waitFor());
+
+            File dropbox = new File(root, "data/system/dropbox");
+            assertTrue(dropbox.mkdirs());
+            try (OutputStream out = new GZIPOutputStream(
+                    new FileOutputStream(new File(dropbox, "SYSTEM_LAST_KMSG@1765900000000.txt.gz")))) {
+                out.write("dropbox kmsg: Unable to handle kernel paging request\n".getBytes(StandardCharsets.UTF_8));
+            }
+            write(new File(dropbox, "data_app_crash@1765900000001.txt"), "an app crash, not ours\n");
+
+            String sh = System.getenv("TEST_SH");
+            Process p = new ProcessBuilder(sh == null || sh.isEmpty() ? "sh" : sh, "-c",
+                    DiagBundle.crashLogScript(root.getPath())).redirectErrorStream(true).start();
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(out, 0, p.waitFor());
+
+            assertTrue(out, out.contains("===== /data/persist_log/backup/SYSTEM_LAST_KMSG.txt ("));
+            assertTrue(out, out.contains("Kernel panic - not syncing: Fatal exception"));
+            assertTrue(out, out.contains("===== ls /mnt/vendor/oplusreserve/media/log/minidump ====="));
+            assertTrue(out, out.contains("summary: panic in netdev_run_todo"));
+            assertTrue(out, out.contains("--- minidump.bin (crash lines) ---"));
+            assertTrue(out, out.contains("kernel BUG at net/core/dev.c:10888!"));
+            assertTrue(out, out.contains("netdev_run_todo+0x2c4/0x2d0"));
+            // Only the lines around a crash marker come out of the minidump, and only text.
+            assertFalse(out, out.contains("SECRET_FAR_AWAY"));
+            assertFalse(out, out.contains("\u0001") || out.contains("\u0000") || out.contains("\u0007"));
+            assertTrue(out, out.contains("===== dropbox (kernel) ====="));
+            assertTrue(out, out.contains("dropbox kmsg: Unable to handle kernel paging request"));
+            assertFalse(out, out.contains("an app crash, not ours"));
+            // Paths are the phone's, not the fixture's.
+            assertFalse(out, out.contains(root.getPath()));
+        } finally {
+            try (java.util.stream.Stream<java.nio.file.Path> walk = Files.walk(root.toPath())) {
+                walk.sorted(Comparator.reverseOrder()).map(java.nio.file.Path::toFile).forEach(File::delete);
+            }
+        }
+    }
+
+    @Test
+    public void crashLogsGoIntoTheirOwnEntry() throws Exception {
+        byte[] zip = DiagBundle.buildZipBytes("snap\n", "# dmesg\n", "", Arrays.asList(),
+                new LinkedHashMap<>(), "", "===== /data/persist_log/backup/SYSTEM_LAST_KMSG.txt =====\n"
+                        + "Kernel panic peer=aa:bb:cc:dd:ee:ff\n");
+        Map<String, String> entries = new LinkedHashMap<>();
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(zip))) {
+            ZipEntry e;
+            while ((e = zis.getNextEntry()) != null) {
+                entries.put(e.getName(), new String(zis.readAllBytes(), StandardCharsets.UTF_8));
+            }
+        }
+        assertFalse(entries.containsKey("pstore.log"));
+        assertTrue(entries.keySet().toString(), entries.containsKey(DiagBundle.CRASH_LOG_ENTRY));
+        assertTrue(entries.get(DiagBundle.CRASH_LOG_ENTRY).contains("Kernel panic peer=aa:bb:cc:**:**:**"));
+    }
+
+    private static void write(File file, String text) throws IOException {
+        Files.write(file.toPath(), text.getBytes(StandardCharsets.ISO_8859_1));
     }
 }

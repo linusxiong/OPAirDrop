@@ -39,6 +39,8 @@ import java.util.zip.ZipOutputStream;
  *   <li>{@code snapshot.txt}：脱敏设备/ROM/内核/Root/LSPosed/射频拓扑/驱动参数与模块状态</li>
  *   <li>{@code dmesg.log}：过滤并脱敏后的无线/驱动内核日志（无 Root 时记录明确提示，不阻断导出）</li>
  *   <li>{@code pstore.log}：上次异常重启的 {@code /sys/fs/pstore/} 内核崩溃日志（存在时自动附带，已脱敏）</li>
+ *   <li>{@code kernel-crash.log}：ColorOS 把内核崩溃留在 pstore 以外的地方（上次内核日志、minidump、
+ *       dropbox），这里是它们的目录清单和摘录（存在时附带，已脱敏；只进诊断包，不进崩溃报告）</li>
  *   <li>{@code daemon/awdld.log}、{@code daemon/guard.log}（及可选 {@code boot-module.log}/{@code hans.log}/{@code netfix.log}/{@code 5g-blind.log}）：脱敏后的守护、开机模块与保活日志</li>
  *   <li>{@code settings.conf}：脱敏后的应用配置文件</li>
  *   <li>{@code logs/airdrop-YYYY-MM-DD.log}：全部留存运行日志（纯 {@code .log} 后缀，已脱敏）</li>
@@ -55,6 +57,10 @@ public final class DiagBundle {
     private static final String MARKER_BLIND5G = "===OPAIRDROP_BLIND5G_LOG_BEGIN===";
     private static final String MARKER_BOOTMOD = "===OPAIRDROP_BOOT_MODULE_LOG_BEGIN===";
     private static final String MARKER_PSTORE = "===OPAIRDROP_PSTORE_BEGIN===";
+
+    /** {@link #crashLogScript} 的总时限：解压 minidump 最慢，超时只丢这一段，已读到的照样打包。 */
+    private static final long CRASH_LOG_TIMEOUT_MS = 20_000L;
+    static final String CRASH_LOG_ENTRY = "kernel-crash.log";
 
     /** 单份待打包日志。 */
     public static final class LogEntry {
@@ -160,7 +166,12 @@ public final class DiagBundle {
 
         // Root 探测（Su.sh）与本地日志读取互相独立，并行执行以缩短总导出耗时。
         ExecutorService probePool = Executors.newSingleThreadExecutor();
-        Future<RootProbe> probeFuture = probePool.submit(() -> probeRootDetails(app));
+        // The crash-log scan runs only after the root probe got through: a second su without a
+        // grant would put a second root prompt in front of the person.
+        Future<RootProbe> probeFuture = probePool.submit(() -> {
+            RootProbe p = probeRootDetails(app);
+            return p.rootOk ? p.withCrashLogs(probeCrashLogs()) : p;
+        });
 
         String settingsText = readTextIfExists(SettingsFile.of(app));
 
@@ -202,7 +213,8 @@ public final class DiagBundle {
                 settingsText,
                 logs,
                 probe.daemonLogs,
-                probe.pstoreSection);
+                probe.pstoreSection,
+                probe.crashLogsSection);
 
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
         String fileName = "opairdrop-diag-" + stamp + ".zip";
@@ -272,6 +284,17 @@ public final class DiagBundle {
         return buildZipBytes(snapshotText, dmesgText, settingsText, logs, daemonLogs, "");
     }
 
+    /** 兼容六参重载（无 pstore 以外的内核崩溃日志）。 */
+    public static byte[] buildZipBytes(
+            String snapshotText,
+            String dmesgText,
+            String settingsText,
+            List<LogEntry> logs,
+            Map<String, String> daemonLogs,
+            String pstoreText) throws IOException {
+        return buildZipBytes(snapshotText, dmesgText, settingsText, logs, daemonLogs, pstoreText, "");
+    }
+
     /**
      * 纯内存组装脱敏诊断 ZIP（无 Android 依赖，供单测直接验证结构与脱敏效果）。
      */
@@ -281,7 +304,8 @@ public final class DiagBundle {
             String settingsText,
             List<LogEntry> logs,
             Map<String, String> daemonLogs,
-            String pstoreText) throws IOException {
+            String pstoreText,
+            String crashLogsText) throws IOException {
         // 预先过滤并去重待脱敏的运行日志，多文件时并行脱敏以充分利用多核 CPU
         List<String> logPaths = new ArrayList<>();
         List<byte[]> logRawContents = new ArrayList<>();
@@ -315,6 +339,9 @@ public final class DiagBundle {
                     DiagSanitizer.sanitizeText(dmesgText != null ? dmesgText : ""));
             if (pstoreText != null && !pstoreText.isEmpty()) {
                 writeUtf8Entry(zos, "pstore.log", DiagSanitizer.sanitizeText(pstoreText));
+            }
+            if (crashLogsText != null && !crashLogsText.isEmpty()) {
+                writeUtf8Entry(zos, CRASH_LOG_ENTRY, DiagSanitizer.sanitizeText(crashLogsText));
             }
             if (settingsText != null && !settingsText.isEmpty()) {
                 writeUtf8Entry(zos, "settings.conf",
@@ -522,16 +549,109 @@ public final class DiagBundle {
         final String dmesgSection;
         final Map<String, String> daemonLogs;
         final String pstoreSection;
+        final String crashLogsSection;
 
         RootProbe(boolean rootOk, boolean hasDmesg, String snapshotSection,
                   String dmesgSection, Map<String, String> daemonLogs, String pstoreSection) {
+            this(rootOk, hasDmesg, snapshotSection, dmesgSection, daemonLogs, pstoreSection, "");
+        }
+
+        private RootProbe(boolean rootOk, boolean hasDmesg, String snapshotSection,
+                          String dmesgSection, Map<String, String> daemonLogs, String pstoreSection,
+                          String crashLogsSection) {
             this.rootOk = rootOk;
             this.hasDmesg = hasDmesg;
             this.snapshotSection = snapshotSection;
             this.dmesgSection = dmesgSection;
             this.daemonLogs = daemonLogs;
             this.pstoreSection = pstoreSection != null ? pstoreSection : "";
+            this.crashLogsSection = crashLogsSection != null ? crashLogsSection : "";
         }
+
+        RootProbe withCrashLogs(String crashLogs) {
+            return new RootProbe(rootOk, hasDmesg, snapshotSection, dmesgSection, daemonLogs,
+                    pstoreSection, crashLogs);
+        }
+    }
+
+    /**
+     * pstore 以外的内核崩溃现场，单独一次 {@code su}（{@link #CRASH_LOG_TIMEOUT_MS}），超时只丢这一段。
+     * 只给诊断包用：崩溃报告自己读上次内核日志（{@code CrashReporter}），不必每次发报告都解压 minidump。
+     */
+    private static String probeCrashLogs() {
+        Su.Result r = Su.sh(crashLogScript(""), CRASH_LOG_TIMEOUT_MS);
+        if (!r.started) {
+            return "";
+        }
+        String out = r.output == null ? "" : r.output.trim();
+        if (r.timedOut) {
+            out += "\n# 超过 " + (CRASH_LOG_TIMEOUT_MS / 1000) + " 秒没读完，以上是已经读到的部分\n";
+        }
+        return out.isEmpty() ? "" : out + "\n";
+    }
+
+    /**
+     * 列出并摘录 ColorOS 存内核崩溃的几处地方（upstream fe80535 / 0187e55 的做法，加上 15T 上实测的位置）。
+     *
+     * <p>15T（ColorOS 16）内核崩溃后 {@code /sys/fs/pstore} 是空的，开机原因只写 {@code reboot}；真正的
+     * 现场在 {@code /data/persist_log/backup/SYSTEM_LAST_KMSG.txt}（上次内核日志的最后 256 KB）和
+     * {@code /mnt/vendor/oplusreserve/media/log/minidump/SYSTEM_LAST_KMSG@…dat.gz}（内含
+     * {@code minidump.bin} 的 tar.gz）。其余目录来自上游，本分支没有实测。
+     *
+     * <p>每处只取最新的一份，解压量有上限（文本成员 8 MiB、minidump 128 MiB），输出只留可打印字符，
+     * minidump 只摘崩溃相关的行。{@code root} 是测试用的路径前缀，真机为空串。
+     */
+    static String crashLogScript(String root) {
+        return "R='" + root.replace("'", "") + "'\n"
+                + "printable() { tr -cd '\\11\\12\\15\\40-\\176'; }\n"
+                + "show() {\n"
+                + "  f=$1; [ -f \"$f\" ] && [ -r \"$f\" ] || return 0\n"
+                + "  echo \"===== ${f#$R} ($(wc -c < \"$f\" 2>/dev/null | tr -d ' ') bytes,"
+                + " modified $(date -r \"$f\" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)) =====\"\n"
+                + "  case \"$f\" in\n"
+                + "    *.tar.gz|*.tgz|*.gz)\n"
+                + "      list=$(tar -tzf \"$f\" 2>/dev/null | head -n 30)\n"
+                + "      if [ -n \"$list\" ]; then\n"
+                + "        echo \"$list\"\n"
+                + "        for m in $(printf '%s\\n' \"$list\" | grep -iE 'kmsg|dmesg|summary|panic|crash|\\.txt$|\\.log$' | head -n 3); do\n"
+                + "          echo \"--- $m ---\"\n"
+                + "          tar -xzOf \"$f\" \"$m\" 2>/dev/null | head -c 8388608 | printable | tail -c 131072; echo\n"
+                + "        done\n"
+                + "        for m in $(printf '%s\\n' \"$list\" | grep -iE 'minidump|ramdump|\\.bin$' | head -n 1); do\n"
+                + "          echo \"--- $m (crash lines) ---\"\n"
+                + "          tar -xzOf \"$f\" \"$m\" 2>/dev/null | head -c 134217728 | printable"
+                + " | grep -E -C 8 'Kernel panic|kernel BUG|Oops|Call trace:|Unable to handle|KCFI|netdev_run_todo|OPAIRSHARE|wonder'"
+                + " | tail -c 65536; echo\n"
+                + "        done\n"
+                + "      else\n"
+                + "        gzip -dc < \"$f\" 2>/dev/null | head -c 8388608 | printable | tail -c 262144; echo\n"
+                + "      fi ;;\n"
+                + "    *.bin|*.elf|*.img|*.raw|*.dmp|*.zip) echo '(binary, not read)' ;;\n"
+                + "    *) cat \"$f\" 2>/dev/null | printable | tail -c 262144; echo ;;\n"
+                + "  esac\n"
+                + "}\n"
+                + "echo \"abnormal reboot props: $(getprop 2>/dev/null | grep -i abnormalreboot | tr '\\n' ' ')\"\n"
+                + "for d in \"$R/data/system/shutdown-checkpoints\"; do\n"
+                + "  [ -d \"$d\" ] && { echo \"===== ls ${d#$R} =====\"; ls -lt \"$d\" 2>/dev/null | head -n 5; }\n"
+                + "done\n"
+                + "show \"$R/data/persist_log/backup/SYSTEM_LAST_KMSG.txt\"\n"
+                + "for d in \"$R/mnt/vendor/oplusreserve/media/log/minidump\" \"$R/data/oplus/log/DCS/de/minidump\""
+                + " \"$R/data/persist_log/DCS/de/minidump\" \"$R/data/persist_log/TMP/kernel\""
+                + " \"$R/data/persist_log/kernel\" \"$R/data/oplus/log/minidump\" \"$R/data/vendor/ramdump\"; do\n"
+                + "  [ -d \"$d\" ] || continue\n"
+                + "  echo \"===== ls ${d#$R} =====\"; ls -lt \"$d\" 2>/dev/null | head -n 20\n"
+                + "  newest=$(ls -t \"$d\" 2>/dev/null | head -n 1)\n"
+                + "  [ -n \"$newest\" ] && show \"$d/$newest\"\n"
+                + "done\n"
+                + "DB=\"$R/data/system/dropbox\"\n"
+                + "if [ -d \"$DB\" ]; then\n"
+                + "  hits=$(ls -t \"$DB\" 2>/dev/null | grep -E '^SYSTEM_LAST_KMSG|panic|minidump' | head -n 15)\n"
+                + "  if [ -n \"$hits\" ]; then\n"
+                + "    echo \"===== dropbox (kernel) =====\"; echo \"$hits\"\n"
+                + "    for n in $(echo \"$hits\" | head -n 2); do show \"$DB/$n\"; done\n"
+                + "  fi\n"
+                + "fi\n"
+                + "true\n";
     }
 
     private static RootProbe probeRootDetails(Context app) {
@@ -624,7 +744,7 @@ public final class DiagBundle {
                 + "echo -n '上次崩溃日志(pstore): '; "
                 + "PSLIST=$(ls /sys/fs/pstore 2>/dev/null | tr '\\n' ' '); echo \"${PSLIST:-none}\"; "
                 + "echo '" + MARKER_DMESG + "'; "
-                + "dmesg 2>/dev/null | grep -E 'OPAIRSHARE|wonder_probe|wonder:|wondertap|opairshare_wonder_provider|qca_cld3_peach|cnss|WARNING:|BUG:|Oops|Kernel panic|Unable to handle kernel|KCFI|Call trace:|pc :|lr :|disagrees about version|Unknown symbol|invalid module format|vermagic|hung_task|soft lockup|mac80211:.*(fail|err|rate)' "
+                + "dmesg 2>/dev/null | grep -E 'OPAIRSHARE|wonder_probe|wonder:|wondertap|opairshare_wonder_provider|qca_cld3_peach|cnss|ueventd: firmware:|wlan:.*:[EF]:|peach_v2:.*:[EF]:|WARNING:|BUG:|Oops|Kernel panic|Unable to handle kernel|KCFI|Call trace:|pc :|lr :|disagrees about version|Unknown symbol|invalid module format|vermagic|hung_task|soft lockup|mac80211:.*(fail|err|rate)' "
                 + "  | grep -vE 'OPAIRSHAREBRIDGE(SEND|COMP)|Modules linked in:' | tail -n 600; "
                 + "echo '" + MARKER_AWDLD + "'; "
                 + "tail -c 524288 '" + kState + "/awdld.log' 2>/dev/null; "
