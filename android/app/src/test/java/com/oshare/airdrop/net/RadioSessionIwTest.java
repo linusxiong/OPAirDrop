@@ -124,6 +124,46 @@ public class RadioSessionIwTest {
         assertFalse(RadioSession.isConflicting5g(5935, 20));
     }
 
+    /**
+     * The 15T with 6 GHz enabled joined its network as MLO 5180 + 6455. Every reader of the
+     * station gives the 5 GHz link as the one that time-shares with AWDL, in either order iw prints
+     * them: RadioSession's info parse (the transfer's 5 GHz pause), `iw dev wlan0 link`, and the
+     * hotspot rules' `iw dev` parse (CoexArbiter), where 6 GHz alone is a third channel too.
+     */
+    @Test
+    public void mloOnFiveAndSixGhzCountsTheFiveGhzLink() {
+        String[] infos = {
+                "Interface wlan0\n\tssid X\n\ttype managed\n\tMLD with links:\n"
+                        + "\t - link ID  0 link addr 02:00:00:00:00:01\n\t   channel 109 (6455 MHz), width: 320 MHz, center1: 6425 MHz\n"
+                        + "\t - link ID  1 link addr 02:00:00:00:00:02\n\t   channel 36 (5180 MHz), width: 160 MHz, center1: 5250 MHz\n",
+                "Interface wlan0\n\tssid X\n\ttype managed\n\tMLD with links:\n"
+                        + "\t - link ID  0 link addr 02:00:00:00:00:02\n\t   channel 36 (5180 MHz), width: 160 MHz, center1: 5250 MHz\n"
+                        + "\t - link ID  1 link addr 02:00:00:00:00:01\n\t   channel 109 (6455 MHz), width: 320 MHz, center1: 6425 MHz\n"};
+        for (String info : infos) {
+            RadioSession.StaRadio sta = RadioSession.parseIwStaRadio(info);
+            assertEquals(info, 5180, sta.mhz);
+            assertEquals(160, sta.widthMhz);
+            assertTrue(RadioSession.isConflicting5g(sta.mhz, sta.widthMhz));
+            // The hotspot rules: a 2.4 GHz hotspot next to it is a third channel.
+            int[] f = IwOutput.radioFreqs("Interface swlan0\n\ttype AP\n\tchannel 6 (2437 MHz), width: 20 MHz\n" + info);
+            assertEquals(2437, f[0]);
+            assertEquals(5180, f[1]);
+            assertTrue(HotspotState.configuredBandConflicts(true, f[1]));
+        }
+        assertEquals(5180, IwOutput.linkFreq("Connected to 02:00:00:00:00:02 (on wlan0)\n\tSSID: X\n"
+                + "\tLink 0 BSSID 02:00:00:00:00:03\n\t\tfreq: 6455.0\n\tLink 1 BSSID 02:00:00:00:00:04\n\t\tfreq: 5180.0\n"));
+        // 6 GHz with 2.4 GHz: nothing time-shares, but for a 2.4 GHz hotspot the 6 GHz link is a
+        // third channel whichever comes first; 2.4 GHz alone is not.
+        String sixAnd24 = "Interface wlan0\n\ttype managed\n\tMLD with links:\n"
+                + "\t - link ID  0 link addr x\n\t   channel 6 (2437 MHz), width: 20 MHz\n"
+                + "\t - link ID  1 link addr y\n\t   channel 109 (6455 MHz), width: 320 MHz\n";
+        assertFalse(RadioSession.isConflicting5g(RadioSession.parseIwStaRadio(sixAnd24).mhz, 320));
+        assertEquals(6455, IwOutput.radioFreqs(sixAnd24)[1]);
+        assertEquals(2437, IwOutput.radioFreqs("Interface wlan0\n\ttype managed\n\tchannel 6 (2437 MHz), width: 20 MHz\n")[1]);
+        assertFalse(HotspotState.configuredBandConflicts(true, 2437));
+        assertEquals(0, IwOutput.radioFreqs("Interface wlan0\n\ttype managed\n")[1]);
+    }
+
     @Test
     public void linkFreqZeroWhenNotConnected() {
         assertEquals(0, IwOutput.linkFreq("Not connected.\n"));

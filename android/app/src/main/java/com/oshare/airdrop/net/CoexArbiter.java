@@ -35,8 +35,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * 射频共存拓扑判定与系统级居中毛玻璃冲突仲裁协调器。
@@ -63,7 +61,6 @@ public final class CoexArbiter {
     private static final long PROBE_CACHE_MS = 1500L;
     private static final long YIELD_COOLDOWN_MS = 3500L;
     private static final long PENDING_EXPIRY_MS = 60_000L;
-    private static final Pattern FREQ_PATTERN = Pattern.compile("\\((\\d{4})\\s*MHz\\)");
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService IO = Executors.newSingleThreadExecutor(r -> {
@@ -414,26 +411,11 @@ public final class CoexArbiter {
         boolean ok = false;
         Su.Result res = Su.sh("iw dev", 1_500);
         if (res.started && !res.timedOut) {
-            String currentType = "";
-            for (String line : res.output.split("\n")) {
-                String trimmed = line.trim();
-                if (trimmed.startsWith("Interface ")) {
-                    ok = true;
-                    currentType = "";
-                } else if (trimmed.startsWith("type ")) {
-                    currentType = trimmed.substring(5).trim();
-                } else if (trimmed.startsWith("channel ")) {
-                    Matcher m = FREQ_PATTERN.matcher(trimmed);
-                    if (m.find()) {
-                        int freq = Integer.parseInt(m.group(1));
-                        if ("AP".equals(currentType) && apFreq == 0) {
-                            apFreq = freq;
-                        } else if ("managed".equals(currentType) && staFreq == 0) {
-                            staFreq = freq;
-                        }
-                    }
-                }
-            }
+            ok = res.output.contains("Interface ");
+            // MLO prints one channel per station link: the one that matters here is IwOutput's.
+            int[] freqs = IwOutput.radioFreqs(res.output);
+            apFreq = freqs[0];
+            staFreq = freqs[1];
         }
         lastProbeOk = ok;
         cachedApFreq = apFreq;
@@ -708,7 +690,27 @@ public final class CoexArbiter {
                 return 0;
             }
             WifiInfo info = wm.getConnectionInfo();
-            return info != null ? info.getFrequency() : 0;
+            if (info == null) {
+                return 0;
+            }
+            // Wi-Fi 7 MLO: getFrequency() is one link's. As in IwOutput.radioFreqs: a link that
+            // time-shares with AWDL first, then one on another band (6 GHz), whichever link the
+            // framework reports.
+            java.util.List<android.net.wifi.MloLink> links = info.getAssociatedMloLinks();
+            int other = 0;
+            if (links != null) {
+                for (android.net.wifi.MloLink link : links) {
+                    int f = android.net.wifi.ScanResult.convertChannelToFrequencyMhzIfSupported(
+                            link.getChannel(), link.getBand());
+                    if (StaBand.timeShares(f)) {
+                        return f;
+                    }
+                    if (other == 0 && IwOutput.anotherBand(f)) {
+                        other = f;
+                    }
+                }
+            }
+            return other != 0 ? other : info.getFrequency();
         } catch (Throwable ignored) {
             return 0;
         }

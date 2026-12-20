@@ -964,6 +964,15 @@ mod stainfo {
             assert!(!associated_without_channel(REPORT_B));
             let one = "Interface wlan0\n\tssid X\n\tchannel 5 (5975 MHz), width: 160 MHz\n";
             assert_eq!(pick(&info_links(one)), Some(5975));
+            // MLO on 5 GHz + 6 GHz (the 15T with 6 GHz enabled), the 6 GHz link printed first:
+            // `sta=` names the 5 GHz one, the one that time-shares with AWDL.
+            let five_six = "Interface wlan0\n\tssid X\n\ttype managed\n\tMLD with links:\n\
+                \t - link ID  0 link addr 02:00:00:00:00:01\n\
+                \t   channel 109 (6455 MHz), width: 320 MHz, center1: 6425 MHz\n\
+                \t - link ID  1 link addr 02:00:00:00:00:02\n\
+                \t   channel 36 (5180 MHz), width: 160 MHz, center1: 5250 MHz\n";
+            assert_eq!(info_links(five_six), vec![l(6455, 320), l(5180, 160)]);
+            assert_eq!(pick(&info_links(five_six)), Some(5180));
             let info = "Interface wlan0\n\tifindex 148\n\tssid X\n\ttype managed\n\twiphy 35\n";
             assert!(associated_without_channel(info));
             assert!(info_links(info).is_empty());
