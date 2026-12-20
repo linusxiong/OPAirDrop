@@ -2431,7 +2431,9 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
                 return;
             }
             self.note_dms_peer(sub.src, now_us);
-            self.last_data_us = now_us;
+            if self.is_live_evidence(sub.src, sub.dst) {
+                self.last_data_us = now_us;
+            }
             if self.peer == Some(sub.src) {
                 self.last_anchor_us = now_us;
             }
@@ -2493,8 +2495,11 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
                 // because of them: a frame this node declines — addressed to somebody
                 // else, or refused by the tunnel — is still a frame that crossed this
                 // channel. What the gate wants to know is whether the radio that sent it
-                // was here, and that is already true by the time it is in hand.
-                self.last_data_us = now_us;
+                // was here, and that is already true by the time it is in hand. Only for
+                // the radio the gate is asking about, though: see `is_live_evidence`.
+                if self.is_live_evidence(src, dst) {
+                    self.last_data_us = now_us;
+                }
                 // 2026-11-30：**数据帧也是在场证据。**
                 //
                 // `last_anchor_us` 原来只由带时钟的 presence 帧刷新（约 113 ms 一次），
@@ -2567,6 +2572,22 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
     /// Update the active unicast `data_peer` without letting small background control/mDNS/probe
     /// frames from a second awake peer (such as PC `nekodrop`) hijack the AWDL anchor mid-transfer
     /// and thrash `peer_map` / clock sync.
+    /// Whether a data frame from `src` to `dst` says the peer the gate waits for is on
+    /// this channel, which is what [`Self::peer_live`] and `live_override` read.
+    ///
+    /// A frame from the peer we follow or exchange data with does, whoever it is for; so
+    /// does one addressed to us, and, before any peer is chosen, any frame. A stranger's
+    /// frame to somebody else does not: it proves that the stranger's radio is here. With
+    /// several Apple devices awake nearby it used to open `live_override` inside a slot our
+    /// peer spends on another channel, and the gate sent into it. (Upstream cyan-lamp
+    /// 3faef7d.)
+    fn is_live_evidence(&self, src: Mac, dst: Mac) -> bool {
+        self.data_peer == Some(src)
+            || self.peer == Some(src)
+            || (self.data_peer.is_none() && self.peer.is_none())
+            || dst == self.node.addr
+    }
+
     fn note_data_peer(&mut self, peer: Mac, pkt_len: usize, now_us: u64) {
         const BULK_DATA_PEER_MIN_BYTES: usize = 512;
         const DATA_PEER_HOLD_US: u64 = 2_000_000;
@@ -4279,6 +4300,52 @@ mod tests {
         let frame = action::presence(&peer, &schedule, at_us, 1, false, 36);
         let next_tu = action::clock_of(&frame).expect("a clock").0;
         (frame, next_tu)
+    }
+
+    /// Another Apple device talking to somebody else inside a slot our peer spends on
+    /// channel 6 is not our peer being here: the gate stays shut. Our peer's own frame in
+    /// the same slot still opens it.
+    #[test]
+    fn a_strangers_data_does_not_open_a_slot_our_peer_is_away_in() {
+        let t0 = 3_000_000u64;
+        let mut l = Link::new(Mock::new(), Mock::new(), node(), t0, 36);
+        let mut buf = [0u8; 2048];
+        // Our peer, anchored, on 149 in slot 0 only.
+        let mut map = [6u8; SLOTS];
+        map[0] = 149;
+        let mut theirs = Schedule::anchored(t0, 149);
+        theirs.announce(map);
+        let peer_node = NodeInfo::master_of(peer(), "peer", 149);
+        for i in 0..3u64 {
+            let at = t0 + i * 1000;
+            l.radio.inbound.push(action::presence(
+                &peer_node, &theirs, at, i as u16, false, 36,
+            ));
+            l.down(&mut buf, at).expect("down");
+        }
+        assert_eq!(l.peer(), Some(peer()));
+        assert!(l.schedule().has_peer_map());
+
+        let in_slot1 = t0 + SLOT_US + 20 * TU_US;
+        let stranger = Mac::new([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
+        let other = Mac::new([0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+        let packet = ipv6_to(&other.link_local(), 64);
+        l.radio
+            .inbound
+            .push(frame::data_frame(stranger, other, 1, 1, &packet, 36));
+        l.down(&mut buf, in_slot1).expect("stranger");
+        assert!(
+            !l.window_open(in_slot1, false),
+            "a stranger's frame is not our peer's presence"
+        );
+
+        // Our peer's frame in that slot, even one addressed to somebody else, is.
+        let later = in_slot1 + TU_US;
+        l.radio
+            .inbound
+            .push(frame::data_frame(peer(), other, 2, 2, &packet, 36));
+        l.down(&mut buf, later).expect("peer");
+        assert!(l.window_open(later, false), "our peer is here, sending");
     }
 
     #[test]
