@@ -2802,6 +2802,37 @@ country_refused() {
     return 1
 }
 
+# The station's link set, from one `iw dev wlan0 link`: `sta_links=<n> active=<MHz,...>
+# inactive=<MHz,...>` (`-` for none). Inactive is associated but kept disabled by the driver -- a
+# multi-link partner while AirDrop's link is up -- which iw shows as signal -128 dBm or an unknown
+# bitrate. A single-link connection prints its freq at the top level; `Not connected.` is 0.
+sta_link_words() {
+    iw dev wlan0 link 2>/dev/null | awk '
+        function flush_link() {
+            if (f > 0) {
+                n++
+                if (sig == "-128" || br ~ /unknown/) idle = idle (idle == "" ? "" : ",") f
+                else act = act (act == "" ? "" : ",") f
+            }
+            f = 0; sig = ""; br = ""
+        }
+        /^[[:space:]]*Link [0-9]/ { flush_link(); next }
+        /freq:/ { f = int($2) }
+        /signal:/ { sig = $2 }
+        /tx bitrate:/ { br = $0 }
+        END {
+            flush_link()
+            printf "sta_links=%d active=%s inactive=%s", n, (act == "" ? "-" : act), (idle == "" ? "-" : idle)
+        }'
+}
+
+# At a wake: the link set in the wake's own line, and `files/sta-links` for the app's snapshot.
+# Read once the link is up (or the wake has failed): never before the hot part of a wake. $1 = the
+# words (sta_link_words).
+note_sta_links() {
+    publish_app_file sta-links "$1 at=$(date +%s) boot=$(boot_short)"
+}
+
 # The station's 6 GHz link, from one `iw dev wlan0 link`: `active`; `inactive` -- associated, but
 # the driver keeps it disabled (a multi-link partner while AirDrop's link is up), which iw shows as
 # signal -128 dBm or an unknown bitrate; or `none`. As of the moment it is read.
@@ -5552,6 +5583,9 @@ kernel_lines_since() {
 
 # $1 = /proc/uptime in centiseconds when the attempt began, $2 = entry, $3 = reason.
 note_wake_failure() {
+    _wf_sta=$(sta_link_words)
+    note_sta_links "$_wf_sta"
+    say "WAKE_STA $2 $_wf_sta"
     _wf_dir=$(app_dir)
     [ -d "$_wf_dir" ] || return 0
     _wf=$_wf_dir/$WAKE_FAIL_FILE
@@ -5562,6 +5596,7 @@ note_wake_failure() {
         echo "entry=$2"
         echo "reason=$3"
         echo "at=$(date +%s)"
+        echo "sta=$_wf_sta"
         echo '---'
         kernel_lines_since "$_wf_t0" "$WAKE_DMESG_RE" "$WAKE_DMESG_MAX"
     } > "$_wf.new" 2>/dev/null || { rm -f "$_wf.new"; return 0; }
@@ -5733,6 +5768,9 @@ cmd_post_wake() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
     ensure_tun_route
     tune_tcp
+    # Here, not in wake-iface: awdld waits for that one's answer before it reopens its socket.
+    _pw_sta=$(sta_link_words)
+    note_sta_links "$_pw_sta"
     # boot_receipt 与 start_guard 放后台异步执行，避免阻塞 awdld 向 App 返回 wake ok（省 ~300ms）。
     (
         DAEMON_PID=$(ctl_daemon 2>/dev/null || true)
@@ -5742,7 +5780,7 @@ cmd_post_wake() {
             start_guard || true
         fi
     ) >/dev/null 2>&1 &
-    say "STACK_POST_WAKE ok"
+    say "STACK_POST_WAKE ok $_pw_sta"
 }
 
 # Ensure Android's IPv6 policy rule (pref 100 -> table 1087) and route for
@@ -5840,7 +5878,9 @@ cmd_wake() {
     if listening; then
         start_guard || true
     fi
-    say "STACK_AWAKE pid=$DAEMON_PID tun=$DAEMON_TUN"
+    _wk_sta=$(sta_link_words)
+    note_sta_links "$_wk_sta"
+    say "STACK_AWAKE pid=$DAEMON_PID tun=$DAEMON_TUN $_wk_sta"
 }
 
 # `tune_tcp` after the link rather than inside `link_up`: `link` is the entry

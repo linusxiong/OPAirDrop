@@ -1081,6 +1081,8 @@ public class AwdlStackScriptTest {
             + "  'dev ibss leave') echo 0 > 'NET'/\"$2\"/carrier 2>/dev/null ;;\n"
             + "  'dev ibss join') [ -e 'ROOT/join-refused' ] && exit 1; echo 1 > 'NET'/\"$2\"/carrier ;;\n"
             + "esac\n"
+            + "if [ \"$1 $2 $3\" = 'dev wlan0 link' ]; then cat 'ROOT/wlan0-link' 2>/dev/null || echo 'Not connected.';"
+            + " exit 0; fi\n"
             + "if [ \"$1 $3\" = 'dev link' ]; then\n"
             + "  if grep -q '^1$' 'NET'/\"$2\"/carrier 2>/dev/null; then echo \"Joined IBSS 00:25:00:ff:94:73 (on $2)\";"
             + " else echo 'Not connected.'; fi\n"
@@ -2006,6 +2008,49 @@ public class AwdlStackScriptTest {
                 + " conns=[ sta:5180:02:aa:bb:cc:dd:ee p2p-go:2437:02:aa:bb:cc:dd:ef ] disabled_ml=[ 6455 ] dbs= sbs=\n", false);
         assertEquals("x; coex-refused: the Wi-Fi connection's links conflict with AirDrop's channel (reason=personas"
                 + " conns=sta:5180,p2p-go:2437)", sh(env + "wake_failure_reason \"$(uptime_cs)\" x"));
+    }
+
+    /** MLO on 5180 + 6455 with the 6 GHz link kept disabled while AirDrop is up, as iw prints it. */
+    private static final String MLO_LINK = "Connected to 02:00:00:00:00:02 (on wlan0)\n\tSSID: X\n"
+            + "\tLink 0 BSSID 02:00:00:00:00:03\n\t\tfreq: 5180.0\n\t\tsignal: -48 dBm\n"
+            + "\t\ttx bitrate: 2401.9 MBit/s 160MHz EHT-MCS 11\n"
+            + "\tLink 1 BSSID 02:00:00:00:00:04\n\t\tfreq: 6455.0\n\t\tsignal: -128 dBm\n\t\ttx bitrate: unknown\n";
+
+    /**
+     * Each wake records the station's link set: in its own line (STACK_AWAKE for the su wake,
+     * STACK_POST_WAKE for awdld's -- read there, after awdld has its tunnel back, never in the
+     * wake-iface it waits on), WAKE_STA and the slip for a failed one, and files/sta-links for the
+     * snapshot. One `iw dev wlan0 link`, after the hot part.
+     */
+    @Test
+    public void eachWakeRecordsTheStationsLinkSet() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0) + wakeablePhone() + lifeStubs();
+        write(new File(root, "wlan0-link"), MLO_LINK, false);
+        write(new File(dir(base, "state"), "stack-sleeping"), "1\n", false);
+        String out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("STACK_AWAKE pid=4242 tun=up sta_links=2 active=5180 inactive=6455"));
+        String file = read(new File(root, "app/sta-links"));
+        assertTrue(file, file.startsWith("sta_links=2 active=5180 inactive=6455 at=") && file.trim().endsWith(" boot=boot"));
+        String snap = com.oshare.airdrop.Diagnostics.staLinksLine(file, "boot");
+        assertTrue(snap, snap.matches("sta_links=2 active=5180 inactive=6455 \\(\\d\\d:\\d\\d:\\d\\d\\)"));
+        assertEquals("none this boot", com.oshare.airdrop.Diagnostics.staLinksLine(file, "boot-9"));
+        assertEquals("none this boot", com.oshare.airdrop.Diagnostics.staLinksLine(null, "boot"));
+        // awdld's wake: wake-iface reads nothing; post-wake does.
+        write(new File(root, "wlan0-link"), "Connected to 02:00:00:00:00:02 (on wlan0)\n\tfreq: 6135.0\n"
+                + "\tsignal: -60 dBm\n\ttx bitrate: 1441.1 MBit/s\n", false);
+        new File(fake, "net").delete();
+        write(new File(dir(base, "state"), "stack-sleeping"), "1\n", false);
+        out = sh(env + "cmd_wake_iface; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("STACK_WAKE_IFACE ok") && !out.contains("sta_links="));
+        assertFalse(netLog(), netLog().contains("iw dev wlan0 link"));
+        out = sh(env + "tune_tcp() { :; }; boot_receipt() { :; }; listening() { return 1; }; cmd_post_wake; wait");
+        assertTrue(out, out.contains("STACK_POST_WAKE ok sta_links=1 active=6135 inactive=-"));
+        // A failed wake: its own line, and the slip.
+        write(new File(root, "wlan0-link"), "Not connected.\n", false);
+        out = sh(env + "find_wonder_phy() { echo wonder; }; link_up() { LINK_UP_ERR='RTNETLINK answers: Device or resource busy';"
+                + " return 1; }; cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=1") && out.contains("WAKE_STA wake sta_links=0 active=- inactive=-"));
+        assertTrue(read(new File(root, "app/wake-fail-first")).contains("\nsta=sta_links=0 active=- inactive=-\n"));
     }
 
     /**

@@ -332,6 +332,7 @@ public final class Diagnostics {
         sb.append("Wi-Fi 规格: ").append(describeWifi(app)).append('\n');
         sb.append("Wi-Fi 国家码: ").append(describeCountry(app, forReport)).append('\n');
         sb.append("6 GHz 频段: ").append(describeSixGhz(app, forReport)).append('\n');
+        sb.append("STA 链路（上次唤醒）: ").append(describeStaLinks(app)).append('\n');
         sb.append("蜂窝/网络: ").append(describeNetwork(app)).append('\n');
         return sb.toString();
     }
@@ -408,6 +409,53 @@ public final class Diagnostics {
      * The 6 GHz band setting (net.SixGhz): on/off and the usable 6 GHz channels; the exported
      * bundle also what the last load passed and why, and the country it is counted under.
      */
+    /**
+     * The station's link set as the script read it at this boot's last wake ({@code files/sta-links}:
+     * {@code sta_links=<n> active=<MHz,...> inactive=<MHz,...>}). Frequencies only.
+     */
+    static String describeStaLinks(Context app) {
+        return staLinksLine(readSmall(new java.io.File(app.getFilesDir(), "sta-links")),
+                com.oshare.airdrop.StackState.currentBoot());
+    }
+
+    /** The line for the snapshot from the file's text, when it is this boot's; else "none this boot". */
+    public static String staLinksLine(String text, String boot) {
+        if (text == null) {
+            return "none this boot";
+        }
+        String line = text.trim();
+        int b = line.indexOf(" boot=");
+        if (!line.startsWith("sta_links=") || b < 0 || boot == null || boot.isEmpty()
+                || !line.substring(b + 6).trim().equalsIgnoreCase(boot)) {
+            return "none this boot";
+        }
+        String words = line.substring(0, b);
+        int at = words.indexOf(" at=");
+        if (at > 0) {
+            try {
+                long t = Long.parseLong(words.substring(at + 4).trim());
+                words = words.substring(0, at) + " (" + new java.text.SimpleDateFormat("HH:mm:ss",
+                        java.util.Locale.ROOT).format(new java.util.Date(t * 1000L)) + ")";
+            } catch (NumberFormatException notATime) {
+                words = words.substring(0, at);
+            }
+        }
+        return words;
+    }
+
+    private static String readSmall(java.io.File f) {
+        if (!f.isFile()) {
+            return null;
+        }
+        try (java.io.InputStream in = new java.io.FileInputStream(f)) {
+            byte[] buf = new byte[512];
+            int n = in.read(buf);
+            return n <= 0 ? null : new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.io.IOException unreadable) {
+            return null;
+        }
+    }
+
     private static String describeSixGhz(Context app, boolean forReport) {
         try {
             return com.oshare.airdrop.net.SixGhz.diagnosticsLine(
