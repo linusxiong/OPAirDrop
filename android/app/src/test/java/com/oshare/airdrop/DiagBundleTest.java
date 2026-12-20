@@ -326,6 +326,57 @@ public class DiagBundleTest {
     }
 
     /**
+     * Device phase 4: a bundle line carried the associated network's BSSID in the driver's half
+     * masked form ({@code MAC:<oui>:**:**:<last>}, four of six octets). Every form qcacld prints
+     * (QDF_MAC_ADDR_FMT {@code %02x:%02x:%02x:**:**:%02x} after a key, after a word with no space,
+     * run into the next word; the older {@code %02x:**:**:**:%02x:%02x}), and full MACs right after
+     * a key, come out as full MACs do: the first three octets, then {@code **:**:**}. The lines are
+     * the phone's, with made-up addresses.
+     */
+    @Test
+    public void halfMaskedMacsAreMaskedLikeFullOnes() {
+        String[][] lines = {
+                {"[38968.388125] [ip][0xae40a48c71][20:46:21.492261] peach_v2: [25627:I:HDD] wlan_hdd_wondertap_init:"
+                        + " Self MAC:12:34:56:**:**:a6 freq:5745 bandwidth:2",
+                        "Self MAC:12:34:56:**:**:** freq:5745"},
+                {"[38966.259331] [soft_i][0xae3e34e0df][20:46:19.363467] peach_v2: [0:I:WMA] wma_wow_parse_data_pkt:"
+                        + " Src_mac: 12:34:56:**:**:a6, Dst_mac: 66:55:44:**:**:a7",
+                        "Src_mac: 12:34:56:**:**:**, Dst_mac: 66:55:44:**:**:**"},
+                {"[38974.966336] [schedu][0xae482bc248][20:46:28.070472] peach_v2: [19308:I:PE] Deauth TX: vdev 2 seq_num"
+                        + " 2078 reason 3 waitForAck 1 to 12:34:56:**:**:a6 from 66:55:44:**:**:a7",
+                        "to 12:34:56:**:**:** from 66:55:44:**:**:**"},
+                {"[38975.055971] [schedu][0xae484604c9][20:46:28.160106] peach_v2: [19308:I:OSIF] wlan0(vdevid-2):"
+                        + " 12:34:56:**:**:a6 locally-generated disconnect 66:55:44:**:**:a7 cmid 0xd020002 src 5 reason:3",
+                        "wlan0(vdevid-2): 12:34:56:**:**:** locally-generated disconnect 66:55:44:**:**:** cmid"},
+                {"[38975.159717] [schedu][0xae486469c7][20:46:28.263852] peach_v2: [19308:E:IPA] wlan_ipa_cleanup_iface:"
+                        + " net:0000000000000000 mode:0 MAC:12:34:56:**:**:a6 id:2",
+                        "mode:0 MAC:12:34:56:**:**:** id:2"},
+                {"[39349.950555] peach_v2: [0:I:QDF] EAPOL-4 TX: SA:12:34:56:**:**:a6 DA:8c:8b:5b:**:**:a7 seq 4",
+                        "SA:12:34:56:**:**:** DA:8c:8b:5b:**:**:** seq 4"},
+                {"peach_v2: wlan_mlo_peer_create: MLD ID 0 ML Peer 12:34:56:**:**:a6Assoc req received on non-assoc"
+                        + " peer66:55:44:**:**:a7",
+                        "ML Peer 12:34:56:**:**:**Assoc req received on non-assoc peer66:55:44:**:**:**"},
+                {"peach_v2: dp_peer_find: peer:12:34:56:**:**:a6doesn't exist",
+                        "peer:12:34:56:**:**:**doesn't exist"},
+                {"peach_v2: lim_delete_sta: Delete STA with RC:5 subtype:0 MAC::12:34:56:**:**:a6",
+                        "MAC::12:34:56:**:**:**"},
+                {"peach_v2: old QDF form peer 12:**:**:**:56:a6 left", "peer 12:**:**:**:**:** left"},
+                {"peach_v2: hdd_softap: Modify ACL mac:12:34:56:78:9a:bc type: 1 cmd: 2", "mac:12:34:56:**:**:** type: 1"},
+                {"wonder: peer 12:34:56:78:9a:bc: added", "peer 12:34:56:**:**:**: added"}};
+        for (String[] l : lines) {
+            String out = DiagSanitizer.sanitizeText(l[0]);
+            assertTrue(out, out.contains(l[1]));
+            assertFalse(out, out.contains(":a6") || out.contains(":a7") || out.contains("78:9a"));
+            // The same rules in an automatic report.
+            assertTrue(l[0], com.oshare.airdrop.crash.Scrub.text(l[0]).contains(l[1]));
+        }
+        // What is not an address stays: timestamps, the AWDL BSSID, broadcast, a longer hex run's head.
+        String keep = "[20:46:21.492261] addr 00:25:00:ff:94:73 dst ff:ff:ff:ff:ff:ff seq=12:34:56";
+        assertEquals(keep, DiagSanitizer.sanitizeText(keep));
+        assertEquals("already 12:34:56:**:**:** masked", DiagSanitizer.sanitizeText("already 12:34:56:**:**:** masked"));
+    }
+
+    /**
      * Runs {@code script} in the test shell with {@code bin} first on the PATH, from a UTF-8 file:
      * as an argument it would be encoded in this JVM's locale (C under Gradle), which has no
      * Chinese -- Android's JVM, which hands it to {@code su -c}, encodes arguments in UTF-8.

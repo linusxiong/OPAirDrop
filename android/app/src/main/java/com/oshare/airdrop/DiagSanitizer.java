@@ -16,9 +16,29 @@ import java.util.regex.Pattern;
  */
 public final class DiagSanitizer {
 
+    /**
+     * A MAC in full: six hex octets, not inside a longer run of them. After a key the address
+     * follows a colon -- qcacld's {@code MAC:}, {@code MAC::}, {@code mac:}, {@code DA:} -- so a
+     * colon before it is no reason to skip it: what stops a match is a hex digit before it, or
+     * another {@code :octet} after it (then the run's last six are the address). A trailing colon
+     * or a word after it does not.
+     */
     private static final Pattern MAC_PATTERN = Pattern.compile(
-            "(?<![0-9A-Fa-f:])([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}):"
-                    + "([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2})(?![0-9A-Fa-f:])");
+            "(?<![0-9A-Fa-f])([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}):"
+                    + "([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2})(?![0-9A-Fa-f])(?!:[0-9A-Fa-f*])");
+
+    /**
+     * A MAC the driver has already half masked: six octets, each two hex digits or {@code **}, at
+     * least one of them {@code **} -- qcacld's {@code QDF_MAC_ADDR_FMT}
+     * ({@code %02x:%02x:%02x:**:**:%02x}, which still shows four of six) and the older
+     * {@code %02x:**:**:**:%02x:%02x}. It is printed after a key or a word with no space
+     * ({@code peer%02x...}) and run into the next word ({@code ...%02xand freq},
+     * {@code ...%02xdoesn't}), so a letter on either side does not stop it; another
+     * {@code :octet} after it does.
+     */
+    private static final Pattern PART_MAC_PATTERN = Pattern.compile(
+            "(?<![0-9A-Fa-f*])((?:[0-9A-Fa-f]{2}|\\*\\*)(?::(?:[0-9A-Fa-f]{2}|\\*\\*)){2}):"
+                    + "((?:[0-9A-Fa-f]{2}|\\*\\*)(?::(?:[0-9A-Fa-f]{2}|\\*\\*)){2})(?!:(?:[0-9A-Fa-f]{2}|\\*\\*))");
 
     /** 仅匹配含 {@code ::} 的压缩 IPv6 或 >=4 段的完整 IPv6，避免误伤 {@code HH:MM:SS} 时间戳。 */
     private static final Pattern IPV6_PATTERN = Pattern.compile(
@@ -367,7 +387,39 @@ public final class DiagSanitizer {
         return sb.toString();
     }
 
+    /** Full MACs, then the driver's half-masked ones; both as {@code aa:bb:cc:**:**:**}. */
     private static String maskMacs(String input) {
+        String s = maskFullMacs(input);
+        return s.indexOf("**") >= 0 ? maskPartMacs(s) : s;
+    }
+
+    private static String maskPartMacs(String input) {
+        Matcher m = PART_MAC_PATTERN.matcher(input);
+        if (!m.find()) {
+            return input;
+        }
+        StringBuilder sb = null;
+        int last = 0;
+        do {
+            String tail = m.group(2);
+            if (m.group(0).indexOf("**") < 0 || "**:**:**".equals(tail)) {
+                continue;
+            }
+            if (sb == null) {
+                sb = new StringBuilder(input.length());
+            }
+            sb.append(input, last, m.start());
+            sb.append(m.group(1)).append(":**:**:**");
+            last = m.end();
+        } while (m.find());
+        if (sb == null) {
+            return input;
+        }
+        sb.append(input, last, input.length());
+        return sb.toString();
+    }
+
+    private static String maskFullMacs(String input) {
         Matcher m = MAC_PATTERN.matcher(input);
         if (!m.find()) {
             return input;
@@ -409,7 +461,9 @@ public final class DiagSanitizer {
         do {
             String addr = m.group(1);
             String zone = m.group(2) != null ? m.group(2) : "";
-            if (MAC_EXACT_PATTERN.matcher(addr).matches()
+            // The head of a MAC masked above (`MAC::12:34:56:**:**:**` reads as `AC::12:34:56:`).
+            boolean intoMaskedMac = m.end() < input.length() && input.charAt(m.end()) == '*';
+            if (intoMaskedMac || MAC_EXACT_PATTERN.matcher(addr).matches()
                     || "ff02::fb".equalsIgnoreCase(addr)
                     || "::1".equals(addr)
                     || "::".equals(addr)) {
