@@ -2550,6 +2550,52 @@ public class AwdlStackScriptTest {
         assertTrue(out, out.contains("DRIVER_UPDATE_DETECTED loaded=old target=new"));
     }
 
+    /** `cmd wifi status`: only the line that states the Wi-Fi state counts. */
+    @Test
+    public void wifiStateIsReadFromItsOwnLine() throws Exception {
+        File bin = new File(root, "bin");
+        String[][] cases = {
+                {"Wifi is enabled\nWifi scanning is always available\nVerbose logging is disabled\n", "1"},
+                {"Wifi is disabled\nWifi scanning is always available\n", "0"},
+                {"Wifi is enabled\n  network 3 is disabled\n", "1"},
+                {"Wi-Fi state unknown\nsomething is disabled\n", "rc=3"},
+                {"", "rc=3"}};
+        for (String[] c : cases) {
+            write(new File(root, "status"), c[0], false);
+            write(new File(bin, "cmd"), "#!/bin/sh\ncat '" + root + "/status'\n", true);
+            assertEquals(c[0], c[1], sh("wifi_state || echo \"rc=$?\""));
+        }
+    }
+
+    /**
+     * Turned off and on again by the person around the stack's own switching: what is given back is
+     * what is true when the stop (or a reload) begins -- on, here -- not the `off` recorded in
+     * between. Through the real entries: the off settled where the stack switches the radio, the
+     * stop that gives Wi-Fi back, and the reload's carry-over.
+     */
+    @Test
+    public void wifiTurnedOffAndOnAgainIsGivenBackOn() throws Exception {
+        for (String then : new String[] {"cmd_stop", "wifi_recover_value; echo \"R=$RECOVER_WIFI\""}) {
+            String env = wifiFakes("1", "1", "1", false, null);
+            // The person turns Wi-Fi off; a settle records it (radio_request and heal-5g settle first).
+            write(new File(root, "wifi"), "0\n", false);
+            String out = sh(env + "wifi_settle_before");
+            assertTrue(out, out.contains("WIFI_BEFORE 1 -> 0 (changed outside the stack since it set 1)"));
+            assertEquals("0", read(new File(base, "state/wifi-stack")).trim());
+            // And on again, before the stop or the reload begins.
+            write(new File(root, "wifi"), "1\n", false);
+            out = sh(env + then);
+            assertTrue(then + ": " + out, out.contains("WIFI_BEFORE 0 -> 1"));
+            if ("cmd_stop".equals(then)) {
+                assertEquals(out, "1", read(new File(root, "wifi")).trim());
+            } else {
+                assertTrue(out, out.endsWith("R=1"));
+            }
+            tearDown();
+            setUp();
+        }
+    }
+
     private void pciWcn7851() throws IOException {
         File wlan = dir(dir(root, "pci"), "0000:01:00.0");
         write(new File(wlan, "vendor"), "0x17cb\n", false);

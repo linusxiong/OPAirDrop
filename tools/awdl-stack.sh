@@ -712,16 +712,15 @@ daemon_knob() {
     return 0
 }
 
-# `cmd wifi status` prints "Wifi is enabled" / "Wifi is disabled". Both of these
-# strings appear in the *other* one's prefix only in the case of "enabled" vs
-# "disabled", which do not overlap — but the disabled test has to come first
-# anyway, because "Wifi is disabled" is not a substring of "Wifi is enabled"
-# and the reverse is also true. Order kept as a habit, not a requirement.
+# `cmd wifi status` prints "Wifi is enabled" / "Wifi is disabled" on a line of its own, and other
+# lines after it that may say "disabled" about something else (scanning, verbose logging, a
+# network). Only that one line is read: a word anywhere in the output used to read as Wi-Fi off.
+# Output without it is rc 3, unknown.
 wifi_state() {
     text=$(cmd wifi status 2>/dev/null) || return 3
-    case "$text" in
-        *disabled*) echo 0 ;;
-        *enabled*) echo 1 ;;
+    case "$(printf '%s\n' "$text" | awk '/^[ \t]*Wifi is (enabled|disabled)/ { print; exit }')" in
+        *'Wifi is disabled'*) echo 0 ;;
+        *'Wifi is enabled'*) echo 1 ;;
         *) return 3 ;;
     esac
 }
@@ -801,10 +800,10 @@ wifi_wait() {
 #
 # `wifi-stack` is what the stack itself last left Wi-Fi in: the swap of `boot`/`start`,
 # `choose_radio`, their failure paths, `restore_drivers`, `stop`, `radio_request`,
-# `heal-5g`. If Wi-Fi is the same now, nobody else touched it since and the recorded value
-# stands. If it differs, the person changed it, and that is the state to give back, on or
-# off. Every place that is about to switch Wi-Fi itself settles first, because its switch
-# hides what the person did before it.
+# `heal-5g` -- or, once a settle has recorded a person's change, that state. If Wi-Fi is the
+# same now, nobody else touched it since and the recorded value stands. If it differs, the
+# person changed it, and that is the state to give back, on or off. Every place that is about
+# to switch Wi-Fi itself settles first, because its switch hides what the person did before it.
 #
 # Exclusive mode keeps Wi-Fi on by design, and the daemon turns it on when the app switches
 # to it, without a word to this file. So while the app asks for exclusive, Wi-Fi on is the
@@ -828,6 +827,11 @@ wifi_settle_before() {
     esac
     [ "$_ws_now" = "$_ws_before" ] && return 0
     echo "$_ws_now" > "$STATE/wifi-before"
+    # Accounted for: what the person did is now the state to compare with. Left at the stack's
+    # value, a person who turns Wi-Fi off and on again would look as if nobody had touched it,
+    # and the `off` recorded in between would be given back -- Wi-Fi left off by us while it was
+    # on when the stop or the reload began.
+    wifi_stack_set "$_ws_now"
     say "WIFI_BEFORE ${_ws_before:-unset} -> $_ws_now (changed outside the stack${_ws_stack:+ since it set $_ws_stack})"
 }
 
