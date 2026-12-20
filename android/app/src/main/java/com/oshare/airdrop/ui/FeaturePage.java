@@ -748,44 +748,12 @@ public final class FeaturePage {
 
         card.addView(chrome.divider(), chrome.insetDivider());
 
-        // 3c. 6 GHz 频段：默认关（由系统的 Wi-Fi 配置决定）；开了要重新装驱动才生效（SixGhz）。
-        LinearLayout bandTrailing = chrome.row();
-        bandTrailing.setGravity(Gravity.CENTER_VERTICAL);
-        bandValue = chrome.text(onOff(SixGhz.enabled(host)), 14, false, S.textDim);
-        bandTrailing.addView(bandValue);
-        LinearLayout.LayoutParams bandLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        bandLp.leftMargin = chrome.dp(4);
-        bandLp.gravity = Gravity.CENTER_VERTICAL;
-        bandTrailing.addView(chrome.doubleChevron(), bandLp);
-        TextView[] bandSubRef = new TextView[1];
-        LinearLayout bandRow = chrome.featureRow(
-                IconView.NO_ICON,
-                L10n.tr("6 GHz 频段", "6 GHz 頻段", "6 GHz band", "6 GHz 帯", "6GHz 대역"),
-                bandLine(),
-                bandTrailing, bandSubRef);
-        bandSub = bandSubRef[0];
-        chrome.addRow(card, bandRow, chrome.rowHeight());
-        chrome.setRowAction(bandRow, true, null, () -> {
-            if (bandBusy) {
-                return;
-            }
-            showToggleOptionDropdown(
-                    bandRow, bandRow, null,
-                    SixGhz.enabled(host),
-                    L10n.tr("不改动，由系统的 Wi-Fi 配置决定（默认）", "不改動，由系統的 Wi-Fi 設定決定（預設）",
-                            "Leave it to the system's Wi-Fi configuration (default)",
-                            "変更せず、システムの Wi-Fi 設定に従います（既定）",
-                            "변경하지 않고 시스템 Wi-Fi 구성을 따릅니다(기본값)"),
-                    L10n.tr("装驱动时打开 6 GHz 频段；改动要重新装一次驱动才生效。隔空投送醒着时，Wi-Fi 可能退回一条链路、不用 6 GHz",
-                            "安裝驅動時開啟 6 GHz 頻段；變更需重新安裝一次驅動才生效。AirDrop 醒著時，Wi-Fi 可能退回一條鏈路、不用 6 GHz",
-                            "Turn the 6 GHz band on when the driver loads; a change needs the driver reloaded. While AirDrop is active, Wi-Fi may fall back to one link and leave 6 GHz unused",
-                            "ドライバの読み込み時に 6 GHz 帯をオンにします。変更にはドライバの再読み込みが必要です。AirDrop の動作中は Wi-Fi が 1 本のリンクに戻り、6 GHz を使わないことがあります",
-                            "드라이버를 로드할 때 6GHz 대역을 켭니다. 변경하려면 드라이버를 다시 로드해야 합니다. AirDrop이 활성인 동안에는 Wi-Fi가 한 링크로 돌아가 6GHz를 쓰지 않을 수 있습니다"),
-                    this::onBandChoice);
-        });
-
-        card.addView(chrome.divider(), chrome.insetDivider());
+        // 3c. 6 GHz 频段：默认关（由系统的 Wi-Fi 配置决定）；开了要重新装驱动才生效（SixGhz）。只在装着的
+        // 驱动包的 qca 有这个选项时出现（SixGhz.offered）：没有的就不提供，而不是提供了再说「没有这个选项」。
+        if (SixGhz.offered(host)) {
+            addBandRow(card);
+            card.addView(chrome.divider(), chrome.insetDivider());
+        }
 
         // 4. 保存位置
         TextView[] dirSub = new TextView[1];
@@ -1643,6 +1611,46 @@ public final class FeaturePage {
     private String bandLine() {
         return SixGhz.sentence(SixGhz.enabled(host), WifiCountry.readCurrent(host), SixGhz.readLoaded(host),
                 SixGhz.readWakeRefusal(host));
+    }
+
+    /** The 6 GHz row (3c), built as the other rows; see where it is added. */
+    private void addBandRow(LinearLayout card) {
+        LinearLayout bandTrailing = chrome.row();
+        bandTrailing.setGravity(Gravity.CENTER_VERTICAL);
+        bandValue = chrome.text(onOff(SixGhz.enabled(host)), 14, false, S.textDim);
+        bandTrailing.addView(bandValue);
+        LinearLayout.LayoutParams bandLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bandLp.leftMargin = chrome.dp(4);
+        bandLp.gravity = Gravity.CENTER_VERTICAL;
+        bandTrailing.addView(chrome.doubleChevron(), bandLp);
+        TextView[] bandSubRef = new TextView[1];
+        LinearLayout bandRow = chrome.featureRow(
+                IconView.NO_ICON,
+                L10n.tr("6 GHz 频段", "6 GHz 頻段", "6 GHz band", "6 GHz 帯", "6GHz 대역"),
+                bandLine(),
+                bandTrailing, bandSubRef);
+        bandSub = bandSubRef[0];
+        chrome.addRow(card, bandRow, chrome.rowHeight());
+        chrome.setRowAction(bandRow, true, null, () -> {
+            if (bandBusy) {
+                return;
+            }
+            showToggleOptionDropdown(
+                    bandRow, bandRow, null,
+                    SixGhz.enabled(host),
+                    L10n.tr("不改动，由系统的 Wi-Fi 配置决定（默认）", "不改動，由系統的 Wi-Fi 設定決定（預設）",
+                            "Leave it to the system's Wi-Fi configuration (default)",
+                            "変更せず、システムの Wi-Fi 設定に従います（既定）",
+                            "변경하지 않고 시스템 Wi-Fi 구성을 따릅니다(기본값)"),
+                    L10n.tr("装驱动时打开 6 GHz 频段；改动要重新装一次驱动才生效。隔空投送醒着时，Wi-Fi 可能退回一条链路、不用 6 GHz",
+                            "安裝驅動時開啟 6 GHz 頻段；變更需重新安裝一次驅動才生效。AirDrop 醒著時，Wi-Fi 可能退回一條鏈路、不用 6 GHz",
+                            "Turn the 6 GHz band on when the driver loads; a change needs the driver reloaded. While AirDrop is active, Wi-Fi may fall back to one link and leave 6 GHz unused",
+                            "ドライバの読み込み時に 6 GHz 帯をオンにします。変更にはドライバの再読み込みが必要です。AirDrop の動作中は Wi-Fi が 1 本のリンクに戻り、6 GHz を使わないことがあります",
+                            "드라이버를 로드할 때 6GHz 대역을 켭니다. 변경하려면 드라이버를 다시 로드해야 합니다. AirDrop이 활성인 동안에는 Wi-Fi가 한 링크로 돌아가 6GHz를 쓰지 않을 수 있습니다"),
+                    this::onBandChoice);
+        });
+
     }
 
     private void refreshBandRow() {

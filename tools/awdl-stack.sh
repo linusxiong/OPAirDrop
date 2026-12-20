@@ -3038,10 +3038,13 @@ band_insmod_args() {
     BAND_PASSED=none
     BAND_T0=$(dmesg_now)
     BAND_CHOICE=$(band_choice)
+    # Asked whatever the choice (cached per file hash): the app offers the setting only for a pack
+    # whose qca has the option (band-state's option=).
+    if qca_has_band_param; then BAND_OPTION=yes; else BAND_OPTION=no; fi
     if [ "$BAND_CHOICE" != on ]; then
         BAND_WHY=off
         _ba_words='the 6 GHz band is off: nothing passed, the Wi-Fi ini decides'
-    elif ! qca_has_band_param; then
+    elif [ "$BAND_OPTION" != yes ]; then
         BAND_WHY=no-param
         _ba_words="the 6 GHz band is on, but this pack's qca ($KO_QCA) has no $BAND_PARAM; nothing passed"
     else
@@ -3082,7 +3085,7 @@ band_diag() {
 band_after_load() {
     _bal=$(band_loaded_words)
     say "BAND_CAPABILITY_LOADED $_bal"
-    publish_app_file "$BAND_STATE_FILE" "band choice=${BAND_CHOICE:-off} passed=${BAND_PASSED:-none} why=${BAND_WHY:-off} $_bal boot=$(boot_short)"
+    publish_app_file "$BAND_STATE_FILE" "band choice=${BAND_CHOICE:-off} passed=${BAND_PASSED:-none} why=${BAND_WHY:-off} option=${BAND_OPTION:-no} $_bal boot=$(boot_short)"
 }
 
 # `iw dev <if> info` in, one `<MHz> <width MHz>` line per link out (no width: just the MHz).

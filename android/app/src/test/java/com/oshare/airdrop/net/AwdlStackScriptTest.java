@@ -2761,8 +2761,10 @@ public class AwdlStackScriptTest {
         assertTrue(out, out.contains("BAND_CAPABILITY passed=none why=off (the 6 GHz band is off: nothing passed, the Wi-Fi ini decides)"));
         assertFalse(qcaInsmod(), qcaInsmod().contains("passthru_band_capability"));
         assertTrue(out, out.contains("BAND_CAPABILITY_LOADED param=0 final=3 six_ghz=off"));
-        assertEquals("band choice=off passed=none why=off param=0 final=3 six_ghz=off boot=boot",
+        assertEquals("band choice=off passed=none why=off option=yes param=0 final=3 six_ghz=off boot=boot",
                 read(new File(root, "app/band-state")).trim());
+        // The page offers the setting for this pack, whatever the choice was.
+        assertTrue(SixGhz.offered(SixGhz.Loaded.parse(read(new File(root, "app/band-state")))));
         // On: passed, taken, said; the choice mirrored into the script's own state.
         write(new File(root, "app/" + SixGhz.CHOICE_FILE), "on\n", false);
         out = sh(env + "load_stack; echo \"rc=$?\"");
@@ -2770,7 +2772,7 @@ public class AwdlStackScriptTest {
         assertTrue(qcaInsmod(), qcaInsmod().endsWith(" passthru_band_capability=7"));
         assertTrue(out, out.contains("BAND_CAPABILITY_LOADED param=7 final=7 six_ghz=on"));
         String state = read(new File(root, "app/band-state")).trim();
-        assertEquals("band choice=on passed=7 why=on param=7 final=7 six_ghz=on boot=boot", state);
+        assertEquals("band choice=on passed=7 why=on option=yes param=7 final=7 six_ghz=on boot=boot", state);
         SixGhz.Loaded loaded = SixGhz.Loaded.parse(state);
         assertEquals("7", loaded.passed);
         assertEquals("on", read(new File(base, "state/" + SixGhz.CHOICE_FILE)).trim());
@@ -2792,6 +2794,9 @@ public class AwdlStackScriptTest {
         assertTrue(out, out.contains("BAND_CAPABILITY_LOADED param=absent final=? six_ghz=?"));
         loaded = SixGhz.Loaded.parse(read(new File(root, "app/band-state")));
         assertEquals(SixGhz.Shape.NO_OPTION, SixGhz.shape(true, null, loaded));
+        // And the page does not offer it at all for such a pack.
+        assertEquals("no", loaded.option);
+        assertFalse(SixGhz.offered(loaded));
         // The driver diagnostics carry the same words.
         assertTrue(sh(env + "dump_driver_diag").contains("DIAG_BAND choice=on param=absent final=? six_ghz=?"));
         // With a qca that took it, the driver's own lines too, after the read-back.

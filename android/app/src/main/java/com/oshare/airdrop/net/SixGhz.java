@@ -100,6 +100,11 @@ public final class SixGhz {
         public final String why;
         /** What the loaded qca's parameter reads ({@code absent} on an older module). */
         public final String param;
+        /**
+         * Whether that pack's qca has the option at all ({@code yes}/{@code no}), asked at every
+         * load whatever the choice; {@code ?} on a line written before the script said it.
+         */
+        public final String option;
         public final String boot;
 
         private Loaded(java.util.Map<String, String> f) {
@@ -107,6 +112,7 @@ public final class SixGhz {
             passed = f.getOrDefault("passed", "none");
             why = f.getOrDefault("why", "off");
             param = f.getOrDefault("param", "absent");
+            option = f.getOrDefault("option", "?");
             boot = f.getOrDefault("boot", "");
         }
 
@@ -132,6 +138,13 @@ public final class SixGhz {
 
     /** This boot's band-state, or null (none yet, or an earlier boot's). */
     public static Loaded readLoaded(Context context) {
+        Loaded l = readLastLoaded(context);
+        String boot = StackState.currentBoot();
+        return l != null && !boot.isEmpty() && boot.equalsIgnoreCase(l.boot) ? l : null;
+    }
+
+    /** The last band-state written, of any boot, or null. */
+    static Loaded readLastLoaded(Context context) {
         File f = new File(context.getApplicationContext().getFilesDir(), STATE_FILE);
         if (!f.isFile()) {
             return null;
@@ -139,12 +152,25 @@ public final class SixGhz {
         try (InputStream in = new FileInputStream(f)) {
             byte[] buf = new byte[512];
             int n = in.read(buf);
-            Loaded l = n <= 0 ? null : Loaded.parse(new String(buf, 0, n, StandardCharsets.UTF_8));
-            String boot = StackState.currentBoot();
-            return l != null && !boot.isEmpty() && boot.equalsIgnoreCase(l.boot) ? l : null;
+            return n <= 0 ? null : Loaded.parse(new String(buf, 0, n, StandardCharsets.UTF_8));
         } catch (IOException unreadable) {
             return null;
         }
+    }
+
+    /**
+     * Whether the page offers the setting: only when the qca of the pack last loaded has the
+     * option (band-state's {@code option=yes}, of any boot -- the pack does not change with a
+     * reboot, and the next load says it again). With a module that lacks it, or before any load
+     * said, there is no row at all rather than a row answered "this driver build has no such
+     * option".
+     */
+    public static boolean offered(Context context) {
+        return offered(readLastLoaded(context));
+    }
+
+    static boolean offered(Loaded last) {
+        return last != null && "yes".equals(last.option);
     }
 
     // ------------------------------------------------------------------ the status

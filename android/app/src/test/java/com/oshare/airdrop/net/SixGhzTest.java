@@ -110,6 +110,25 @@ public class SixGhzTest {
                 SixGhz.diagnosticsLine(true, country("US", 58, 59), with, refusal, false));
     }
 
+    /** The row is offered only for a pack whose qca has the option, as the last load said. */
+    @Test
+    public void theSettingIsOfferedOnlyWhereThePackHasIt() throws Exception {
+        assertTrue(SixGhz.offered(SixGhz.Loaded.parse("band choice=off passed=none why=off option=yes param=0 boot=x")));
+        assertFalse(SixGhz.offered(SixGhz.Loaded.parse("band choice=on passed=none why=no-param option=no param=absent boot=x")));
+        // A line from before the script said it, or none at all: not offered.
+        assertFalse(SixGhz.offered(SixGhz.Loaded.parse("band choice=on passed=7 why=on param=7 boot=x")));
+        assertFalse(SixGhz.offered((SixGhz.Loaded) null));
+        // From the file, of any boot.
+        File files = new File(root, "files");
+        assertTrue(files.mkdirs());
+        WifiCountryApplyTest.TestContext ctx = new WifiCountryApplyTest.TestContext(files);
+        assertFalse(SixGhz.offered(ctx));
+        Files.write(new File(files, SixGhz.STATE_FILE).toPath(),
+                "band choice=off passed=none why=off option=yes param=0 boot=an-old-boot\n".getBytes(StandardCharsets.UTF_8));
+        assertTrue(SixGhz.offered(ctx));
+        assertNull(SixGhz.readLoaded(ctx));
+    }
+
     @Test
     public void everyLanguageHasTheWords() {
         for (L10n.Lang lang : new L10n.Lang[] {L10n.Lang.ZH_CN, L10n.Lang.ZH_HANT, L10n.Lang.JA, L10n.Lang.KO}) {
