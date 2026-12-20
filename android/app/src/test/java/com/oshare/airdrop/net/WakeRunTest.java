@@ -119,6 +119,24 @@ public class WakeRunTest {
         assertEquals(-1L, run.backoffMs());
     }
 
+    /** The restart's own stop failed (rc 26): no wake failure counted on top, no automatic wake after it. */
+    @Test
+    public void aRestartWhoseStopFailedEndsTheAutomaticWakes() {
+        WakeRun run = new WakeRun();
+        fail(run, EALREADY, LINK_FAILED, 0L);
+        assertEquals(WakeRun.Verdict.RESTART, fail(run, EALREADY, LINK_FAILED, 1L));
+        assertFalse(run.onRestartDone(run.generation, EALREADY, DriverSetup.DRIVER_STOP_RC, false,
+                "rc=26, the driver could not stop", "slip", 2L));
+        assertEquals(1, run.failures);
+        assertTrue(run.stopFailed);
+        assertFalse(run.wakeAllowed(Long.MAX_VALUE / 2));
+        // A person asks (receive on, the send page): the run is theirs again; the script still refuses.
+        assertTrue(run.clear());
+        assertTrue(run.wakeAllowed(3L));
+        assertEquals(WakeRun.Verdict.STOP_FAILED, fail(run, null, DriverSetup.DRIVER_STOP_RC, 4L));
+        assertEquals(0, run.failures);
+    }
+
     @Test
     public void twoFailuresWithAWorkingLinkBetweenAreNotInARow() {
         WakeRun run = new WakeRun();

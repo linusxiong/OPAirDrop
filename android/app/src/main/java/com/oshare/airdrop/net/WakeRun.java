@@ -8,6 +8,10 @@ package com.oshare.airdrop.net;
  * tests drive it across a restart. The rules:
  * <ul>
  *   <li>a wake refused for the stack lock (rc 23) is not the link's failure: not counted;</li>
+ *   <li>a wake, or the restart, that met a driver that could not stop its link (rc 26) is no wake
+ *       failure either: nothing is counted and no automatic wake is tried until a person clears
+ *       the run -- the script has marked the boot and written the receipt that says the phone
+ *       needs a restart, and it refuses every wake until then;</li>
  *   <li>two counted failures in a row that look the same (and nothing that forbids it) ask for
  *       the one restart of the run; it is counted when it answers, not before;</li>
  *   <li>a restart refused for the stack lock, or postponed because its stop found frames still
@@ -26,7 +30,9 @@ final class WakeRun {
         /** Make the run's one restart now; its answer goes to {@link #onRestartDone}. */
         RESTART,
         /** Counted: back off, or pause when there have been enough. */
-        COUNTED
+        COUNTED,
+        /** The driver could not stop (rc 26): count nothing, try nothing; the phone needs a restart. */
+        STOP_FAILED
     }
 
     int failures;
@@ -38,11 +44,17 @@ final class WakeRun {
     String firstBeforeRestart;
     /** Moves whenever the run ends; a restart remembers the one it began in. */
     long generation;
+    /** A wake or the restart met a driver that could not stop: no automatic wake until {@link #clear}. */
+    boolean stopFailed;
 
     Verdict onFailure(String failure, int code, long now,
                       boolean transferBusy, boolean stopFailed, boolean crashGuard) {
         if (code == DriverSetup.STACK_BUSY_RC) {
             return Verdict.IGNORE;
+        }
+        if (code == DriverSetup.DRIVER_STOP_RC) {
+            this.stopFailed = true;
+            return Verdict.STOP_FAILED;
         }
         if (AwdlPower.Policy.shouldRestart(failure, lastFailure, restartTried, code,
                 transferBusy, stopFailed, crashGuard)) {
@@ -69,6 +81,12 @@ final class WakeRun {
             return true;
         }
         restartOutcome = outcome;
+        if (code == DriverSetup.DRIVER_STOP_RC) {
+            // The restart's stop could not be made: the boot is marked, every wake is refused
+            // until the phone restarts. Not one more wake failure to count towards a pause.
+            stopFailed = true;
+            return false;
+        }
         if (code == DriverSetup.STACK_BUSY_RC || code == DriverSetup.DRIVER_BUSY_RC) {
             // Not made: the lock was held, or the stop found frames still out and was not tried
             // (the stack sleeps, nothing unloaded, the boot's one restart not used). A later
@@ -84,19 +102,21 @@ final class WakeRun {
 
     /** The run is over: the link is up again by some route, or a person asked. True when there was one. */
     boolean clear() {
-        boolean had = failures != 0 || restartTried || lastFailure != null || restartOutcome != null;
+        boolean had = failures != 0 || restartTried || lastFailure != null || restartOutcome != null
+                || stopFailed;
         failures = 0;
         retryAt = 0L;
         lastFailure = null;
         restartTried = false;
         restartOutcome = null;
         firstBeforeRestart = null;
+        stopFailed = false;
         generation++;
         return had;
     }
 
     boolean wakeAllowed(long now) {
-        return AwdlPower.Policy.wakeAllowed(failures, now, retryAt);
+        return !stopFailed && AwdlPower.Policy.wakeAllowed(failures, now, retryAt);
     }
 
     long backoffMs() {

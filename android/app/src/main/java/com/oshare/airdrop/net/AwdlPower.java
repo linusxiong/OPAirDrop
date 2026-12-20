@@ -1117,11 +1117,21 @@ public final class AwdlPower {
         long backoff;
         String restart;
         String keptFirst;
+        boolean stopFailed;
         synchronized (STATE_LOCK) {
             failures = RUN.failures;
             restart = RUN.restartOutcome;
             keptFirst = RUN.firstBeforeRestart;
             backoff = RUN.backoffMs();
+            stopFailed = RUN.stopFailed;
+        }
+        if (stopFailed) {
+            // The restart met a driver that could not stop: no retry, no "paused" report on top of
+            // the script's driver-stop-failed one.
+            Log.w(TAG, "power| the restart's stop failed; no automatic wake until the phone restarts");
+            CrashReporter.poll();
+            refreshSurfaces(app);
+            return;
         }
         if (failures == 0) {
             return;
@@ -1862,6 +1872,15 @@ public final class AwdlPower {
                 Log.i(TAG, "power| wake met a busy stack lock; not counted, trying again in "
                         + (LOCK_BUSY_RETRY_MS / 1000L) + "s");
                 postWakeRetry(app, LOCK_BUSY_RETRY_MS);
+            } else if (verdict == WakeRun.Verdict.STOP_FAILED) {
+                // Not a wake that failed: the driver could not stop its link (a start it kept, or a
+                // stop that failed earlier). The script marked the boot and wrote the receipt that
+                // keeps every later wake off and has the feature page ask for a restart; its slip
+                // is this fault's one report, collected now rather than at the next app start.
+                Log.w(TAG, "power| wake refused: the driver could not stop its link; no automatic"
+                        + " wake until the phone restarts");
+                CrashReporter.poll();
+                refreshSurfaces(app);
             } else if (verdict != null) {
                 afterCountedFailure(app, failure);
             }

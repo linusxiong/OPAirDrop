@@ -542,6 +542,14 @@ public final class DriverSetup {
                             StackState.read(filesDir), "");
                 }
                 if (line.startsWith(failedPrefix)) {
+                    if (ctlFailureCode(line) == DRIVER_STOP_RC) {
+                        // The daemon's sleep-iface / wake-iface met a driver that could not stop and
+                        // wrote the receipt that says so; the su path would refuse the same way.
+                        Log.w("OPAirDrop", "power-ctl| " + verb + " refused (" + line
+                                + "): the driver could not stop its link");
+                        return new Result(DRIVER_STOP_RC, Collections.singletonList("CTL_POWER " + line),
+                                StackState.read(filesDir), "");
+                    }
                     Log.w("OPAirDrop", "power-ctl| " + verb + " daemon failed (" + line + "), fallback su");
                     return null;
                 }
@@ -597,6 +605,25 @@ public final class DriverSetup {
             return Math.max(0L, Long.parseLong(parts[1]));
         } catch (NumberFormatException notASeq) {
             return 0L;
+        }
+    }
+
+    /**
+     * The script's exit status in a daemon's {@code failed <seq> <entry> rc=<n>} line (awdld's
+     * {@code run_script}), or -1 when the line names none (a spawn error, a lost link).
+     */
+    static int ctlFailureCode(String line) {
+        if (line == null) {
+            return -1;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\brc=(-?\\d+)\\b").matcher(line);
+        if (!m.find()) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(m.group(1));
+        } catch (NumberFormatException tooLong) {
+            return -1;
         }
     }
 

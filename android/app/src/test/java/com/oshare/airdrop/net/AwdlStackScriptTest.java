@@ -1696,24 +1696,59 @@ public class AwdlStackScriptTest {
 
     /**
      * Both wake entries answer 26 for it, say so, keep no wake slip, and do not rebind -- even when
-     * the `up` error is one that would otherwise ask for it.
+     * the `up` error is one that would otherwise ask for it -- and write the receipt a failed stop
+     * writes. Fed to the app's run of failures, as AwdlPower feeds it: nothing counted, no further
+     * automatic wake, no pause (and so no "awdl-wake-paused" report), and the receipt reads as the
+     * feature page's "restart the phone". The wakes after it are refused at once, the same way.
      */
     @Test
     public void aWakeWhoseStartTheDriverKeptIsNotAWakeFailure() throws Exception {
-        String env = failedStartPhone("RTNETLINK answers: Operation not supported");
-        String wake = "stop_daemon() { :; }; ctl_daemon() { return 1; }; cmd_boot() { echo REBOUND; }; ";
-        String out = sh(env + wake + retryWrite(false) + "cmd_wake wake Air; echo \"rc=$?\"");
-        assertTrue(out, out.endsWith("rc=26"));
-        assertTrue(out, out.contains("WAKE_REFUSED the driver kept a failed start; restart needed"));
-        assertFalse(out, out.contains("WAKE_FAILED") || out.contains("WAKE_REBIND") || out.contains("REBOUND"));
-        assertFalse(new File(root, "app/wake-fail-first").exists());
-        tearDown();
-        setUp();
-        env = failedStartPhone("RTNETLINK answers: Operation not supported");
-        out = sh(env + wake + retryWrite(false) + "cmd_wake_iface; echo \"rc=$?\"");
-        assertTrue(out, out.endsWith("rc=26") && out.contains("WAKE_IFACE_REFUSED the driver kept a failed start"));
-        assertFalse(out, out.contains("WAKE_IFACE_FAILED"));
-        assertFalse(new File(root, "app/wake-fail-first").exists());
+        String[] first = {"cmd_wake wake Air", "cmd_wake_iface"};
+        String[] said = {"WAKE_REFUSED the driver kept a failed start; restart needed",
+                "WAKE_IFACE_REFUSED the driver kept a failed start"};
+        for (int i = 0; i < first.length; i++) {
+            if (i > 0) {
+                tearDown();
+                setUp();
+            }
+            String env = failedStartPhone("RTNETLINK answers: Operation not supported");
+            String wake = "stop_daemon() { :; }; ctl_daemon() { return 1; }; cmd_boot() { echo REBOUND; }; ";
+            WakeRun run = new WakeRun();
+            String out = sh(env + wake + retryWrite(false) + first[i] + "; echo \"rc=$?\"");
+            assertTrue(out, out.endsWith("rc=26"));
+            assertTrue(out, out.contains(said[i]));
+            assertFalse(out, out.contains("WAKE_FAILED") || out.contains("WAKE_IFACE_FAILED")
+                    || out.contains("WAKE_REBIND") || out.contains("REBOUND"));
+            assertFalse(new File(root, "app/wake-fail-first").exists());
+            String receipt = read(new File(root, "app/stack-state")).trim();
+            assertTrue(receipt, receipt.startsWith("stack failed boot=boot rc=26 stage=driver-stop"
+                    + " detail=a failed start could not clean up: opairshare_wondertap_retained=1"));
+            com.oshare.airdrop.L10n.setOverride(com.oshare.airdrop.L10n.Lang.EN);
+            try {
+                com.oshare.airdrop.StackState.State st = com.oshare.airdrop.StackState.parse(receipt, "boot");
+                assertTrue(st.driverStopFailed() && st.failed());
+                assertTrue(st.subtitle(), st.subtitle().contains("restart the phone"));
+            } finally {
+                com.oshare.airdrop.L10n.clearOverride();
+            }
+            // The wake, then every automatic one after it: each refused at once with the same answer.
+            for (int n = 0; n < 4; n++) {
+                if (n > 0) {
+                    new File(root, "app/stack-state").delete();
+                    out = sh(env + wake + (n % 2 == 0 ? "cmd_wake wake Air" : "cmd_wake_iface") + "; echo \"rc=$?\"");
+                    assertTrue(out, out.endsWith("rc=26") && out.contains("DRIVER_STOP_FAILED_EARLIER"));
+                    assertTrue(read(new File(root, "app/stack-state")).contains(" rc=26 stage=driver-stop "));
+                }
+                java.util.List<String> lines = java.util.Arrays.asList(out.split("\n"));
+                assertEquals(WakeRun.Verdict.STOP_FAILED, run.onFailure(AwdlPower.Policy.wakeFailureSignature(lines),
+                        26, n * 1000L, false, true, false));
+            }
+            assertEquals(0, run.failures);
+            assertFalse(run.wakeAllowed(Long.MAX_VALUE / 2));
+            assertEquals(0L, run.backoffMs());
+            // One `up`, the one that failed: nothing after it tried the driver again.
+            assertEquals(1, ups());
+        }
     }
 
     /**

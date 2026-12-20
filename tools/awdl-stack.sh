@@ -5028,7 +5028,7 @@ cmd_sleep() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
     say 'STACK_SCRIPT_BEGIN'
     mkdir -p "$STATE"
-    stop_failure_refuses sleep && return "$DRIVER_STOP_RC"
+    if stop_failure_refuses sleep; then stop_failed_answer; return "$DRIVER_STOP_RC"; fi
     date +%s > "$STATE/stack-sleeping"
     _sl_guard=0
     guard_alive && _sl_guard=1
@@ -5046,7 +5046,7 @@ cmd_sleep() {
             return "$DRIVER_BUSY_RC"
             ;;
         *)
-            sleep_stop_failed
+            stop_failed_answer
             return "$DRIVER_STOP_RC"
             ;;
     esac
@@ -5065,9 +5065,11 @@ sleep_busy_undo() {
     say 'STACK_AWAKE_KEPT frames still with the firmware; the next idle moment tries again'
 }
 
-# A sleep whose teardown met a driver that could not stop: not asleep (the link is as the
-# driver left it), and the receipt says so, which also keeps the app from waking it.
-sleep_stop_failed() {
+# A sleep or a wake that met a driver that could not stop (its teardown, a start it kept, or a
+# stop that failed earlier in this boot): not asleep and not awake (the link is as the driver left
+# it), and the receipt says so -- the app then stops sleeping and waking it, and its feature page
+# says the phone needs a restart -- as after a boot or an uninstall that met it.
+stop_failed_answer() {
     rm -f "$STATE/stack-sleeping"
     boot_receipt "$DRIVER_STOP_RC" driver-stop "$(stop_failure_why)"
 }
@@ -5078,7 +5080,7 @@ sleep_stop_failed() {
 cmd_sleep_iface() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
     mkdir -p "$STATE"
-    stop_failure_refuses sleep-iface && return "$DRIVER_STOP_RC"
+    if stop_failure_refuses sleep-iface; then stop_failed_answer; return "$DRIVER_STOP_RC"; fi
     date +%s > "$STATE/stack-sleeping"
     _sl_guard=0
     guard_alive && _sl_guard=1
@@ -5097,7 +5099,7 @@ cmd_sleep_iface() {
             return "$DRIVER_BUSY_RC"
             ;;
         *)
-            sleep_stop_failed
+            stop_failed_answer
             return "$DRIVER_STOP_RC"
             ;;
     esac
@@ -5199,7 +5201,7 @@ wake_busy() {
 cmd_wake_iface() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
     mkdir -p "$STATE"
-    stop_failure_refuses wake-iface && return "$DRIVER_STOP_RC"
+    if stop_failure_refuses wake-iface; then stop_failed_answer; return "$DRIVER_STOP_RC"; fi
     if ! find_wonder_phy >/dev/null 2>&1; then
         say 'WAKE_IFACE_SKIPPED driver not loaded'
         return 1
@@ -5214,8 +5216,10 @@ cmd_wake_iface() {
         FAST_WAKE=
         LINK_UP_MAX_TRIES=
         if [ "$_wk_rc" = "$DRIVER_STOP_RC" ]; then
-            # Marked like a failed stop (start_failure_retained): not a wake failure.
+            # Marked like a failed stop (start_failure_retained): not a wake failure, and answered
+            # as a failed stop is.
             say "WAKE_IFACE_REFUSED $LINK_UP_ERR"
+            stop_failed_answer
             return "$DRIVER_STOP_RC"
         fi
         if [ "$_wk_rc" = "$DRIVER_BUSY_RC" ]; then
@@ -5270,7 +5274,7 @@ cmd_wake() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
     say 'STACK_SCRIPT_BEGIN'
     mkdir -p "$STATE"
-    stop_failure_refuses wake && return "$DRIVER_STOP_RC"
+    if stop_failure_refuses wake; then stop_failed_answer; return "$DRIVER_STOP_RC"; fi
     BOOT_NAME=${2:-}
     if [ -n "$BOOT_NAME" ]; then
         printf '%s' "$BOOT_NAME" > "$STATE/boot-name"
@@ -5308,9 +5312,10 @@ cmd_wake() {
         FAST_WAKE=
         LINK_UP_MAX_TRIES=
         if [ "$_wk_rc" = "$DRIVER_STOP_RC" ]; then
-            # Marked like a failed stop (start_failure_retained): not a wake failure, and no
-            # rebind -- the unload would wait on what the driver holds.
+            # Marked like a failed stop (start_failure_retained): not a wake failure, answered as a
+            # failed stop is, and no rebind -- the unload would wait on what the driver holds.
             say "WAKE_REFUSED $LINK_UP_ERR"
+            stop_failed_answer
             return "$DRIVER_STOP_RC"
         fi
         if [ "$_wk_rc" = "$DRIVER_BUSY_RC" ]; then

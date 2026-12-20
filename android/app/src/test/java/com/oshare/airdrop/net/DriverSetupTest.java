@@ -105,6 +105,16 @@ public class DriverSetupTest {
         assertEquals(0L, DriverSetup.parsePowerSeq("wake soon"));
     }
 
+    /** awdld's `failed <seq> <entry> rc=<n>`: 26 is answered as a failed stop, without su; the rest fall back. */
+    @Test
+    public void theDaemonsFailureLineNamesTheScriptsStatus() {
+        assertEquals(DriverSetup.DRIVER_STOP_RC, DriverSetup.ctlFailureCode("failed 1765500000123 wake-iface rc=26"));
+        assertEquals(27, DriverSetup.ctlFailureCode("failed 12 sleep-iface rc=27"));
+        assertEquals(-1, DriverSetup.ctlFailureCode("failed 12 wake-iface spawn: No such file or directory"));
+        assertEquals(-1, DriverSetup.ctlFailureCode("failed 12 Network is down (os error 100)"));
+        assertEquals(-1, DriverSetup.ctlFailureCode(null));
+    }
+
     @Test
     public void commandBuildsPrivateDirExecutionWithLegacyMigration() {
         String cmd = DriverSetup.command("/data/user/0/com.oshare.airdrop/files/kernel", "boot 'Air'");
