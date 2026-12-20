@@ -1596,6 +1596,74 @@ public class AwdlStackScriptTest {
         assertFalse(new File(state, "driver-stop-failed").exists());
     }
 
+    /** The cold path after a restart's clean stop, stubbed past the teardown; {@code loadRc} is load_stack's answer. */
+    private String rebindColdPath(int loadRc) throws Exception {
+        String hold = "'" + fake + "/hold'";
+        return "start_guard() { :; }; stop_guard() { :; }; stop_daemon() { :; }; freezer_off() { :; }; freezer_restore() { :; };"
+                + " wifi_recover_value() { RECOVER_WIFI=1; }; restore_drivers() { :; }; clear_ko_fp() { :; };"
+                + " check_conflicting_modules() { return 0; }; our_wonder_loaded() { return 1; }; loaded() { return 1; };"
+                + " preflight_check() { return 0; }; wifi_state() { echo 1; }; wifi_stack_set() { :; }; wifi_wait() { return 0; };"
+                + " svc() { :; }; module_refusal() { :; }; dump_driver_diag() { :; };"
+                + " load_stack() { echo \"LOADING armed=$(cat \"$(crash_dir)/autoload-loading\" 2>/dev/null)\"; return " + loadRc + "; };"
+                + " link_up() { return 0; }; resume_hal() { :; }; choose_radio() { :; }; start_daemon() { DAEMON_PID=1; DAEMON_TUN=up; };"
+                + " publish_ko_fp() { :; }; dump_radio_snapshot() { :; }; record_install() { :; };"
+                + " crash_guard_hold() { echo held >> " + hold + "; }; ";
+    }
+
+    /** The restart is an unattended load: crash guard armed around it, held after; one per boot. */
+    @Test
+    public void aRestartArmsTheCrashGuardAndIsMadeOncePerBoot() throws Exception {
+        String boot = "BOOT_REBIND=1; REBIND_REASON='wake failed twice: x'; cmd_boot boot Air; echo \"rc=$?\"";
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0) + rebindColdPath(0);
+        File state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        String out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=0"));
+        // Armed with this boot's id while the drivers load, held (240 s) once the load is done.
+        assertTrue(out, out.contains("LOADING armed=boot-0"));
+        assertEquals("held", read(new File(fake, "hold")).trim());
+        assertEquals("boot-0", read(new File(state, "rebind-done")).trim());
+        // A second run of failures in the same boot: refused, nothing touched.
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        new File(fake, "net").delete();
+        out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=25") && out.contains("REBIND_SKIPPED a restart was already made in this boot"));
+        assertEquals("", netLog());
+        // The next boot may have one again.
+        write(new File(root, "boot_id"), "boot-1\n", false);
+        assertTrue(sh(env + "rebind_allowed; echo \"rc=$?\"").endsWith("rc=1")); // no stack of boot-1 yet
+        write(new File(state, "stack-boot"), "boot-1\n", false);
+        assertTrue(sh(env + "rebind_allowed; echo \"rc=$?\"").endsWith("rc=0"));
+        tearDown();
+        setUp();
+        // A load that fails the ordinary way disarms: the factory driver is back, nothing crashed.
+        env = liveLink(true, DMESG_STOP_OK, 0, 0) + rebindColdPath(12);
+        state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=12") && out.contains("LOADING armed=boot-0"));
+        assertFalse(new File(state, "autoload-loading").exists());
+        assertFalse(new File(fake, "hold").exists());
+    }
+
+    /** A restart whose stop finds frames out: nothing unloaded, the sleeping mark back, and it says so. */
+    @Test
+    public void aPostponedRestartPutsBackWhatItChangedAndSaysSo() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 7, 0) + rebindColdPath(0);
+        File state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "stack-sleeping"), "1\n", false);
+        String out = sh(env + "BOOT_REBIND=1; cmd_boot boot Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=27"));
+        assertTrue(new File(state, "stack-sleeping").exists());
+        assertFalse(new File(state, "rebind-done").exists());
+        assertFalse(new File(state, "autoload-loading").exists());
+        String receipt = read(new File(state, "stack-state"));
+        assertTrue(receipt, receipt.contains("rc=27 stage=driver-busy detail=restart postponed: frames still with the"
+                + " firmware; nothing was unloaded; the daemon is stopped until the next wake"));
+        assertFalse(receipt, receipt.contains("nothing changed"));
+    }
+
     private void pciWcn7851() throws IOException {
         File wlan = dir(dir(root, "pci"), "0000:01:00.0");
         write(new File(wlan, "vendor"), "0x17cb\n", false);
@@ -1709,19 +1777,35 @@ public class AwdlStackScriptTest {
         assertEquals("rc=0", guard("boot-c", ""));
     }
 
+    /** The boot autoload's cold path, driven: armed after preflight and before the load, disarmed on an ordinary failure, held after the receipt. */
     @Test
     public void theColdPathArmsBeforeTheLoadDisarmsOnAnOrdinaryFailureAndHoldsAfterTheReceipt() throws Exception {
-        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
-        int boot = script.indexOf("\ncmd_boot() {");
-        int check = script.indexOf("if boot_autoload && ! crash_guard_check; then", boot);
-        int preflight = script.indexOf("    if ! preflight_check; then", boot);
-        int arm = script.indexOf("boot_autoload && crash_guard_arm", boot);
-        int load = script.indexOf("\n    load_stack\n", boot);
-        int disarm = script.indexOf("boot_autoload && crash_guard_disarm", load);
-        int failed = script.indexOf("DRIVER_SWAP_FAILED", load);
-        int receipt = script.indexOf("    boot_receipt 0\n    if boot_autoload; then\n        crash_guard_hold", load);
-        assertTrue(boot > 0 && check > boot && preflight > check && arm > preflight && load > arm);
-        assertTrue(disarm > load && disarm < failed && receipt > failed);
+        String hold = "'" + fake + "/hold'";
+        String probe = " preflight_check() { echo \"PREFLIGHT armed=$(cat \"$(crash_dir)/autoload-loading\" 2>/dev/null)\"; return 0; };"
+                + " crash_guard_hold() { [ -f \"$STATE/stack-state\" ] && echo after-receipt >> " + hold + "; }; ";
+        dir(root, "app");
+        String env = "app_dir() { echo '" + root + "/app'; }; app_uid() { :; }; " + rebindColdPath(0) + probe;
+        String out = sh(env + "BOOT_AUTOLOAD=1; cmd_boot boot Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        assertTrue(out, out.contains("PREFLIGHT armed=\n"));
+        assertTrue(out, out.contains("LOADING armed=boot-0"));
+        assertEquals("after-receipt", read(new File(fake, "hold")).trim());
+        tearDown();
+        setUp();
+        dir(root, "app");
+        env = "app_dir() { echo '" + root + "/app'; }; app_uid() { :; }; " + rebindColdPath(12) + probe;
+        out = sh(env + "BOOT_AUTOLOAD=1; cmd_boot boot Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=12") && out.contains("LOADING armed=boot-0"));
+        assertFalse(new File(base, "state/autoload-loading").exists());
+        assertFalse(new File(fake, "hold").exists());
+        // A person's install is not unattended: no arming.
+        tearDown();
+        setUp();
+        dir(root, "app");
+        env = "app_dir() { echo '" + root + "/app'; }; app_uid() { :; }; " + rebindColdPath(0) + probe;
+        out = sh(env + "cmd_boot boot Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("LOADING armed=\n"));
+        assertFalse(new File(fake, "hold").exists());
     }
 
     // ------------------------------------------------------------------ survey

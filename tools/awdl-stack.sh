@@ -1466,6 +1466,11 @@ rebind_allowed() {
         REBIND_WHY='no stack of this boot to restart'
         return 1
     fi
+    # One per boot: a second run of failures in the same boot is paused and reported instead.
+    if same_boot "$STATE/rebind-done"; then
+        REBIND_WHY='a restart was already made in this boot'
+        return 1
+    fi
     _rb_dir=$(crash_dir)
     if [ -s "$_rb_dir/autoload-stopped" ]; then
         REBIND_WHY="crash guard: autoload stopped ($(head -n 1 "$_rb_dir/autoload-stopped"))"
@@ -4269,6 +4274,19 @@ boot_stop_failed() {
     boot_receipt "$DRIVER_STOP_RC" driver-stop "$(stop_failure_why)"
 }
 
+# A load nobody is watching: the boot autoload, or the restart the app asked for.
+unattended_load() { boot_autoload || [ "${BOOT_REBIND:-}" = 1 ]; }
+
+# The restart's stop found frames still out. Nothing was unloaded, but the daemon was stopped
+# and the sleeping mark taken: the mark goes back as it was, the guard goes, and the receipt
+# says what is true. The link comes back with the next wake (the app's normal one).
+rebind_postponed() {
+    [ "${_bt_was_sleeping:-0}" = 1 ] && date +%s > "$STATE/stack-sleeping"
+    stop_guard || true
+    rm -f "$STATE/boot-running"
+    boot_receipt "$DRIVER_BUSY_RC" driver-busy 'restart postponed: frames still with the firmware; nothing was unloaded; the daemon is stopped until the next wake'
+}
+
 # The same exit when the frames were still out: nothing was taken down and nothing is
 # marked; a rebind of a link that is already broken waits for a later try.
 boot_busy() {
@@ -4311,6 +4329,8 @@ cmd_boot() {
     # the guard at the end would fix the *next* boot and leave every cold one --
     # the exact case this is for -- as slow as it was. It goes here so the
     # caller is schedulable for the whole call, not once it is over.
+    _bt_was_sleeping=0
+    [ -e "$STATE/stack-sleeping" ] && _bt_was_sleeping=1
     rm -f "$STATE/stack-sleeping"
     start_guard || true
     # 建链/换驱动期间置位 boot-running，防止后台 guard 在 wonder0 尚未重建完成时抢先拉起僵尸 awdld。
@@ -4412,9 +4432,11 @@ cmd_boot() {
                     link_teardown "$STOP_DRAIN_TRIES_STOP"
                     case $? in
                         0) ;;
-                        "$DRIVER_BUSY_RC") boot_busy; return "$DRIVER_BUSY_RC" ;;
+                        "$DRIVER_BUSY_RC") if [ "${BOOT_REBIND:-}" = 1 ]; then rebind_postponed; else boot_busy; fi; return "$DRIVER_BUSY_RC" ;;
                         *) boot_stop_failed; return "$DRIVER_STOP_RC" ;;
                     esac
+                    # The stop went through: from here on this boot's one restart is used.
+                    [ "${BOOT_REBIND:-}" = 1 ] && mark rebind-done
                     echo 0 > "$STATE/wifi-before"
                     restore_drivers || true
                     rm -f "$STATE/stack-boot" "$STATE/stack-sleeping"
@@ -4539,13 +4561,15 @@ cmd_boot() {
     }
 
     # Same reason as in `cmd_start`: `if ! load_stack` would report rc=0.
-    boot_autoload && crash_guard_arm
+    # An unattended load arms the crash guard: the boot autoload's, and the restart the app asks
+    # for (BOOT_REBIND) -- a panic inside it is then recorded, and the next boot's autoload held.
+    unattended_load && crash_guard_arm
     _dm_t0=$(dmesg_now)
     load_stack
     rc=$?
     if [ "$rc" != 0 ]; then
         # The ordinary way to fail: the factory driver goes back, nothing crashed.
-        boot_autoload && crash_guard_disarm
+        unattended_load && crash_guard_disarm
         say "DRIVER_SWAP_FAILED rc=$rc"
         _why=$(module_refusal "$_dm_t0")
         [ -n "$_why" ] && say "DRIVER_REFUSED $_why"
@@ -4580,7 +4604,7 @@ cmd_boot() {
     fi
     [ -e "$PCI/$AWDL_IF" ] && clear_wake_failure
     boot_receipt 0
-    if boot_autoload; then
+    if unattended_load; then
         crash_guard_hold
     fi
     return 0
