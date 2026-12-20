@@ -950,10 +950,27 @@ mod tests {
         }
     }
 
-    /// What we announce reads back unchanged: none of our operating classes is a 6 GHz one.
+    /// What we announce reads back unchanged through the 6 GHz filter: a map with every channel
+    /// we can put in a slot (empty, 2.4 GHz, 5 GHz low and 149), written into a real presence
+    /// frame and read from both copies the frame carries, comes back slot for slot.
     #[test]
     fn our_own_sequence_reads_back_unchanged() {
-        for channel in [0u8, 6, 44, 149] {
+        let mut map = [149u8; SLOTS];
+        map[1] = 0;
+        map[3] = 6;
+        map[4] = 1;
+        map[7] = 44;
+        map[8] = 36;
+        map[12] = 14;
+        map[15] = 0;
+        let mut s = Schedule::anchored(0, 149);
+        s.announce(map);
+        let frame = presence(&node(), &s, 0, 1, false, 36);
+        assert_eq!(map_of(&frame), Some(map), "the channel sequence TLV");
+        let without = strip_tlv(&frame, TLV_CHANNEL_SEQUENCE);
+        assert_eq!(map_of(&without), Some(map), "the sync parameters copy");
+        // And the reason it does: none of the classes we send is a 6 GHz one.
+        for channel in [0u8, 1, 6, 14, 36, 44, 149, 165] {
             assert!(!is_6ghz_opclass(operating_class(channel)), "{channel}");
         }
     }

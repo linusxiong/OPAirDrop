@@ -968,21 +968,43 @@ public class AwdlStackScriptTest {
                 + "\\t   channel 11 (2462 MHz), width: 20 MHz\\n\\tchannel 5 (5975 MHz)\\n' | sta_links_of_info"));
     }
 
-    /** A locked phone is not an uninstall (upstream 7fa8093). */
+    /** A locked phone is not an uninstall (upstream 7fa8093): cmd_guard's loop, driven. */
     @Test
     public void theGuardTellsALockedPhoneFromAnUninstall() throws Exception {
         String app = "com.oshare.airdrop.sm8850";
         File data = dir(root, "data");
-        String ask = "app_installed && echo installed || echo gone; app_data_readable && echo readable || echo locked";
-        assertEquals("gone\nlocked", sh(ask));
+        String env = guardEnv();
+        // Not installed at all: an uninstall, and the daemon goes.
+        String out = sh(env + "cmd_guard; echo \"rc=$?\"");
+        assertTrue(out, out.contains("GUARD_EXIT app uninstalled; stopping awdld"));
+        assertEquals("stop_daemon", read(new File(fake, "guard")).trim());
+        new File(fake, "guard").delete();
+        // Installed (its code directory), data still locked: the loop waits and keeps the daemon.
         dir(dir(dir(data, "app"), "~~Xy12=="), app + "-Ab3==");
-        assertEquals("installed\nlocked", sh(ask));
+        out = sh(env + "cmd_guard; echo \"rc=$?\"");
+        assertFalse(out, out.contains("uninstalled"));
+        assertTrue(out, out.contains("GUARD_EXIT stack is sleeping"));
+        String calls = read(new File(fake, "guard"));
+        assertEquals("sleep 2\nsleep 2\nsleep 2\n", calls);
+        new File(fake, "guard").delete();
+        new File(base, "state/stack-sleeping").delete();
+        // The device-encrypted data alone counts as installed too.
         tearDown();
         setUp();
-        dir(dir(dir(root, "data"), "user_de/0"), app);
-        assertEquals("installed\nlocked", sh(ask));
-        dir(dir(dir(root, "data"), "data"), app);
-        assertEquals("installed\nreadable", sh(ask));
+        data = dir(root, "data");
+        dir(dir(data, "user_de/0"), app);
+        out = sh(guardEnv() + "cmd_guard; echo \"rc=$?\"");
+        assertFalse(out, out.contains("uninstalled"));
+        assertTrue(out, out.contains("GUARD_EXIT stack is sleeping"));
+        assertEquals("sleep 2\nsleep 2\nsleep 2\n", read(new File(fake, "guard")));
+    }
+
+    /** sleep and stop_daemon as stubs: the loop's third sleep puts the stack to sleep, so the loop ends by itself. */
+    private String guardEnv() {
+        String log = "'" + fake + "/guard'";
+        return "GUARD_PID='" + root + "/guard.pid'; stop_daemon() { echo stop_daemon >> " + log + "; };"
+                + " n_sl=0; sleep() { n_sl=$((n_sl + 1)); echo \"sleep $1\" >> " + log + ";"
+                + " [ $n_sl -ge 3 ] && date +%s > \"$STATE/stack-sleeping\"; return 0; }; mkdir -p \"$STATE\"; ";
     }
 
     // ------------------------------------------------------------------ the driver's stop, before any delete
