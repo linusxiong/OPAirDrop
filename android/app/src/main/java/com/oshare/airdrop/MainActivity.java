@@ -203,6 +203,7 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         App.syncLocale(this);
+        UiPrefs.applyLayoutDirection(this);
         lightMode = UiPrefs.isLightMode(this);
         S = Scheme.of(this, lightMode);
         visualSig = UiPrefs.visualSignature(this);
@@ -481,6 +482,7 @@ public final class MainActivity extends Activity {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         App.syncLocale(this);
+        UiPrefs.applyLayoutDirection(this);
         if (visualSig != null && !visualSig.equals(UiPrefs.visualSignature(this))) {
             reloadUiSmoothly();
         }
@@ -524,6 +526,7 @@ public final class MainActivity extends Activity {
         navShown = true;
 
         App.syncLocale(this);
+        UiPrefs.applyLayoutDirection(this);
         lightMode = UiPrefs.isLightMode(this);
         S = Scheme.of(this, lightMode);
         visualSig = UiPrefs.visualSignature(this);
@@ -730,6 +733,10 @@ public final class MainActivity extends Activity {
 
     private View buildUi() {
         initRootShell();
+        // 布局方向只跟系统「强制从右到左」走，不随阿拉伯语自动镜像（upstream 8e440e2 / 05a7934）。
+        root.setLayoutDirection(UiPrefs.isForceRtlEnabled(this)
+                ? View.LAYOUT_DIRECTION_RTL
+                : View.LAYOUT_DIRECTION_LTR);
         populateUiIntoRoot();
         return root;
     }
