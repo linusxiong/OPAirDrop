@@ -83,4 +83,57 @@ public class PublishFastMoveTest {
         }
         return count;
     }
+
+    /** No worker is left running behind an interrupted caller, and an Error is attributed, not lost. */
+    @Test
+    public void gatherAllWaitsForEveryWorkerAndKeepsTheirErrors() throws Exception {
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+        java.util.concurrent.atomic.AtomicBoolean slowDone = new java.util.concurrent.atomic.AtomicBoolean();
+        try {
+            java.util.List<java.util.concurrent.Future<String>> futures = new java.util.ArrayList<>();
+            futures.add(pool.submit(() -> "a"));
+            futures.add(pool.submit(() -> {
+                throw new StackOverflowError("deep");
+            }));
+            futures.add(pool.submit(() -> {
+                Thread.sleep(300);
+                slowDone.set(true);
+                return "c";
+            }));
+            Thread.currentThread().interrupt();
+            Publish.Gathered<String> got = Publish.gatherAll(futures);
+            // Remembered and returned (the caller passes it on after its clean-up), not thrown.
+            Thread.interrupted();
+            assertTrue(got.interrupted);
+            assertTrue(slowDone.get());
+            assertEquals(java.util.Arrays.asList("a", null, "c"), got.results);
+            assertTrue(String.valueOf(got.errors.get(1)), got.errors.get(1) instanceof StackOverflowError);
+            assertNull(got.errors.get(0));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void resultsKeepTheSendersOrder() {
+        assertEquals(java.util.Arrays.asList("first", "third"),
+                Publish.inSenderOrder(new String[] {"first", null, "third"}));
+    }
+
+    /** A move whose answer was lost: the source is gone, so the bytes are in the target -- not streamed over. */
+    @Test
+    public void aMoveWhoseAnswerWasLostIsTakenAsDone() throws Exception {
+        java.io.File dir = java.nio.file.Files.createTempDirectory("publish-move").toFile();
+        java.io.File moved = new java.io.File(dir, "moved.bin");
+        java.io.File stayed = new java.io.File(dir, "stayed.bin");
+        assertTrue(stayed.createNewFile());
+        Publish.PendingItem a = new Publish.PendingItem(moved, "moved.bin", "Download/AirDrop/", null, 5, "s1", "d1", false);
+        Publish.PendingItem b = new Publish.PendingItem(stayed, "stayed.bin", "Download/AirDrop/", null, 5, "s2", "d2", false);
+        Publish.PendingItem c = new Publish.PendingItem(moved, "ok.bin", "Download/AirDrop/", null, 5, "s3", "d3", false);
+        c.fastMoved = true;
+        assertEquals(1, Publish.reconcileMoved(java.util.Arrays.asList(a, b, c)));
+        assertTrue(a.fastMoved);
+        assertFalse(b.fastMoved);
+        assertTrue(stayed.delete() && dir.delete());
+    }
 }

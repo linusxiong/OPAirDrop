@@ -304,18 +304,18 @@ public final class Publish {
                 for (PrepareSpec spec : specs) {
                     futures.add(pool.submit(() -> prepareOne(resolver, spec, false)));
                 }
-                for (Future<PrepareOutcome> f : futures) {
-                    PrepareOutcome outcome;
-                    try {
-                        outcome = f.get();
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException("publish prepare interrupted", ie);
-                    } catch (ExecutionException ee) {
-                        Throwable cause = ee.getCause();
-                        Log.w(TAG, "could not prepare item: " + cause);
+                // Every worker is waited for, interrupt or not: none may still be inserting rows
+                // after this returns.
+                Gathered<PrepareOutcome> got = gatherAll(futures);
+                for (int i = 0; i < futures.size(); i++) {
+                    PrepareOutcome outcome = got.results.get(i);
+                    if (outcome == null) {
+                        // An Error (or anything else) in the worker: this file is not published, said.
+                        Throwable cause = got.errors.get(i);
+                        Log.w(TAG, "could not prepare " + specs.get(i).name + ": " + cause);
+                        skipped.add(specs.get(i).fileName);
                         if (reason.isEmpty()) {
-                            reason = cause == null ? ee.toString() : cause.toString();
+                            reason = String.valueOf(cause);
                         }
                         continue;
                     }
@@ -329,6 +329,12 @@ public final class Publish {
                                     ? outcome.failure.toString() : outcome.failure.getMessage();
                         }
                     }
+                }
+                if (got.interrupted) {
+                    // Nothing is committed yet: the placeholder rows go, so no IS_PENDING row stays.
+                    abandon(resolver, pending);
+                    Thread.currentThread().interrupt();
+                    throw new IOException("publish prepare interrupted");
                 }
             } else {
                 for (PrepareSpec spec : specs) {
@@ -362,13 +368,22 @@ public final class Publish {
                 if (pool == null) {
                     pool = Executors.newFixedThreadPool(Math.min(4, pending.size()));
                 }
+                // Results by the sender's order (pending's), whichever thread committed them: the
+                // card lists the files as they were sent.
+                Entry[] byIndex = new Entry[pending.size()];
+                java.util.IdentityHashMap<PendingItem, Integer> indexOf = new java.util.IdentityHashMap<>();
+                for (int i = 0; i < pending.size(); i++) {
+                    indexOf.put(pending.get(i), i);
+                }
                 java.util.LinkedHashMap<String, List<PendingItem>> byTarget = groupByTargetKey(pending);
                 List<Future<CommitOutcome>> futures = new ArrayList<>(pending.size());
+                List<PendingItem> futureItems = new ArrayList<>(pending.size());
                 List<List<PendingItem>> dupGroups = new ArrayList<>();
                 for (List<PendingItem> group : byTarget.values()) {
                     if (group.size() == 1) {
                         PendingItem single = group.get(0);
                         futures.add(pool.submit(() -> commitSafely(resolver, single, false, 0)));
+                        futureItems.add(single);
                     } else {
                         dupGroups.add(group);
                     }
@@ -381,12 +396,12 @@ public final class Publish {
                         if (saturated) {
                             int salt = saltSeq++;
                             futures.add(pool.submit(() -> commitSafely(resolver, item, true, salt)));
+                            futureItems.add(item);
                             continue;
                         }
                         CommitOutcome outcome = commitSafely(resolver, item, false, saltSeq++);
                         if (outcome.entry != null) {
-                            entries.add(outcome.entry);
-                            landed += outcome.entry.size;
+                            byIndex[indexOf.get(item)] = outcome.entry;
                         } else {
                             Log.w(TAG, "could not publish " + outcome.failedName + ": " + outcome.failure);
                             skipped.add(outcome.failedName);
@@ -400,24 +415,25 @@ public final class Publish {
                         }
                     }
                 }
-                for (Future<CommitOutcome> f : futures) {
-                    CommitOutcome outcome;
-                    try {
-                        outcome = f.get();
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException("publish interrupted", ie);
-                    } catch (ExecutionException ee) {
-                        Throwable cause = ee.getCause();
-                        Log.w(TAG, "could not publish item: " + cause);
+                // Every worker is waited for, interrupt or not: none may still be renaming rows
+                // after this returns; what landed is reported, the interrupt is passed on.
+                Gathered<CommitOutcome> got = gatherAll(futures);
+                for (int i = 0; i < futures.size(); i++) {
+                    CommitOutcome outcome = got.results.get(i);
+                    PendingItem item = futureItems.get(i);
+                    if (outcome == null) {
+                        // An Error in the worker: commitSafely did not get to remove its row.
+                        Throwable cause = got.errors.get(i);
+                        Log.w(TAG, "could not publish " + item.name + ": " + cause);
+                        abandon(resolver, java.util.Collections.singletonList(item));
+                        skipped.add(item.name);
                         if (reason.isEmpty()) {
-                            reason = cause == null ? ee.toString() : cause.toString();
+                            reason = String.valueOf(cause);
                         }
                         continue;
                     }
                     if (outcome.entry != null) {
-                        entries.add(outcome.entry);
-                        landed += outcome.entry.size;
+                        byIndex[indexOf.get(item)] = outcome.entry;
                     } else {
                         Log.w(TAG, "could not publish " + outcome.failedName + ": " + outcome.failure);
                         skipped.add(outcome.failedName);
@@ -425,6 +441,16 @@ public final class Publish {
                             reason = outcome.failure.getMessage() == null
                                     ? outcome.failure.toString() : outcome.failure.getMessage();
                         }
+                    }
+                }
+                for (Entry e : inSenderOrder(byIndex)) {
+                    entries.add(e);
+                    landed += e.size;
+                }
+                if (got.interrupted) {
+                    Thread.currentThread().interrupt();
+                    if (reason.isEmpty()) {
+                        reason = "publish interrupted";
                     }
                 }
             } else {
@@ -551,7 +577,7 @@ public final class Publish {
         }
     }
 
-    private static final class PendingItem {
+    static final class PendingItem {
         final File source;
         final String name;
         final String directory;
@@ -573,6 +599,73 @@ public final class Publish {
             this.lowerSrc = lowerSrc;
             this.lowerDst = lowerDst;
             this.renamedInPrepare = renamedInPrepare;
+        }
+    }
+
+    /** What {@link #gatherAll} found: each future's result (null where it failed), its error, and whether the waiting thread was interrupted. */
+    static final class Gathered<T> {
+        final List<T> results;
+        final List<Throwable> errors;
+        final boolean interrupted;
+
+        Gathered(List<T> results, List<Throwable> errors, boolean interrupted) {
+            this.results = results;
+            this.errors = errors;
+            this.interrupted = interrupted;
+        }
+    }
+
+    /**
+     * Waits for every future, in order, even when this thread is interrupted (that is remembered
+     * and returned, not thrown): no worker is left running behind the caller. A worker that threw
+     * -- an {@link Error} included -- gives a null result and its cause.
+     */
+    static <T> Gathered<T> gatherAll(List<Future<T>> futures) {
+        List<T> results = new ArrayList<>(futures.size());
+        List<Throwable> errors = new ArrayList<>(futures.size());
+        boolean interrupted = false;
+        for (Future<T> f : futures) {
+            T result = null;
+            Throwable error = null;
+            while (true) {
+                try {
+                    result = f.get();
+                    break;
+                } catch (InterruptedException ie) {
+                    interrupted = true;
+                } catch (ExecutionException ee) {
+                    error = ee.getCause() == null ? ee : ee.getCause();
+                    break;
+                } catch (java.util.concurrent.CancellationException cancelled) {
+                    error = cancelled;
+                    break;
+                }
+            }
+            results.add(result);
+            errors.add(error);
+        }
+        return new Gathered<>(results, errors, interrupted);
+    }
+
+    /** The non-null entries of {@code byIndex}, in index (the sender's) order. */
+    static <T> List<T> inSenderOrder(T[] byIndex) {
+        List<T> out = new ArrayList<>(byIndex.length);
+        for (T t : byIndex) {
+            if (t != null) {
+                out.add(t);
+            }
+        }
+        return out;
+    }
+
+    /** Best effort: the IS_PENDING rows of items that will not be committed go. */
+    private static void abandon(ContentResolver resolver, List<PendingItem> items) {
+        for (PendingItem item : items) {
+            try {
+                resolver.delete(item.uri, null, null);
+            } catch (RuntimeException ignored) {
+                // The row stays pending, invisible to the media library; MediaProvider expires it.
+            }
         }
     }
 
@@ -827,9 +920,8 @@ public final class Publish {
                 if (!result.started || result.timedOut) {
                     Log.w(TAG, "零拷贝批量落盘回退流式拷贝：started=" + result.started
                             + " timedOut=" + result.timedOut + " exit=" + result.exit + " " + result.firstLine());
-                    continue;
                 }
-                for (String line : result.output.split("\n")) {
+                for (String line : (result.output == null ? "" : result.output).split("\n")) {
                     String trimmed = line.trim();
                     if (trimmed.startsWith("FM_OK ")) {
                         try {
@@ -846,6 +938,18 @@ public final class Publish {
                         Log.w(TAG, "零拷贝单项回退流式拷贝：" + trimmed);
                     }
                 }
+                // The script's answer can be lost (a timeout) while its mv went through: then the
+                // staged source is gone and its bytes are in the target already. Streaming would
+                // open the target for writing, truncate it, and find nothing to copy.
+                List<PendingItem> batch = new ArrayList<>(batchIndices.size());
+                for (int idx : batchIndices) {
+                    batch.add(candidates.get(idx));
+                }
+                int found = reconcileMoved(batch);
+                if (found > 0) {
+                    Log.w(TAG, "零拷贝：" + found + " 份已经搬走但没收到脚本回答，按已就位处理");
+                    movedCount += found;
+                }
             }
         }
         long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L;
@@ -853,6 +957,21 @@ public final class Publish {
             Log.i(TAG, "零拷贝批量落盘成功：" + movedCount + "/" + candidates.size()
                     + " 份 (" + movedBytes + " B, " + elapsedMs + " ms)");
         }
+    }
+
+    /**
+     * Marks as moved every item of {@code batch} whose staged source no longer exists although no
+     * FM_OK said so: only the fast move takes it away. Returns how many it marked.
+     */
+    static int reconcileMoved(List<PendingItem> batch) {
+        int n = 0;
+        for (PendingItem item : batch) {
+            if (!item.fastMoved && item.source != null && !item.source.exists()) {
+                item.fastMoved = true;
+                n++;
+            }
+        }
+        return n;
     }
 
     @SuppressWarnings("deprecation")
