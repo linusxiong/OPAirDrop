@@ -1674,17 +1674,23 @@ mod device {
                                         // it can fail, so after any wake attempt the next `sleep`
                                         // has to run `sleep-iface` again.
                                         iface_asleep = false;
+                                        // The app times the whole wake; these are its stages
+                                        // here (POWER_WAKE), next to the script's own
+                                        // (STACK_WAKE_IFACE, STACK_POST_WAKE).
+                                        let wake_t0 = std::time::Instant::now();
                                         pc.publish(&format!("working {}", dreq.seq));
                                         if let Err(err) = pc.run_script("wake-iface") {
                                             eprintln!("awdld: POWER_WAKE_FAILED {err}");
                                             pc.publish(&format!("failed {} {err}", dreq.seq));
                                             continue;
                                         }
+                                        let wake_iface_ms = wake_t0.elapsed().as_millis();
                                         if !args.channel_given {
                                             if let Some(channel) = link_freq_channel() {
                                                 args.channel = channel;
                                             }
                                         }
+                                        let open_t0 = std::time::Instant::now();
                                         match open_link(&args, &last_service_raw, gro_policy.cap())
                                         {
                                             Ok(new_link) => {
@@ -1706,9 +1712,16 @@ mod device {
                                                     rc.reset();
                                                 }
                                                 link = Some(new_link);
+                                                let open_ms = open_t0.elapsed().as_millis();
+                                                let post_t0 = std::time::Instant::now();
                                                 let _ = pc.run_script("post-wake");
+                                                let post_wake_ms = post_t0.elapsed().as_millis();
                                                 pc.publish(&format!("awake {}", dreq.seq));
-                                                println!("POWER_WAKE seq={}", dreq.seq);
+                                                println!(
+                                                    "POWER_WAKE seq={} wake_iface_ms={wake_iface_ms} open_ms={open_ms} post_wake_ms={post_wake_ms} total_ms={}",
+                                                    dreq.seq,
+                                                    wake_t0.elapsed().as_millis()
+                                                );
                                                 let _ = io::stdout().flush();
                                                 break;
                                             }

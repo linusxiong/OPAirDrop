@@ -1801,6 +1801,16 @@ bridge_drained() {
     done
 }
 
+# Hundredths of a second since boot into the variable named $1, with no fork (the shell's own read):
+# a wake times its stages with it, and a timing must not be what slows the wake down.
+cs_now() {
+    read -r _cn _ < /proc/uptime 2>/dev/null || _cn=0.0
+    _cn=${_cn%.*}${_cn#*.}
+    while :; do case "$_cn" in 0?*) _cn=${_cn#0} ;; *) break ;; esac; done
+    case "$_cn" in ''|*[!0-9]*) _cn=0 ;; esac
+    eval "$1=\$_cn"
+}
+
 # Hundredths of a second since boot, for how long a check took.
 uptime_cs() {
     _uc=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
@@ -3428,6 +3438,10 @@ restore_cc() {
 link_up() {
     # 每个失败出口都写一句原因：cmd_boot 快路径按它决定要不要整套重绑，日志也照抄它。
     LINK_UP_ERR=
+    # Stage times for the wake's line (LINK_UP_TIMES): the feed, the first `up` (the tap's init),
+    # the join and its carrier, the whole. Nothing here waits for them.
+    LINK_UP_TIMES=
+    cs_now _lu_c0
     # `up` would run the vendor init over the context a failed stop retained (wonder_down_checked).
     if stop_failure_refuses 'bringing the link up'; then
         LINK_UP_ERR="driver stop failed; $(restart_needed)"
@@ -3515,6 +3529,8 @@ link_up() {
     if link_whole; then
         say "link already up and joined; keeping the live $AWDL_IF"
         apply_tuning
+        cs_now _lu_c1
+        LINK_UP_TIMES="link_ms=$(( (_lu_c1 - _lu_c0) * 10 )) kept=1"
         say "AWDL_LINK_UP iface=$AWDL_IF freq=$(cat "$BASE/link-freq" 2>/dev/null || echo "$freq") source=kept ll=$(link_local_for "$AWDL_IF" 2>/dev/null || echo none)"
         return 0
     fi
@@ -3534,6 +3550,7 @@ link_up() {
     else
         say "tap_country=default ($TAP_CC_WHY; wonder-ven's built-in one, as before)"
     fi
+    cs_now _lu_cf
     # shellcheck disable=SC2086  # an empty TAP_CC is no argument, and that is the point
     if "$BASE/wonder-ven" "$AWDL_IF" feed "$freq" "$AWDL_BSSID" $TAP_CC; then
         note_tap_country
@@ -3562,6 +3579,7 @@ link_up() {
         }
         note_tap_country
     fi
+    cs_now _lu_cf1
 
     # Wide profile, off unless `$STATE/wide` exists.
     #
@@ -3636,6 +3654,7 @@ link_up() {
     max_tries=${LINK_UP_MAX_TRIES:-6}
     n=0
     _lu_u0=$(uptime_cs)
+    cs_now _lu_cu
     while :; do
         err=$(ip link set "$AWDL_IF" up 2>&1)
         rc=$?
@@ -3667,6 +3686,7 @@ link_up() {
         sleep 3
     done
     say 'WONDER0_UP'
+    cs_now _lu_cu1
 
     if grep -q '^1$' "$PCI/$AWDL_IF/carrier" 2>/dev/null; then
         say 'ibss already joined'
@@ -3692,6 +3712,7 @@ link_up() {
         ibss_join "$freq" || say 'ibss join failed'
         wait_carrier "$AWDL_IF" || say 'carrier still down after 10s'
     fi
+    cs_now _lu_cj1
 
     ll=$(link_local_for "$AWDL_IF" 2>/dev/null)
     if [ -n "$ll" ]; then
@@ -3712,6 +3733,8 @@ link_up() {
     # values survived the vdev coming up, which is where HT20 and nss=2 get their
     # teeth.
     apply_tuning
+    cs_now _lu_c1
+    LINK_UP_TIMES="link_ms=$(( (_lu_c1 - _lu_c0) * 10 )) feed_ms=$(( (_lu_cf1 - _lu_cf) * 10 )) up_ms=$(( (_lu_cu1 - _lu_cu) * 10 )) join_ms=$(( (_lu_cj1 - _lu_cu1) * 10 ))"
     say "AWDL_LINK_UP iface=$AWDL_IF freq=$freq source=$freq_source ll=${ll:-none}"
 }
 
@@ -5804,6 +5827,7 @@ cmd_wake_iface() {
         return 1
     fi
     _wk_u0=$(uptime_cs)
+    cs_now _wk_c0
     rm -f "$STATE/stack-sleeping"
     FAST_WAKE=1
     LINK_UP_MAX_TRIES=2
@@ -5835,17 +5859,23 @@ cmd_wake_iface() {
     FAST_WAKE=
     LINK_UP_MAX_TRIES=
     clear_wake_failure
-    say 'STACK_WAKE_IFACE ok'
+    cs_now _wk_c1
+    say "STACK_WAKE_IFACE ok ms=$(( (_wk_c1 - _wk_c0) * 10 )) $LINK_UP_TIMES"
 }
 
 # Post-wake housekeeping invoked by `awdld` after it re-opens `awdltun0` (or on awake route repair).
 cmd_post_wake() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
+    # awdld runs this before it answers the app's wake, so its time is the wake's too: said per stage.
+    cs_now _pw_c0
     ensure_tun_route
+    cs_now _pw_c1
     tune_tcp
+    cs_now _pw_c2
     # Here, not in wake-iface: awdld waits for that one's answer before it reopens its socket.
     _pw_sta=$(sta_link_words)
     note_sta_links "$_pw_sta"
+    cs_now _pw_c3
     # boot_receipt 与 start_guard 放后台异步执行，避免阻塞 awdld 向 App 返回 wake ok（省 ~300ms）。
     (
         DAEMON_PID=$(ctl_daemon 2>/dev/null || true)
@@ -5855,7 +5885,7 @@ cmd_post_wake() {
             start_guard || true
         fi
     ) >/dev/null 2>&1 &
-    say "STACK_POST_WAKE ok $_pw_sta"
+    say "STACK_POST_WAKE ok $_pw_sta ms=$(( (_pw_c3 - _pw_c0) * 10 )) route_ms=$(( (_pw_c1 - _pw_c0) * 10 )) tcp_ms=$(( (_pw_c2 - _pw_c1) * 10 )) sta_ms=$(( (_pw_c3 - _pw_c2) * 10 ))"
 }
 
 # Ensure Android's IPv6 policy rule (pref 100 -> table 1087) and route for
@@ -5904,6 +5934,7 @@ cmd_wake() {
         return 0
     fi
     _wk_u0=$(uptime_cs)
+    cs_now _wk_c0
     # If a dormant `awdld` is still alive while waking via fallback `su`, stop it so
     # `start_daemon` launches a fresh active instance attached to the new `wonder0`.
     if [ -e "$STATE/stack-sleeping" ] || [ ! -e "$PCI/$AWDL_IF" ] \
@@ -5950,16 +5981,20 @@ cmd_wake() {
     LINK_UP_MAX_TRIES=
     DAEMON_PID=
     DAEMON_TUN=absent
+    cs_now _wk_cd
     start_daemon "$BOOT_NAME" || { say 'WAKE_FAILED start_daemon'; return 1; }
+    cs_now _wk_cd1
     ensure_tun_route
     clear_wake_failure
     boot_receipt 0
     if listening; then
         start_guard || true
     fi
+    cs_now _wk_cs
     _wk_sta=$(sta_link_words)
     note_sta_links "$_wk_sta"
-    say "STACK_AWAKE pid=$DAEMON_PID tun=$DAEMON_TUN $_wk_sta"
+    cs_now _wk_c1
+    say "STACK_AWAKE pid=$DAEMON_PID tun=$DAEMON_TUN $_wk_sta ms=$(( (_wk_c1 - _wk_c0) * 10 )) $LINK_UP_TIMES daemon_ms=$(( (_wk_cd1 - _wk_cd) * 10 )) sta_ms=$(( (_wk_c1 - _wk_cs) * 10 ))"
 }
 
 # `tune_tcp` after the link rather than inside `link_up`: `link` is the entry

@@ -2257,6 +2257,38 @@ public class AwdlStackScriptTest {
         assertFalse(bundle.contains("kState + \"/*") || bundle.contains("klog-held") || bundle.contains("ls '\" + kState"));
     }
 
+    /**
+     * The wake's stages, timed where they run, so that a device run says where a slow wake goes:
+     * the su wake's STACK_AWAKE, awdld's STACK_WAKE_IFACE and STACK_POST_WAKE (awdld adds its own
+     * POWER_WAKE wake_iface_ms / open_ms / post_wake_ms / total_ms). From /proc/uptime with the
+     * shell's own read: no kernel log, no sleep, no fork for the timing.
+     */
+    @Test
+    public void aWakeSaysWhereItsTimeWent() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0) + wakeablePhone() + lifeStubs();
+        // Asleep: no vif.
+        new File(root, "net/wonder0/flags").delete();
+        new File(root, "net/wonder0/carrier").delete();
+        new File(root, "net/wonder0").delete();
+        write(new File(dir(base, "state"), "stack-sleeping"), "1\n", false);
+        countKernelLogReads();
+        String out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.matches("(?s).*STACK_AWAKE pid=4242 tun=up sta_links=0 active=- inactive=-"
+                + " ms=\\d+ link_ms=\\d+ feed_ms=\\d+ up_ms=\\d+ join_ms=\\d+ daemon_ms=\\d+ sta_ms=\\d+\n.*"));
+        new File(fake, "net").delete();
+        write(new File(dir(base, "state"), "stack-sleeping"), "1\n", false);
+        out = sh(env + "cmd_wake_iface; echo \"rc=$?\"");
+        assertTrue(out, out.matches("(?s).*STACK_WAKE_IFACE ok ms=\\d+ link_ms=\\d+ feed_ms=\\d+ up_ms=\\d+ join_ms=\\d+\n.*"));
+        out = sh(env + "tune_tcp() { :; }; boot_receipt() { :; }; listening() { return 1; }; cmd_post_wake; wait");
+        assertTrue(out, out.matches("(?s).*STACK_POST_WAKE ok sta_links=0 active=- inactive=- ms=\\d+ route_ms=\\d+ tcp_ms=\\d+"
+                + " sta_ms=\\d+(\n.*|)"));
+        assertEquals(0, kernelLogReads());
+        // The clock itself: hundredths of a second since boot, as uptime_cs reads them.
+        String[] t = sh("cs_now a; b=$(uptime_cs); echo \"$a $b\"").trim().split(" ");
+        assertTrue(java.util.Arrays.toString(t), Long.parseLong(t[1]) - Long.parseLong(t[0]) >= 0
+                && Long.parseLong(t[1]) - Long.parseLong(t[0]) < 100);
+    }
+
     /** The station's 6 GHz link from one `iw dev wlan0 link`, into the country status the app reads. */
     @Test
     public void theStationsSixGhzLinkIsReadActiveOrInactive() throws Exception {
