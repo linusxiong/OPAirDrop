@@ -1,0 +1,123 @@
+package com.oshare.airdrop.net;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Test;
+
+/** One run of failed wakes, driven the way AwdlPower drives it, across its restart. */
+public class WakeRunTest {
+
+    private static final String EALREADY = "link_up: RTNETLINK answers: Operation already in progress";
+    private static final String EBUSY = "link_up: RTNETLINK answers: Device or resource busy";
+    private static final int LINK_FAILED = 1;
+
+    private static WakeRun.Verdict fail(WakeRun run, String failure, int code, long now) {
+        return run.onFailure(failure, code, now, false, false, false);
+    }
+
+    @Test
+    public void oneRestartPerRunAndItIsCountedWhenItAnswers() {
+        WakeRun run = new WakeRun();
+        assertEquals(WakeRun.Verdict.COUNTED, fail(run, EALREADY, LINK_FAILED, 0L));
+        assertEquals(1, run.failures);
+        assertEquals(30_000L, run.retryAt);
+        // The same way twice: the restart, not yet counted.
+        assertEquals(WakeRun.Verdict.RESTART, fail(run, EALREADY, LINK_FAILED, 30_000L));
+        assertEquals(1, run.failures);
+        long gen = run.generation;
+        // It did not bring the link up: this failure is counted now, the outcome kept.
+        assertFalse(run.onRestartDone(gen, EALREADY, LINK_FAILED, false, "rc=1, link still down", "slip", 40_000L));
+        assertEquals(2, run.failures);
+        assertEquals("rc=1, link still down", run.restartOutcome);
+        assertEquals(40_000L + 120_000L, run.retryAt);
+        // Once per run: the third failure the same way is counted, and that pauses.
+        assertEquals(WakeRun.Verdict.COUNTED, fail(run, EALREADY, LINK_FAILED, 160_000L));
+        assertEquals(3, run.failures);
+        assertEquals(-1L, run.backoffMs());
+        assertFalse(run.wakeAllowed(Long.MAX_VALUE - 1));
+    }
+
+    @Test
+    public void aPersonOrAnUpLinkDuringTheRestartIsNotUndoneByItsAnswer() {
+        WakeRun run = new WakeRun();
+        fail(run, EALREADY, LINK_FAILED, 0L);
+        assertEquals(WakeRun.Verdict.RESTART, fail(run, EALREADY, LINK_FAILED, 1L));
+        long gen = run.generation;
+        // A person switches receive on (or the link comes up another way) while it runs.
+        assertTrue(run.clear());
+        assertFalse(run.onRestartDone(gen, EALREADY, LINK_FAILED, false, "rc=1, link still down", "slip", 2L));
+        assertEquals(0, run.failures);
+        assertFalse(run.restartTried);
+        assertNull(run.restartOutcome);
+        assertNull(run.firstBeforeRestart);
+        assertTrue(run.wakeAllowed(3L));
+        // A fresh run, with its own restart.
+        assertEquals(WakeRun.Verdict.COUNTED, fail(run, EALREADY, LINK_FAILED, 4L));
+        assertEquals(WakeRun.Verdict.RESTART, fail(run, EALREADY, LINK_FAILED, 5L));
+    }
+
+    @Test
+    public void aRestartThatBringsTheLinkUpEndsTheRun() {
+        WakeRun run = new WakeRun();
+        fail(run, EALREADY, LINK_FAILED, 0L);
+        fail(run, EALREADY, LINK_FAILED, 1L);
+        long gen = run.generation;
+        assertTrue(run.onRestartDone(gen, EALREADY, 0, true, "rc=0, link up", "slip", 2L));
+        assertEquals(0, run.failures);
+        assertFalse(run.restartTried);
+        assertTrue(run.generation > gen);
+    }
+
+    @Test
+    public void aBusyStackLockIsNotTheLinksFailure() {
+        WakeRun run = new WakeRun();
+        assertEquals(WakeRun.Verdict.IGNORE, fail(run, null, DriverSetup.STACK_BUSY_RC, 0L));
+        assertEquals(0, run.failures);
+        fail(run, EALREADY, LINK_FAILED, 1L);
+        // A busy lock between two same failures neither counts nor breaks the pair.
+        assertEquals(WakeRun.Verdict.IGNORE, fail(run, null, DriverSetup.STACK_BUSY_RC, 2L));
+        assertEquals(1, run.failures);
+        assertEquals(EALREADY, run.lastFailure);
+        assertEquals(WakeRun.Verdict.RESTART, fail(run, EALREADY, LINK_FAILED, 3L));
+    }
+
+    @Test
+    public void aRestartRefusedForTheLockDoesNotUseUpTheRunsOne() {
+        WakeRun run = new WakeRun();
+        fail(run, EALREADY, LINK_FAILED, 0L);
+        fail(run, EALREADY, LINK_FAILED, 1L);
+        run.onRestartDone(run.generation, EALREADY, DriverSetup.STACK_BUSY_RC, false, "rc=23", "", 2L);
+        assertFalse(run.restartTried);
+        assertEquals(WakeRun.Verdict.RESTART, fail(run, EALREADY, LINK_FAILED, 3L));
+        // One the script refused for good (rc 25: a restart already made this boot) is used.
+        run.onRestartDone(run.generation, EALREADY, DriverSetup.AUTOLOAD_SKIPPED_RC, false, "rc=25", "", 4L);
+        assertTrue(run.restartTried);
+        assertEquals(WakeRun.Verdict.COUNTED, fail(run, EALREADY, LINK_FAILED, 5L));
+    }
+
+    @Test
+    public void twoFailuresWithAWorkingLinkBetweenAreNotInARow() {
+        WakeRun run = new WakeRun();
+        fail(run, EALREADY, LINK_FAILED, 0L);
+        // The link came up some other way (reconciled, route repair, a sleep from an up link).
+        assertTrue(run.clear());
+        assertEquals(WakeRun.Verdict.COUNTED, fail(run, EALREADY, LINK_FAILED, 3_600_000L));
+        assertEquals(1, run.failures);
+        // And two different failures are no pair either.
+        assertEquals(WakeRun.Verdict.COUNTED, fail(run, EBUSY, LINK_FAILED, 3_600_001L));
+    }
+
+    @Test
+    public void theSlipBeforeTheRestartIsKeptOnce() {
+        WakeRun run = new WakeRun();
+        fail(run, EALREADY, LINK_FAILED, 0L);
+        fail(run, EALREADY, LINK_FAILED, 1L);
+        run.onRestartDone(run.generation, EALREADY, DriverSetup.STACK_BUSY_RC, false, "rc=23", "first slip", 2L);
+        fail(run, EALREADY, LINK_FAILED, 3L);
+        run.onRestartDone(run.generation, EALREADY, LINK_FAILED, false, "rc=1", "a later slip", 4L);
+        assertEquals("first slip", run.firstBeforeRestart);
+    }
+}

@@ -117,18 +117,11 @@ public final class AwdlPower {
     private static volatile Runnable pendingSleep;
     private static volatile Runnable pendingBleExpire;
     /** 连续唤醒失败次数与下一次允许自动重试的时刻（elapsedRealtime），都在 {@link #STATE_LOCK} 下改。 */
-    private static volatile int wakeFailures;
-    private static volatile long wakeRetryAt;
     private static volatile Runnable pendingWakeRetry;
-    /**
-     * 这一串失败里上一次唤醒失败的样子（{@link Policy#wakeFailureSignature}），以及这一串里是否已经
-     * 重启过一次驱动栈、结果如何。都在 {@link #STATE_LOCK} 下改，随 {@link #clearWakeBackoff} 清掉。
-     */
-    private static volatile String lastWakeFailure;
-    private static volatile boolean restartTried;
-    private static volatile String restartOutcome;
-    /** 重启前那份「第一次失败」：重启里的 boot 会清掉计数和文件，这一串的第一次要留到报告里。 */
-    private static volatile String firstFailureBeforeRestart;
+    /** 这一串唤醒失败（{@link WakeRun}），只在 {@link #STATE_LOCK} 下读写。 */
+    private static final WakeRun RUN = new WakeRun();
+    /** 栈锁忙（rc=23）时隔多久再试一次唤醒；那不是链路的失败，不计数。 */
+    private static final long LOCK_BUSY_RETRY_MS = 5_000L;
     /** 脚本给这一串失败里第一次留下的内核日志（awdl-stack.sh {@code note_wake_failure}）。 */
     static final String WAKE_FAIL_FILE = "wake-fail-first";
 
@@ -986,6 +979,9 @@ public final class AwdlPower {
             DriverSetup.Result result = DriverSetup.wake(app);
             if (result.code() == 0) {
                 Log.i(TAG, "power| AWDL route repair completed");
+                if (StackKeeper.link()) {
+                    clearWakeBackoff("route repair: link up");
+                }
                 Peers.nudgeAwake();
             } else {
                 Log.w(TAG, "power| route repair failed rc=" + result.code() + " "
@@ -1060,6 +1056,9 @@ public final class AwdlPower {
                 }
             }
             Log.i(TAG, "power| reconciled stale SLEEPING state with live awdltun0 -> scheduling sleep");
+            // The link is up (the guard revived it, or an outside boot): a run of failed wakes
+            // before this is over. Two failures with a working link between are not "in a row".
+            clearWakeBackoff("link found up");
         }
         scheduleSleep(app);
     }
@@ -1106,27 +1105,26 @@ public final class AwdlPower {
         if (!driverReadyThisBoot(app)) {
             return false;
         }
-        return linkUp || Policy.wakeAllowed(
-                wakeFailures, android.os.SystemClock.elapsedRealtime(), wakeRetryAt);
+        return linkUp || RUN.wakeAllowed(android.os.SystemClock.elapsedRealtime());
     }
 
     /**
      * 记一次链路没起来的唤醒失败，按 {@link Policy#wakeBackoffMs} 定下一次自动重试。
      * {@code failure} 是这一次的样子（{@link Policy#wakeFailureSignature}），不是 link_up 的失败时为 null。
      */
-    private static void noteWakeFailure(Context app, String failure) {
+    private static void afterCountedFailure(Context app, String failure) {
         int failures;
         long backoff;
         String restart;
         String keptFirst;
         synchronized (STATE_LOCK) {
-            failures = ++wakeFailures;
-            lastWakeFailure = failure;
-            restart = restartOutcome;
-            keptFirst = firstFailureBeforeRestart;
-            backoff = Policy.wakeBackoffMs(failures);
-            wakeRetryAt = backoff < 0L ? Long.MAX_VALUE
-                    : android.os.SystemClock.elapsedRealtime() + backoff;
+            failures = RUN.failures;
+            restart = RUN.restartOutcome;
+            keptFirst = RUN.firstBeforeRestart;
+            backoff = RUN.backoffMs();
+        }
+        if (failures == 0) {
+            return;
         }
         if (backoff < 0L) {
             Log.w(TAG, "power| wake failed " + failures + " times in a row; automatic wake paused"
@@ -1151,10 +1149,12 @@ public final class AwdlPower {
         }
         Log.i(TAG, "power| wake failure #" + failures + "; next automatic try in "
                 + (backoff / 1000L) + "s");
+        postWakeRetry(app, backoff + 100L);
+    }
+
+    /** Evaluates again after {@code delayMs}: the backoff's retry, or a short one after a busy lock. */
+    private static void postWakeRetry(Context app, long delayMs) {
         synchronized (STATE_LOCK) {
-            if (wakeFailures == 0) {
-                return;
-            }
             Runnable old = pendingWakeRetry;
             if (old != null) {
                 MAIN.removeCallbacks(old);
@@ -1170,7 +1170,7 @@ public final class AwdlPower {
             };
             holder[0] = retry;
             pendingWakeRetry = retry;
-            MAIN.postDelayed(retry, backoff + 100L);
+            MAIN.postDelayed(retry, delayMs);
         }
     }
 
@@ -1181,16 +1181,9 @@ public final class AwdlPower {
                 MAIN.removeCallbacks(old);
                 pendingWakeRetry = null;
             }
-            // The run of failures is over: its count, and what was learnt and tried in it. (A
-            // restart that brought the link up has a count of 0 here already: its boot cleared it.)
-            boolean had = wakeFailures != 0 || restartTried || lastWakeFailure != null;
-            wakeFailures = 0;
-            wakeRetryAt = 0L;
-            lastWakeFailure = null;
-            restartTried = false;
-            restartOutcome = null;
-            firstFailureBeforeRestart = null;
-            if (!had) {
+            // The run of failures is over: its count, and what was learnt and tried in it. A
+            // restart still in flight finds its run gone and changes nothing (WakeRun.generation).
+            if (!RUN.clear()) {
                 return;
             }
         }
@@ -1229,20 +1222,7 @@ public final class AwdlPower {
      * 脚本那边还会在没有本次开机的驱动栈、或崩溃守卫在管的时候拒绝（rc=25，什么都不动）。
      * 重启把链路拉起来了就返回 true，调用方不用再记失败。
      */
-    private static boolean restartAfterRepeatedFailure(Context app, String failure, int code) {
-        boolean transfer = SendSession.busy() || Listener.transferring();
-        boolean stopFailed = StackState.read(app.getFilesDir()).driverStopFailed();
-        boolean crashGuard = !BootDriver.autoloadStopped(app).isEmpty();
-        int failuresBefore;
-        synchronized (STATE_LOCK) {
-            if (!Policy.shouldRestart(failure, lastWakeFailure, restartTried, code,
-                    transfer, stopFailed, crashGuard)) {
-                return false;
-            }
-            restartTried = true;
-            failuresBefore = wakeFailures;
-        }
-        // Read before the restart: a boot that answers 0 clears the count and this file with it.
+    private static boolean restartStack(Context app, String failure, long gen) {
         String firstBefore = readSmallFile(new java.io.File(app.getFilesDir(), WAKE_FAIL_FILE), 16 * 1024);
         Log.w(TAG, "power| wake failed the same way twice (" + failure
                 + "); restarting the driver stack once");
@@ -1258,18 +1238,10 @@ public final class AwdlPower {
             Log.w(TAG, "power| stack restart failed", failed);
         }
         boolean up = restart != null && restart.code() == 0 && StackKeeper.link();
+        int code = restart == null ? -1 : restart.code();
         synchronized (STATE_LOCK) {
-            // The run of failures goes on unless the link is up, whatever the restart's boot
-            // cleared on its way (AwdlPower.onBooted): still one restart per run, and the count
-            // and the first failure are this run's.
-            restartTried = true;
-            restartOutcome = outcome;
-            if (!up) {
-                wakeFailures = Math.max(wakeFailures, failuresBefore);
-                if (firstFailureBeforeRestart == null && !firstBefore.isEmpty()) {
-                    firstFailureBeforeRestart = firstBefore;
-                }
-            }
+            RUN.onRestartDone(gen, failure, code, up, outcome, firstBefore,
+                    SystemClock.elapsedRealtime());
         }
         Log.i(TAG, "power| stack restart: " + outcome);
         if (!up) {
@@ -1351,8 +1323,11 @@ public final class AwdlPower {
         if ((current == State.AWAKE && StackKeeper.link()) || current == State.WAKING) {
             return;
         }
-        if (!StackKeeper.link() && !Policy.wakeAllowed(
-                wakeFailures, android.os.SystemClock.elapsedRealtime(), wakeRetryAt)) {
+        boolean allowed;
+        synchronized (STATE_LOCK) {
+            allowed = RUN.wakeAllowed(android.os.SystemClock.elapsedRealtime());
+        }
+        if (!StackKeeper.link() && !allowed) {
             // 失败退避中：窗口照样续，到点的那次重试会读到它；这里不再每 3 秒刷一行日志。
             return;
         }
@@ -1541,7 +1516,7 @@ public final class AwdlPower {
                     what = "refused by the script";
                     break;
                 case DriverSetup.DRIVER_BUSY_RC:
-                    what = "the stop found frames still out; nothing changed";
+                    what = "postponed, the stop found frames still out; nothing unloaded, the link comes back with the next wake";
                     break;
                 case DriverSetup.DRIVER_STOP_RC:
                     what = "the driver could not stop; nothing unloaded";
@@ -1755,6 +1730,8 @@ public final class AwdlPower {
                 }
             }
             Log.i(TAG, "power| AWDL link sleeping (wakelocks released)");
+            // It slept from an up link: whatever failed before that link came up is over.
+            clearWakeBackoff("slept from an up link");
             if (alreadyWaking) {
                 Log.i(TAG, "power| wake already queued during sleep, deferring to queued doWake");
                 return;
@@ -1841,15 +1818,32 @@ public final class AwdlPower {
                     + " tun=" + StackKeeper.link() + " " + result.problem()
                     + tailOutput(result));
             String failure = Policy.wakeFailureSignature(result.lines());
-            // Still WAKING while the restart runs: nothing else starts a wake or a sleep meanwhile.
-            if (!StackKeeper.link() && restartAfterRepeatedFailure(app, failure, result.code())) {
+            WakeRun.Verdict verdict = null;
+            long gen = 0L;
+            if (!StackKeeper.link()) {
+                boolean transfer = SendSession.busy() || Listener.transferring();
+                boolean stopFailed = StackState.read(app.getFilesDir()).driverStopFailed();
+                boolean crashGuard = !BootDriver.autoloadStopped(app).isEmpty();
+                synchronized (STATE_LOCK) {
+                    verdict = RUN.onFailure(failure, result.code(), SystemClock.elapsedRealtime(),
+                            transfer, stopFailed, crashGuard);
+                    gen = RUN.generation;
+                }
+            }
+            // Still WAKING while the restart runs: nothing else starts a wake or a sleep meanwhile,
+            // and the restart's boot does not run AwdlPower.onBooted/evaluate (DriverSetup.boot).
+            if (verdict == WakeRun.Verdict.RESTART && restartStack(app, failure, gen)) {
                 return;
             }
             synchronized (STATE_LOCK) {
                 settleWakingLocked();
             }
-            if (!StackKeeper.link()) {
-                noteWakeFailure(app, failure);
+            if (verdict == WakeRun.Verdict.IGNORE) {
+                Log.i(TAG, "power| wake met a busy stack lock; not counted, trying again in "
+                        + (LOCK_BUSY_RETRY_MS / 1000L) + "s");
+                postWakeRetry(app, LOCK_BUSY_RETRY_MS);
+            } else if (verdict != null) {
+                afterCountedFailure(app, failure);
             }
             AirdropTile.refresh(app);
         }

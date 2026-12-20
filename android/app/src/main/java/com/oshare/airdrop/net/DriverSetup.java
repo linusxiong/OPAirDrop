@@ -340,7 +340,9 @@ public final class DriverSetup {
                     : exec(commandWithEnv(dir(context).getAbsolutePath(), "boot " + quote(name), env),
                             context, "driver");
             answered = result.code() != STILL_RUNNING;
-            if (result.code() == 0) {
+            // A restart AwdlPower asked for (BOOT_REBIND) is AwdlPower's to settle: run here, these
+            // would clear its run of failures and queue a wake without its backoff.
+            if (result.code() == 0 && !env.contains("BOOT_REBIND=1")) {
                 AwdlPower.onBooted();
                 AwdlPower.evaluate(context);
             }

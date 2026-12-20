@@ -158,7 +158,8 @@ public class AwdlPowerTest {
     }
 
     @Test
-    public void aRestartIsMadeOnceWhenTwoWakesFailTheSameWay() {
+    /** The rule alone; "once per run", across the restart's own answer, is WakeRunTest's. */
+    public void theRestartRuleAsksForTwoSameFailuresAndNothingForbidding() {
         String ealready = "link_up: RTNETLINK answers: Operation already in progress";
         String ebusy = "link_up: RTNETLINK answers: Device or resource busy";
         // First failure: nothing to compare with.
@@ -185,12 +186,12 @@ public class AwdlPowerTest {
         String restart = AwdlPower.Policy.restartOutcome(27, false, lines(
                 "DRIVER_BUSY frames still with the firmware (opairshare_bridge_pending=3); the stop was not attempted",
                 "BOOT_RESULT stack failed boot=4f1c rc=27 stage=driver-busy"));
-        assertEquals("rc=27, the stop found frames still out; nothing changed: "
+        assertEquals("rc=27, postponed, the stop found frames still out; nothing unloaded, the link comes back with the next wake: "
                 + "BOOT_RESULT stack failed boot=4f1c rc=27 stage=driver-busy", restart);
         String detail = AwdlPower.Policy.pausedReportDetail(
                 "link_up: RTNETLINK answers: Operation already in progress", first, restart);
         assertTrue(detail, detail.startsWith("last failure: link_up: RTNETLINK answers: Operation already in progress\n"
-                + "stack restart: rc=27, the stop found frames still out"));
+                + "stack restart: rc=27, postponed, the stop found frames still out"));
         assertTrue(detail, detail.contains("--- first failure (awdl-stack.sh wake-fail-first) ---\nboot=4f1c\n"));
         assertTrue(detail, detail.contains("rc=-16 active=0 used=1"));
         assertEquals("rc=25, refused by the script: REBIND_SKIPPED crash guard: autoload stopped (x)",
