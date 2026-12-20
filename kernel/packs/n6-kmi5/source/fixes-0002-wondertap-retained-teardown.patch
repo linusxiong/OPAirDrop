@@ -1,0 +1,211 @@
+From 7b58be51bcecaf0613b00a8af8f1fd2f01831a29 Mon Sep 17 00:00:00 2001
+From: Linus Xiong <29816947+linusxiong@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:05:32 -0500
+Subject: [PATCH] wondertap: after a failed stop release the flow bind, refuse
+ deleting the retained adapters, report and retry the teardown (fixes/0002)
+
+---
+ .../qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c    | 11 +++
+ .../core/hdd/src/wlan_hdd_wondertap.c         | 68 +++++++++++++++++++
+ .../core/wma/src/wma_opairshare_pas_mgmt.h    | 49 +++++++++++++
+ 3 files changed, 128 insertions(+)
+
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c
+index f0723a47..d39aeedb 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c
+@@ -1167,6 +1167,8 @@ void hdd_clean_up_interface(struct hdd_context *hdd_ctx,
+ 	hdd_close_adapter(hdd_ctx, adapter, true);
+ }
+ 
++bool opairshare_teardown_refuses_delete(struct hdd_adapter *adapter);
++
+ int __wlan_hdd_del_virtual_intf(struct wiphy *wiphy, struct wireless_dev *wdev)
+ {
+ 	struct net_device *dev = wdev->netdev;
+@@ -1176,6 +1178,15 @@ int __wlan_hdd_del_virtual_intf(struct wiphy *wiphy, struct wireless_dev *wdev)
+ 
+ 	hdd_enter();
+ 
++	/* A WonderTap stop that could not drain retained these adapters for the frames
++	 * still with the firmware: deleting them now would end in a use after free or in
++	 * BUG_ON(ptype_all) (2026-12-16). opairshare_teardown_retry, then delete. */
++	if (opairshare_teardown_refuses_delete(adapter)) {
++		hdd_err("OPAIRSHARETEARDOWN: refusing to delete %s while the teardown is retained",
++			dev ? dev->name : "?");
++		return -EBUSY;
++	}
++
+ 	if (QDF_GLOBAL_FTM_MODE == hdd_get_conparam()) {
+ 		hdd_err("Command not allowed in FTM mode");
+ 		return -EINVAL;
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+index 1cee1642..c9cd0b40 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -1026,6 +1026,61 @@ destroy_sync:
+  *
+  * Return: None
+  */
++/* After a stop that could not drain (frames still with the firmware) the WonderTap
++ * adapter and its resources are RETAINED. Until a stop succeeds, the netdevs that hold
++ * them may not be deleted: the wondertap adapter itself (freeing it would leave
++ * g_wt_ctx->wt_adapter dangling) and the aux monitor. opairshare_teardown_retry runs the
++ * stop again with the parameters of the failed attempt. */
++enum { OPAIRSHARE_TEARDOWN_OK = 0, OPAIRSHARE_TEARDOWN_RETAINED = 1 };
++static int opairshare_teardown_state = OPAIRSHARE_TEARDOWN_OK;
++static unsigned int opairshare_teardown_failures;
++static int opairshare_teardown_last_rc;
++static qdf_wondertap_deinit_params_t opairshare_teardown_params;
++long long opairshare_pas_mgmt_pending(void);
++
++bool opairshare_teardown_refuses_delete(struct hdd_adapter *adapter)
++{
++	if (READ_ONCE(opairshare_teardown_state) != OPAIRSHARE_TEARDOWN_RETAINED || !adapter)
++		return false;
++	if (g_wt_ctx && adapter == g_wt_ctx->wt_adapter)
++		return true;
++#if defined(DRIVER_PASSTHRU_MODE) && defined(FEATURE_MONITOR_MODE_SUPPORT)
++	if (adapter == opairshare_aux_adapter)
++		return true;
++#endif
++	return false;
++}
++
++static int opairshare_teardown_state_get(char *out, const struct kernel_param *kp)
++{
++	(void)kp;
++	return scnprintf(out, PAGE_SIZE, "state=%s failures=%u last_rc=%d pending=%lld\n",
++		READ_ONCE(opairshare_teardown_state) == OPAIRSHARE_TEARDOWN_RETAINED ?
++		"retained" : "ok", opairshare_teardown_failures, opairshare_teardown_last_rc,
++		opairshare_pas_mgmt_pending());
++}
++static const struct kernel_param_ops opairshare_teardown_state_ops = { .get = opairshare_teardown_state_get };
++module_param_cb(opairshare_teardown_state, &opairshare_teardown_state_ops, NULL, 0444);
++
++static void wlan_hdd_wondertap_deinit(void *handle,
++				      const qdf_wondertap_deinit_params_t *params);
++
++static int opairshare_teardown_retry_set(const char *val, const struct kernel_param *kp)
++{
++	(void)kp;
++	(void)val;
++	rtnl_lock();
++	if (READ_ONCE(opairshare_teardown_state) == OPAIRSHARE_TEARDOWN_RETAINED && g_wt_ctx)
++		wlan_hdd_wondertap_deinit((void *)g_wt_ctx->magic, &opairshare_teardown_params);
++	rtnl_unlock();
++	pr_info("OPAIRSHARETEARDOWN: retry state=%s pending=%lld\n",
++		READ_ONCE(opairshare_teardown_state) == OPAIRSHARE_TEARDOWN_RETAINED ?
++		"retained" : "ok", opairshare_pas_mgmt_pending());
++	return READ_ONCE(opairshare_teardown_state) == OPAIRSHARE_TEARDOWN_RETAINED ? -EBUSY : 0;
++}
++static const struct kernel_param_ops opairshare_teardown_retry_ops = { .set = opairshare_teardown_retry_set };
++module_param_cb(opairshare_teardown_retry, &opairshare_teardown_retry_ops, NULL, 0200);
++
+ static
+ void wlan_hdd_wondertap_deinit(void *handle,
+ 			       const qdf_wondertap_deinit_params_t *params)
+@@ -1074,6 +1129,13 @@ void wlan_hdd_wondertap_deinit(void *handle,
+ 
+ 	errno = __wlan_hdd_stop_wondertap_intf(hdd_ctx, wt_adapter);
+ 	if (errno) {
++		if (params != &opairshare_teardown_params)
++			opairshare_teardown_params = *params;
++		opairshare_teardown_failures++;
++		opairshare_teardown_last_rc = errno;
++		WRITE_ONCE(opairshare_teardown_state, OPAIRSHARE_TEARDOWN_RETAINED);
++		pr_info("OPAIRSHARETEARDOWN: state=retained rc=%d pending=%lld\n", errno,
++			opairshare_pas_mgmt_pending());
+ 		hdd_err("WonderTap stop failed %d; retaining adapter and sync", errno);
+ 		sta_adapter = hdd_get_adapter(hdd_ctx, QDF_STA_MODE);
+ 		if (sta_adapter) {
+@@ -1088,6 +1150,10 @@ void wlan_hdd_wondertap_deinit(void *handle,
+ 	osif_vdev_sync_unregister(wt_adapter->dev);
+ 	osif_vdev_sync_wait_for_ops(vdev_sync);
+ 
++	if (READ_ONCE(opairshare_teardown_state) == OPAIRSHARE_TEARDOWN_RETAINED)
++		pr_info("OPAIRSHARETEARDOWN: state=ok after %u failed stop(s)\n",
++			opairshare_teardown_failures);
++	WRITE_ONCE(opairshare_teardown_state, OPAIRSHARE_TEARDOWN_OK);
+ 	__wlan_hdd_destroy_wondertap_intf(hdd_ctx, wt_adapter);
+ 	rx_retire = true;
+ 
+@@ -1482,6 +1548,8 @@ void wlan_hdd_wondertap_unregister_ops(struct device *dev, bool force_cleanup)
+ 		 * retried, so use the abandoning variant.
+ 		 */
+ 		opairshare_pas_mgmt_abandon(adapter->deflink->vdev_id);
++		/* firmware gone: nothing left to retry, the adapter goes now */
++		WRITE_ONCE(opairshare_teardown_state, OPAIRSHARE_TEARDOWN_OK);
+ 
+ 		wlan_hdd_netif_queue_control(adapter,
+ 				     WLAN_STOP_ALL_NETIF_QUEUE_N_CARRIER,
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_pas_mgmt.h b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_pas_mgmt.h
+index 16b5d0e0..9e17dc49 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_pas_mgmt.h
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_pas_mgmt.h
+@@ -2142,6 +2142,46 @@ void opairshare_pas_mgmt_resume(uint8_t id, uint16_t freq)
+ 	mutex_unlock(&opairshare_bridge_lifecycle);
+ }
+ 
++/* Bridge-pending count for the teardown state (read-only use). */
++long long opairshare_pas_mgmt_pending(void)
++{
++	return atomic64_read(&opairshare_bridge_pending);
++}
++
++#ifdef OPAIRSHARE_TEST_HOOKS
++/* Test only: write 1 to hold one bridge-pending count (the next stop's drain times out),
++ * 0 to release it. Never built into release packs. */
++static bool opairshare_test_hold;
++static int opairshare_test_hold_set(const char *val, const struct kernel_param *kp)
++{
++	bool on;
++	unsigned long flags;
++
++	(void)kp;
++	if (kstrtobool(val, &on))
++		return -EINVAL;
++	spin_lock_irqsave(&opairshare_bridge_lock, flags);
++	if (on && !opairshare_test_hold) {
++		atomic64_inc(&opairshare_bridge_pending);
++		opairshare_test_hold = true;
++		on = false;
++	} else if (!on && opairshare_test_hold) {
++		opairshare_test_hold = false;
++		on = true;
++	} else {
++		on = false;
++	}
++	spin_unlock_irqrestore(&opairshare_bridge_lock, flags);
++	if (on)
++		opairshare_bridge_done();
++	pr_info("OPAIRSHARETEST: hold_pending=%u pending=%lld\n", opairshare_test_hold,
++		(long long)atomic64_read(&opairshare_bridge_pending));
++	return 0;
++}
++static const struct kernel_param_ops opairshare_test_hold_ops = { .set = opairshare_test_hold_set };
++module_param_cb(opairshare_test_hold_pending, &opairshare_test_hold_ops, NULL, 0200);
++#endif
++
+ int opairshare_pas_mgmt_stop(uint8_t id)
+ {
+ 	struct workqueue_struct *wq;
+@@ -2159,6 +2199,15 @@ int opairshare_pas_mgmt_stop(uint8_t id)
+ 	spin_unlock_irqrestore(&opairshare_bridge_lock, flags);
+ 	ret = opairshare_bridge_pause_locked(id);
+ 	if (ret) {
++		/* Frames are still with a live firmware: keep the queue, vdev, target peers and
++		 * RX filter for their completions, but drop the flow-control bind's dev_hold()
++		 * on wondertap0, or deleting that netdev waits forever in netdev_wait_allrefs
++		 * with RTNL held. Late completions find no flow dev and skip the wake. A later
++		 * stop finds the bind already gone (opairshare_flow_forget_locked() returns 0). */
++		spin_lock_irqsave(&opairshare_bridge_lock, flags);
++		if (!opairshare_bridge_accepting)
++			opairshare_flow_force_forget_locked();
++		spin_unlock_irqrestore(&opairshare_bridge_lock, flags);
+ 		mutex_unlock(&opairshare_bridge_lifecycle);
+ 		return ret;
+ 	}
+-- 
+2.53.0
+

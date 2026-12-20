@@ -1,0 +1,269 @@
+From 4454b942c1a6757c6ec3fdb7b887c13aa6c07c17 Mon Sep 17 00:00:00 2001
+From: Linus Xiong <29816947+linusxiong@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 02:59:04 -0500
+Subject: [PATCH] wondertap, dp_rx_err: upstream SSR/stop hardening and the
+ scatter-gather OOR peer id fix (fixes/0008)
+
+---
+ .../qca-wifi-host-cmn/dp/wifi3.0/dp_rx_err.c  | 21 ++++-
+ .../core/hdd/src/wlan_hdd_opairshare_aux_rx.h | 92 +++++++++++++++++--
+ .../core/hdd/src/wlan_hdd_wondertap.c         |  9 +-
+ .../core/wma/src/wma_opairshare_pas_mgmt.h    | 11 +++
+ 4 files changed, 120 insertions(+), 13 deletions(-)
+
+diff --git a/vendor/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_rx_err.c b/vendor/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_rx_err.c
+index a9bf021..780350d 100644
+--- a/vendor/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_rx_err.c
++++ b/vendor/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_rx_err.c
+@@ -1021,7 +1021,7 @@ dp_rx_reo_err_entry_process(struct dp_soc *soc,
+ 	uint8_t *rx_tlv_hdr_first;
+ 	uint8_t *rx_tlv_hdr_last;
+ 	uint32_t tid = DP_MAX_TIDS;
+-	uint16_t peer_id;
++	uint16_t peer_id, orig_peer_id;
+ 	struct dp_rx_desc *rx_desc;
+ 	struct rx_desc_pool *rx_desc_pool;
+ 	qdf_nbuf_t nbuf;
+@@ -1048,6 +1048,7 @@ dp_rx_reo_err_entry_process(struct dp_soc *soc,
+ 
+ 	peer_id = dp_rx_peer_metadata_peer_id_get(soc,
+ 					mpdu_desc_info->peer_meta_data);
++	orig_peer_id = peer_id;
+ 	is_pn_check_needed = dp_rx_err_is_pn_check_needed(soc,
+ 							  HAL_REO_ERROR_DETECTED,
+ 							  err_code);
+@@ -1127,7 +1128,15 @@ more_msdu_link_desc:
+ 		if (is_pn_check_needed) {
+ 			if (msdu_list.msdu_info[i].msdu_flags &
+ 			    HAL_MSDU_F_FIRST_MSDU_IN_MPDU) {
+-				dp_rx_err_populate_mpdu_desc_info(soc, nbuf,
++				/*
++				 * fixes/0008 (upstream main b3a34a8): for a scatter-gather MPDU
++				 * (head_nbuf != tail_nbuf) nbuf is the last buffer here, and the
++				 * MPDU_START TLVs (peer_meta_data among them) are on head_nbuf:
++				 * read from the tail, peer_id came out 0 and every multi-buffer
++				 * OOR / 2K-jump MPDU was dropped as "peer not found".
++				 */
++				dp_rx_err_populate_mpdu_desc_info(soc,
++						head_nbuf ? head_nbuf : nbuf,
+ 						mpdu_desc_info,
+ 						first_msdu_in_mpdu_processed);
+ 				first_msdu_in_mpdu_processed = true;
+@@ -1164,8 +1173,12 @@ more_msdu_link_desc:
+ 				goto process_next_msdu;
+ 			}
+ 
+-			peer_id = dp_rx_peer_metadata_peer_id_get(soc,
+-					mpdu_desc_info->peer_meta_data);
++			/* keep the ring's peer id when the TLVs carried none */
++			if (mpdu_desc_info->peer_meta_data)
++				peer_id = dp_rx_peer_metadata_peer_id_get(soc,
++						mpdu_desc_info->peer_meta_data);
++			else if (orig_peer_id)
++				peer_id = orig_peer_id;
+ 
+ 			if (mpdu_desc_info->bar_frame)
+ 				_dp_rx_bar_frame_handle(soc, nbuf,
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_opairshare_aux_rx.h b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_opairshare_aux_rx.h
+index 63c338b..12f50ba 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_opairshare_aux_rx.h
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_opairshare_aux_rx.h
+@@ -424,12 +424,79 @@ static void opairshare_aux_route_stop(void)
+ /* Generic teardown removes routing before either adapter can disappear. */
+ void opairshare_pas_aux_pre_stop(struct hdd_adapter *adapter)
+ {
++	bool matched = false;
++
+ 	mutex_lock(&opairshare_aux_route_lock);
+-	if (adapter == opairshare_aux_adapter || adapter->dev == opairshare_aux_target)
++	if (adapter == opairshare_aux_adapter || adapter->dev == opairshare_aux_target) {
+ 		opairshare_aux_route_stop_locked();
+-	if (adapter == opairshare_aux_adapter)
++		matched = true;
++	}
++	if (adapter == opairshare_aux_adapter) {
+ 		opairshare_aux_adapter = NULL;
++		matched = true;
++	}
+ 	mutex_unlock(&opairshare_aux_route_lock);
++	/* Upstream beta17 (fixes/0008): route_stop only cancels the resync asynchronously; a
++	 * running instance could still be on its way when the adapter goes. Safe under RTNL: the
++	 * work only ever trylocks it, and finds the route gone. */
++	if (matched)
++		cancel_delayed_work_sync(&opairshare_aux_dbs_work);
++}
++
++/* Upstream v1.0.8 (fixes/0008): whatever unregisters the aux monitor or its target (our stop,
++ * hdd_close_adapter() -- already hooked by fixes/0005 --, or any other path), the ETH_P_ALL tap
++ * and the target's dev_hold() go in NETDEV_UNREGISTER, under RTNL, before netdev_run_todo()
++ * checks BUG_ON(!list_empty(&dev->ptype_all)) and waits for the references. */
++static int opairshare_aux_netdev_event(struct notifier_block *nb,
++				       unsigned long event, void *ptr)
++{
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	bool matched = false;
++
++	(void)nb;
++	/* Only a real unregistration: unregister_netdevice_many_notify() sets NETREG_UNREGISTERING
++	 * before it sends NETDEV_UNREGISTER (net/core/dev.c 11468, 11489). The NETDEV_UNREGISTER
++	 * that unregister_netdevice_notifier() replays to us for every netdev that still exists
++	 * (call_netdevice_unregister_notifiers(), dev.c 1781-1790) comes with NETREG_REGISTERED:
++	 * on the SSR path that is opairsharerx0, which the force cleanup keeps, and acting on it
++	 * would forget the monitor fixes/0005 has to dispose of at the next start. */
++	if (event != NETDEV_UNREGISTER || !dev ||
++	    READ_ONCE(dev->reg_state) != NETREG_UNREGISTERING)
++		return NOTIFY_DONE;
++	mutex_lock(&opairshare_aux_route_lock);
++	if ((opairshare_aux_tap_registered && opairshare_aux_tap.dev == dev) ||
++	    (opairshare_aux_adapter && opairshare_aux_adapter->dev == dev) ||
++	    opairshare_aux_target == dev) {
++		opairshare_aux_route_stop_locked();
++		if (opairshare_aux_adapter && opairshare_aux_adapter->dev == dev)
++			opairshare_aux_adapter = NULL;
++		matched = true;
++	}
++	mutex_unlock(&opairshare_aux_route_lock);
++	if (matched)
++		pr_info("OPAIRSHAREAUXROUTE: %s unregistering; aux route detached\n", dev->name);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block opairshare_aux_netdev_nb = {
++	.notifier_call = opairshare_aux_netdev_event,
++};
++static bool opairshare_aux_netdev_nb_registered;
++
++/* Not under RTNL: both take it. */
++static void opairshare_aux_register_notifier(void)
++{
++	if (!opairshare_aux_netdev_nb_registered &&
++	    !register_netdevice_notifier(&opairshare_aux_netdev_nb))
++		opairshare_aux_netdev_nb_registered = true;
++}
++
++static void opairshare_aux_unregister_notifier(void)
++{
++	if (opairshare_aux_netdev_nb_registered) {
++		unregister_netdevice_notifier(&opairshare_aux_netdev_nb);
++		opairshare_aux_netdev_nb_registered = false;
++	}
+ }
+ 
+ static int opairshare_aux_stop(struct hdd_context *hdd_ctx)
+@@ -447,15 +514,21 @@ static int opairshare_aux_stop(struct hdd_context *hdd_ctx)
+ 	if (opairshare_aux_flags_owned) {
+ 		void *soc = cds_get_context(QDF_MODULE_ID_SOC);
+ 
+-		if (!soc)
+-			return -EIO;
++		/* Every exit below goes through drain_dbs, so the resync work is cancelled
++		 * synchronously however the stop ends (upstream beta17, fixes/0008). */
++		if (!soc) {
++			ret = -EIO;
++			goto drain_dbs;
++		}
+ 		/* Keep OTHER_BSS and mvdev live while native reset restores
+ 		 * regular RXDMA filters. Reset after vdev destruction skips
+ 		 * this restoration because mvdev has already disappeared.
+ 		 */
+ 		status = cdp_reset_monitor_mode(soc, OL_TXRX_PDEV_ID, false);
+-		if (QDF_IS_STATUS_ERROR(status))
+-			return qdf_status_to_os_return(status);
++		if (QDF_IS_STATUS_ERROR(status)) {
++			ret = qdf_status_to_os_return(status);
++			goto drain_dbs;
++		}
+ 		pr_info("OPAIRSHARECOEXMON: regular_rx_reset=%u\n", status);
+ 	}
+ 	dev_close(mon->dev);
+@@ -466,13 +539,14 @@ static int opairshare_aux_stop(struct hdd_context *hdd_ctx)
+ 		 */
+ 		opairshare_aux_adapter = mon;
+ 		pr_err("OPAIRSHAREAUXSTOPFAIL: phase=sync status=%d\n", ret);
+-		return ret;
++		goto drain_dbs;
+ 	}
+ 	status = hdd_stop_adapter(hdd_ctx, mon);
+ 	if (QDF_IS_STATUS_ERROR(status)) {
+ 		opairshare_aux_adapter = mon;
+ 		osif_vdev_sync_trans_stop(sync);
+-		return qdf_status_to_os_return(status);
++		ret = qdf_status_to_os_return(status);
++		goto drain_dbs;
+ 	}
+ 	opairshare_aux_adapter = NULL;
+ 	osif_vdev_sync_unregister(mon->dev);
+@@ -649,6 +723,8 @@ bool opairshare_aux_monitor_coexist_owned(void) { return false; }
+ bool opairshare_aux_native_ring_active(void) { return false; }
+ void opairshare_aux_schedule_dbs_resync(uint32_t sta_freq) { (void)sta_freq; }
+ void opairshare_pas_aux_pre_stop(struct hdd_adapter *adapter) { }
++static void opairshare_aux_register_notifier(void) { }
++static void opairshare_aux_unregister_notifier(void) { }
+ static int opairshare_aux_start(struct hdd_context *hdd_ctx, struct hdd_adapter *parent, uint32_t freq) { return 0; }
+ static int opairshare_aux_stop(struct hdd_context *hdd_ctx) { return 0; }
+ static int opairshare_aux_set_freq(struct hdd_adapter *parent, uint32_t freq) { return 0; }
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+index 10c0a37..00df54e 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -1785,7 +1785,12 @@ EXPORT_SYMBOL_GPL(opairshare_wondertap_test_priv);
+ 
+ int wlan_hdd_wondertap_register_ops(struct device *dev)
+ {
+-	return pld_set_vendor_wonder_priv_data(dev, &wlan_drv_wondertap_priv);
++	int ret = pld_set_vendor_wonder_priv_data(dev, &wlan_drv_wondertap_priv);
++
++	/* end of probe and of the SSR re-init: RTNL is not held (fixes/0008) */
++	if (!ret)
++		opairshare_aux_register_notifier();
++	return ret;
+ }
+ 
+ void wlan_hdd_wondertap_unregister_ops(struct device *dev, bool force_cleanup)
+@@ -1869,5 +1874,7 @@ void wlan_hdd_wondertap_unregister_ops(struct device *dev, bool force_cleanup)
+ 		opairshare_pas_rx_session_forget();
+ 
+ 	hdd_release_rtnl_lock();
++	/* After RTNL: unregister_netdevice_notifier() takes it (fixes/0008). */
++	opairshare_aux_unregister_notifier();
+ 	hdd_exit();
+ }
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_pas_mgmt.h b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_pas_mgmt.h
+index d9bc568..64ce242 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_pas_mgmt.h
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_pas_mgmt.h
+@@ -447,6 +447,9 @@ static atomic64_t opairshare_bridge_last_status = ATOMIC64_INIT(-1);
+ static void opairshare_bridge_worker(struct work_struct *work);
+ static DECLARE_WORK(opairshare_bridge_work, opairshare_bridge_worker);
+ static struct hrtimer opairshare_collect_timer;
++/* hrtimer_init() runs in every opairshare_pas_mgmt_start(); before the first one the timer has no
++ * base and hrtimer_cancel() would dereference it (fixes/0008). */
++static bool opairshare_collect_timer_ready;
+ static enum hrtimer_restart opairshare_collect_expire(struct hrtimer *timer)
+ {
+     unsigned long flags;
+@@ -2064,6 +2067,7 @@ int opairshare_pas_mgmt_start(struct wlan_objmgr_vdev *vdev, uint16_t freq)
+ 	spin_lock_irqsave(&opairshare_bridge_lock, flags);
+ 	hrtimer_init(&opairshare_collect_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 	opairshare_collect_timer.function = opairshare_collect_expire;
++	opairshare_collect_timer_ready = true;
+ 	/* Lifecycle+spin locks held; the prior instance has no pending
+ 	 * frames. Pause/resume and channel changes never reset the counter.
+ 	 */
+@@ -2287,6 +2291,13 @@ void opairshare_pas_mgmt_abandon(uint8_t id)
+ 	opairshare_bridge_freq = 0;
+ 	opairshare_channel_reset();
+ 	spin_unlock_irqrestore(&opairshare_bridge_lock, flags);
++	/* Upstream (cyan-lamp sm8850 beta17): the normal stop cancels the collect timer in
++	 * opairshare_bridge_pause_locked(), this path did not. A timer armed before the crash must
++	 * not stay queued into the next opairshare_pas_mgmt_start(), whose hrtimer_init() would
++	 * re-initialise it while enqueued, nor fire after an unload. Outside the bridge lock: the
++	 * callback takes it (fixes/0008). */
++	if (READ_ONCE(opairshare_collect_timer_ready))
++		hrtimer_cancel(&opairshare_collect_timer);
+ 	/* The firmware that held the RX MAC filter is gone with it. */
+ 	spin_lock_irqsave(&opairshare_rx_filter_lock, flags);
+ 	opairshare_rx_filter_active = false;
+-- 
+2.56.0
+

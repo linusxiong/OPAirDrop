@@ -1,0 +1,177 @@
+From 46e20d17c0fe10877a01312a2db890f4a73d390b Mon Sep 17 00:00:00 2001
+From: Linus Xiong <29816947+linusxiong@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 02:21:29 -0500
+Subject: [PATCH] wondertap: keep the phone's country when it allows the AWDL
+ channel, restore it when the session ends; 6 GHz starts at 5935 (fixes/0007)
+
+---
+ .../wlan_policy_mgr_opairshare_sta_coexist.h  |   4 +-
+ .../core/hdd/src/wlan_hdd_wondertap.c         | 114 +++++++++++++++++-
+ 2 files changed, 112 insertions(+), 6 deletions(-)
+
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/components/cmn_services/policy_mgr/src/wlan_policy_mgr_opairshare_sta_coexist.h b/vendor/qcom/opensource/wlan/qcacld-3.0/components/cmn_services/policy_mgr/src/wlan_policy_mgr_opairshare_sta_coexist.h
+index b6e7c0b..b0a0bb6 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/components/cmn_services/policy_mgr/src/wlan_policy_mgr_opairshare_sta_coexist.h
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/components/cmn_services/policy_mgr/src/wlan_policy_mgr_opairshare_sta_coexist.h
+@@ -56,9 +56,11 @@ static bool opairshare_freq_is_5g(uint32_t f)
+ 	return f >= 5180 && f <= 5885;
+ }
+ 
++/* 6 GHz starts at 5935 (channel 2, 20 MHz only; MIN_6GHZ_CHANNEL = CHAN_ENUM_5935): a STA
++ * there was neither 2.4, 5 nor 6 GHz here and was refused next to AWDL (fixes/0007). */
+ static bool opairshare_freq_is_6g(uint32_t f)
+ {
+-	return f >= 5955 && f <= 7115;
++	return f >= 5935 && f <= 7115;
+ }
+ 
+ /* Snapshot frequencies under the native list lock; never retain list indices
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+index 234e93d..10c0a37 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -848,6 +848,110 @@ stop_adapter:
+ 
+ static bool opairshare_wondertap_is_retained(void);
+ 
++/* fixes/0007: the phone's own country across an AWDL session.
++ *
++ * wonder hands every init and every deinit the country it cached from `wonder-ven feed`
++ * ("CN" when the script passes none). The init used to set it unconditionally and the deinit
++ * set the same one again instead of restoring: hdd_reg_set_country() makes it the user
++ * country, hdd_country_change_update_sta() then disconnects any STA link whose channel the
++ * new country disables, and the phone kept that country after AWDL stopped. A phone set to
++ * US lost 6 GHz (CN has none) at the first AWDL start, its 6 GHz STA with it, for good.
++ *
++ * Now the current country is kept whenever it already allows the AWDL channel at the
++ * requested width; only when it does not is the requested one set, and the end of the
++ * session (deinit, or the init's own failure) gives the phone its country back -- unless the
++ * country was changed again in between (framework, user), which is then left alone. The
++ * saved country survives a session that ended without a deinit (SSR force cleanup).
++ * Single session, RTNL held at every caller. */
++static uint8_t opairshare_cc_saved[REG_ALPHA2_LEN + 1];
++static uint8_t opairshare_cc_set[REG_ALPHA2_LEN + 1];
++static bool opairshare_cc_changed;
++
++static bool opairshare_country_allows(struct hdd_context *hdd_ctx, uint32_t freq,
++				      qdf_wondertap_rate_bw_t bw)
++{
++	struct ch_params chp = {0};
++	enum phy_ch_width want = __wlan_hdd_convert_wt_bandwidth_to_phy_ch_width(bw);
++
++	if (want == CH_WIDTH_INVALID || !hdd_ctx->pdev)
++		return false;
++	if (wlan_reg_get_channel_state_for_pwrmode(hdd_ctx->pdev, freq, REG_CURRENT_PWR_MODE) !=
++	    CHANNEL_STATE_ENABLE)
++		return false;
++	/* narrows ch_width to what the current regulatory allows at freq */
++	chp.ch_width = want;
++	wlan_reg_set_channel_params_for_pwrmode(hdd_ctx->pdev, freq, 0, &chp,
++						REG_CURRENT_PWR_MODE);
++	return chp.ch_width == want;
++}
++
++/* A country of the phone's own: two letters. Not the world domain "00", not empty. */
++static bool opairshare_country_is_real(const uint8_t *cc)
++{
++	return cc && ((cc[0] >= 'A' && cc[0] <= 'Z') || (cc[0] >= 'a' && cc[0] <= 'z')) &&
++	       ((cc[1] >= 'A' && cc[1] <= 'Z') || (cc[1] >= 'a' && cc[1] <= 'z'));
++}
++
++static int opairshare_country_enter(struct hdd_context *hdd_ctx,
++				    const qdf_wondertap_init_params_t *params,
++				    const uint8_t *curr_cc)
++{
++	int errno;
++
++	/* A country left set by a session that ended without a deinit (SSR) and changed by
++	 * someone else since is theirs now: nothing of ours to restore any more. */
++	if (opairshare_cc_changed && qdf_mem_cmp(curr_cc, opairshare_cc_set, REG_ALPHA2_LEN))
++		opairshare_cc_changed = false;
++	if (opairshare_country_allows(hdd_ctx, params->channel.freq, params->channel.bandwidth)) {
++		pr_info("OPAIRSHARECOUNTRY: keep %.2s, it allows %u MHz bw_enum=%u; requested %.2s not applied\n",
++			curr_cc, params->channel.freq, params->channel.bandwidth,
++			params->country_code);
++		return 0;
++	}
++	/* No country of its own (world "00", e.g. Wi-Fi never turned on so the framework never set
++	 * one): keep the requested one after the session, as before. Restoring "00" would switch
++	 * the country twice per sleep/wake, each a firmware channel-list update (up to 4.5 s in
++	 * hdd_reg_wait_for_country_change()) on the wake path, where the old code's later sets were
++	 * no-ops. */
++	if (!opairshare_cc_changed && !opairshare_country_is_real(curr_cc)) {
++		errno = hdd_reg_set_country(hdd_ctx, (char *)params->country_code);
++		pr_info("OPAIRSHARECOUNTRY: no country of its own (%.2s) and it does not allow %u MHz; set %.2s rc=%d, kept after the session\n",
++			curr_cc, params->channel.freq, params->country_code, errno);
++		return errno;
++	}
++	if (!opairshare_cc_changed)
++		qdf_mem_copy(opairshare_cc_saved, curr_cc, REG_ALPHA2_LEN);
++	opairshare_cc_saved[REG_ALPHA2_LEN] = '\0';
++	errno = hdd_reg_set_country(hdd_ctx, (char *)params->country_code);
++	pr_info("OPAIRSHARECOUNTRY: %.2s does not allow %u MHz bw_enum=%u; set %.2s rc=%d, %.2s is restored when the session ends\n",
++		curr_cc, params->channel.freq, params->channel.bandwidth,
++		params->country_code, errno, opairshare_cc_saved);
++	if (errno)
++		return errno;
++	qdf_mem_copy(opairshare_cc_set, params->country_code, REG_ALPHA2_LEN);
++	opairshare_cc_set[REG_ALPHA2_LEN] = '\0';
++	opairshare_cc_changed = true;
++	return 0;
++}
++
++static void opairshare_country_leave(struct hdd_context *hdd_ctx)
++{
++	uint8_t cur[REG_ALPHA2_LEN + 1] = {0};
++	int errno;
++
++	if (!opairshare_cc_changed)
++		return;
++	opairshare_cc_changed = false;
++	ucfg_reg_get_current_country(hdd_ctx->psoc, cur);
++	if (qdf_mem_cmp(cur, opairshare_cc_set, REG_ALPHA2_LEN)) {
++		pr_info("OPAIRSHARECOUNTRY: country is %.2s now, not the %.2s this session set; left as it is\n",
++			cur, opairshare_cc_set);
++		return;
++	}
++	errno = hdd_reg_set_country(hdd_ctx, (char *)opairshare_cc_saved);
++	pr_info("OPAIRSHARECOUNTRY: restored %.2s rc=%d\n", opairshare_cc_saved, errno);
++}
++
+ /**
+  * wlan_hdd_wondertap_init() - Initialize wondertap interface
+  * @handle: Pointer to store the wondertap handle
+@@ -945,7 +1049,7 @@ int wlan_hdd_wondertap_init(void **handle,
+ 		 curr_cc);
+ 
+ 	stage = "country";
+-	errno = hdd_reg_set_country(hdd_ctx, (char *)params->country_code);
++	errno = opairshare_country_enter(hdd_ctx, params, curr_cc);
+ 	if (errno) {
+ 		hdd_info("set country code failed:%d", errno);
+ 		goto destroy_sync;
+@@ -1052,7 +1156,7 @@ create_wondertap_event_failed:
+ 	qdf_mem_free(wt_ctx);
+ 
+ mem_malloc_failed:
+-	hdd_reg_set_country(hdd_ctx, curr_cc);
++	opairshare_country_leave(hdd_ctx);
+ 
+ destroy_sync:
+ 	pr_info("OPAIRSHAREINIT: failed stage=%s rc=%d\n", stage, errno);
+@@ -1329,9 +1433,9 @@ void wlan_hdd_wondertap_deinit(void *handle,
+ 	__wlan_hdd_destroy_wondertap_intf(hdd_ctx, wt_adapter);
+ 	rx_retire = true;
+ 
+-	errno = hdd_reg_set_country(hdd_ctx, (char *)params->country_code);
+-	if (errno)
+-		hdd_info("set country code failed:%d", errno);
++	/* fixes/0007: give the phone its own country back (params->country_code is the same
++	 * cached one the init was handed, not the phone's). */
++	opairshare_country_leave(hdd_ctx);
+ 
+ 	sta_adapter = hdd_get_adapter(hdd_ctx, QDF_STA_MODE);
+ 	if (sta_adapter) {
+-- 
+2.56.0
+

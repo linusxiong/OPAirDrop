@@ -1,0 +1,136 @@
+From f798f950ceef8476a9bd411b80400cdf464cd80e Mon Sep 17 00:00:00 2001
+From: Linus Xiong <29816947+linusxiong@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 02:06:51 -0500
+Subject: [PATCH] wonder: register with HAS_RATE_CONTROL when the phone's
+ mac80211 has no rate control algorithm (fixes/0006)
+
+---
+ vendor/oplus/kernel/wifi/wonder/mac80211.c | 73 ++++++++++++++++++++--
+ 1 file changed, 67 insertions(+), 6 deletions(-)
+
+diff --git a/vendor/oplus/kernel/wifi/wonder/mac80211.c b/vendor/oplus/kernel/wifi/wonder/mac80211.c
+index 891a717..7f0c3cd 100755
+--- a/vendor/oplus/kernel/wifi/wonder/mac80211.c
++++ b/vendor/oplus/kernel/wifi/wonder/mac80211.c
+@@ -743,6 +743,14 @@ static void wonder_stop(struct ieee80211_hw *hw)
+ 	wondertap_deinit(&wonder->wondertap_data);
+ }
+ 
++/* Required by mac80211 when the driver owns rate control (HAS_RATE_CONTROL, see
++ * wonder_mac80211_init()); ieee80211_init_rate_ctrl_alg() refuses without it. The vendor
++ * path sends every frame with its own rate and protection, so there is nothing to apply. */
++static int wonder_set_rts_threshold(struct ieee80211_hw *hw, u32 value)
++{
++	return 0;
++}
++
+ static int wonder_config(struct ieee80211_hw *hw, u32 changed)
+ {
+ 	/* Handle configuration changes (rate control, power, etc.) */
+@@ -1044,6 +1052,7 @@ static const struct ieee80211_ops wonder_mac80211_ops = {
+ 	.start              = wonder_start,
+ 	.stop               = wonder_stop,
+ 	.config             = wonder_config,
++	.set_rts_threshold  = wonder_set_rts_threshold,
+ 	.add_interface      = wonder_add_interface,
+ 	.remove_interface   = wonder_remove_interface,
+ 	.configure_filter   = wonder_configure_filter,
+@@ -1120,18 +1129,29 @@ void wonder_features_exit(struct wonder_data *wonder)
+ char *physical_name = PDEV_NAME;
+ extern struct ieee80211_supported_band wonder_band_2ghz;
+ extern struct ieee80211_supported_band wonder_band_5ghz;
+-void *wonder_mac80211_init(void)
++/* "mac80211": mac80211 picks rates (minstrel_ht); "driver": registered with HAS_RATE_CONTROL,
++ * either because the phone's mac80211 has no rate control algorithm (the fallback) or because
++ * the module was loaded with rate_control=driver -- the same path, so the fallback the
++ * no-minstrel factory builds depend on can be tested on a phone that has minstrel_ht. Read-only
++ * after load. charp, like the other parameters: no new import. */
++static char *rate_control = "mac80211";
++module_param(rate_control, charp, 0444);
++MODULE_PARM_DESC(rate_control,
++	"mac80211 (default) = mac80211 rate control, falls back to driver when the phone's mac80211 has none; driver = register with HAS_RATE_CONTROL");
++
++static struct wonder_data *wonder_mac80211_create(bool own_rate_control, int *err)
+ {
+ 	struct ieee80211_hw *hw;
+ 	struct wonder_data *wonder = NULL;
+ 	u8 random_mac_addr[ETH_ALEN];
+ 	int ret;
+ 
++	*err = -ENOMEM;
+ 	/* Allocate the mac80211 hardware structure */
+ 	hw = ieee80211_alloc_hw_nm(sizeof(*wonder), &wonder_mac80211_ops, DRV_NAME);
+ 	if (!hw) {
+ 		wonder_error("Failed to allocate mac80211 hardware.\n");
+-		goto end;
++		return NULL;
+ 	}
+ 
+ 	/* Initialize private data */
+@@ -1165,6 +1185,10 @@ void *wonder_mac80211_init(void)
+ 	 * Interfaces must now be created manually.
+ 	 */
+ 	ieee80211_hw_set(hw, NO_AUTO_VIF);
++	/* Frames leave through the vendor tap, which applies its own fixed or automatic rate
++	 * (passthru_awdl_auto_rate); mac80211's choice only ever fed the fake TX status. */
++	if (own_rate_control)
++		ieee80211_hw_set(hw, HAS_RATE_CONTROL);
+ 
+ 	eth_random_addr(random_mac_addr);
+ 	SET_IEEE80211_PERM_ADDR(hw, random_mac_addr);
+@@ -1188,11 +1212,48 @@ void *wonder_mac80211_init(void)
+ 	if (unlikely(ret)) {
+ 		wonder_error("Failed to register mac80211 hardware. Ret: %d\n", ret);
+ 		ieee80211_free_hw(hw);
+-		wonder = NULL;
+-		goto end;
++		*err = ret;
++		return NULL;
++	}
++	*err = 0;
++	return wonder;
++}
++
++/* No library call: the import list stays what it was. */
++static bool wonder_param_is(const char *v, const char *want)
++{
++	if (!v)
++		return false;
++	while (*want)
++		if (*v++ != *want++)
++			return false;
++	return *v == '\0' || *v == '\n';
++}
++
++void *wonder_mac80211_init(void)
++{
++	struct wonder_data *wonder;
++	bool forced = wonder_param_is(rate_control, "driver");
++	int ret;
++
++	if (forced)
++		wonder_warn("rate_control=driver: registering with HAS_RATE_CONTROL (rates come from the vendor path)\n");
++	wonder = wonder_mac80211_create(forced, &ret);
++	/* -ENOENT from ieee80211_register_hw(): "Failed to select rate control algorithm".
++	 * Some factory mac80211 builds carry no rate control at all (no minstrel_ht: the
++	 * OnePlus 15T 16.0.5.70x and the kmi5 OnePlus 15 / Realme builds up to 16.0.5), and
++	 * wonder could never register there (2026-12-20, PLZ110_16.0.5.701). The failed
++	 * attempt never reached wiphy_register() and its hw is freed; a fresh one is
++	 * registered with the driver owning rate control. Builds that have minstrel_ht keep
++	 * exactly the registration they had. */
++	if (!wonder && ret == -ENOENT && !forced) {
++		wonder_warn("mac80211 has no rate control algorithm; registering with HAS_RATE_CONTROL (rates come from the vendor path)\n");
++		wonder = wonder_mac80211_create(true, &ret);
++		if (wonder)
++			rate_control = "driver";
+ 	}
+-	wonder_ssr_init(wonder);
+-end:
++	if (wonder)
++		wonder_ssr_init(wonder);
+ 	g_wonder = wonder;
+ 	return wonder;
+ }
+-- 
+2.56.0
+

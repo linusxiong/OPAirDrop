@@ -1,0 +1,75 @@
+From a816062ba3121786c2bc652fe7171f9ae88220cd Mon Sep 17 00:00:00 2001
+From: Linus Xiong <29816947+linusxiong@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 02:59:04 -0500
+Subject: [PATCH] wonder: no NULL vdev in the pdev-down notifier, pdev and vdev
+ read once in wonder_tx (fixes/0009)
+
+---
+ vendor/oplus/kernel/wifi/wonder/mac80211.c | 19 ++++++++++++-------
+ vendor/oplus/kernel/wifi/wonder/ssr.c      |  5 ++++-
+ 2 files changed, 16 insertions(+), 8 deletions(-)
+
+diff --git a/vendor/oplus/kernel/wifi/wonder/mac80211.c b/vendor/oplus/kernel/wifi/wonder/mac80211.c
+index 7f0c3cd..72b962e 100755
+--- a/vendor/oplus/kernel/wifi/wonder/mac80211.c
++++ b/vendor/oplus/kernel/wifi/wonder/mac80211.c
+@@ -51,11 +51,16 @@ module_param_cb(opairshare_wonder_rx_invalid, &opairshare_wonder_count_ops, &opa
+ 
+ static inline void wonder_pdev_put(struct wonder_data *wonder)
+ {
+-	if (!wonder || !wonder->pdev)
+-		return;
++	struct net_device *pdev;
+ 
+-	dev_put(wonder->pdev);
+-	wonder->pdev = NULL;
++	if (!wonder)
++		return;
++	pdev = wonder->pdev;
++	if (!pdev)
++		return;
++	/* fixes/0009 (upstream beta17): wonder_tx() reads it without a lock */
++	WRITE_ONCE(wonder->pdev, NULL);
++	dev_put(pdev);
+ }
+ 
+ static inline int wonder_pdev_get(struct wonder_data *wonder, const char *pdev_name)
+@@ -602,7 +607,7 @@ static void wonder_rx_reset(struct wonder_data *wonder)
+ 		return;
+ 	}
+ 	netdev_rx_handler_unregister(wonder->pdev);
+-	wonder->vdev = NULL;
++	WRITE_ONCE(wonder->vdev, NULL);
+ }
+ 
+ #define WONDER_TX_ROOM (sizeof(struct ieee80211_radiotap_header) + 1 + sizeof(struct wonder_txd))
+@@ -611,8 +616,8 @@ static void wonder_tx(struct ieee80211_hw *hw,
+ 					  struct ieee80211_tx_control *control,
+ 					  struct sk_buff *skb) {
+ 	struct wonder_data *wonder = hw->priv;
+-	struct net_device *pdev = wonder->pdev;
+-	struct net_device *vdev = wonder->vdev;
++	struct net_device *pdev = READ_ONCE(wonder->pdev);
++	struct net_device *vdev = READ_ONCE(wonder->vdev);
+ 	struct ieee80211_radiotap_header *radhdr;
+ 	struct ieee80211_hdr *hdr;
+ 	struct wonder_txd *txd;
+diff --git a/vendor/oplus/kernel/wifi/wonder/ssr.c b/vendor/oplus/kernel/wifi/wonder/ssr.c
+index 3ad28c5..699e7eb 100755
+--- a/vendor/oplus/kernel/wifi/wonder/ssr.c
++++ b/vendor/oplus/kernel/wifi/wonder/ssr.c
+@@ -34,7 +34,10 @@ static int wonder_netdev_event(struct notifier_block *nb, unsigned long event, v
+ 	switch (event) {
+ 	case NETDEV_DOWN:
+ 		wonder_info("Physical device %s is down. Triggering recovery.\n", dev->name);
+-		netif_stop_queue(wonder->vdev);
++		/* fixes/0009 (upstream beta17): vdev is NULL between a failed wonder_rx_setup()
++		 * and the pdev put that follows it */
++		if (wonder->vdev)
++			netif_stop_queue(wonder->vdev);
+ 		schedule_work(&wonder->pdev_down_work);
+ 		break;
+ 	default:
+-- 
+2.56.0
+

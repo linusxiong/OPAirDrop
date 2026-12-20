@@ -1,0 +1,64 @@
+From 2710e8c8d8e8d48e74cff365d62f511866e8b2d9 Mon Sep 17 00:00:00 2001
+From: Linus Xiong <29816947+linusxiong@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:24:31 -0500
+Subject: [PATCH] wondertap: init refuses while a failed stop is retained;
+ opairshare_wondertap_retained for the stack script (fixes/0003)
+
+---
+ .../core/hdd/src/wlan_hdd_wondertap.c         | 26 +++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+index c9cd0b40..c7522975 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -833,6 +833,8 @@ stop_adapter:
+ 	return ret;
+ }
+ 
++static bool opairshare_wondertap_is_retained(void);
++
+ /**
+  * wlan_hdd_wondertap_init() - Initialize wondertap interface
+  * @handle: Pointer to store the wondertap handle
+@@ -861,6 +863,14 @@ int wlan_hdd_wondertap_init(void **handle,
+ 	if (!hdd_ctx || !params || !handle)
+ 		return -EINVAL;
+ 
++	/* A stop that could not drain left its context, adapter and frames in place; a new
++	 * context allocated over it would lose them. Refuse until that stop is finished
++	 * (opairshare_teardown_retry; opairshare_wondertap_retained reads 0 then). */
++	if (opairshare_wondertap_is_retained() && g_wt_ctx) {
++		hdd_err("OPAIRSHARETEARDOWN: refusing WonderTap init while a failed stop is retained");
++		return -EBUSY;
++	}
++
+ 	hdd_info("Self MAC:" QDF_MAC_ADDR_FMT " BSSID:" QDF_MAC_ADDR_FMT " freq:%d bandwidth:%d",
+ 		 QDF_MAC_ADDR_REF(params->mac_addr),
+ 		 QDF_MAC_ADDR_REF(params->bssid), params->channel.freq,
+@@ -1051,6 +1061,22 @@ bool opairshare_teardown_refuses_delete(struct hdd_adapter *adapter)
+ 	return false;
+ }
+ 
++static bool opairshare_wondertap_is_retained(void)
++{
++	return READ_ONCE(opairshare_teardown_state) == OPAIRSHARE_TEARDOWN_RETAINED;
++}
++
++/* The name the stack script reads: the number of failed stops while one is retained, 0
++ * once it is finished (or never failed). */
++static int opairshare_wondertap_retained_get(char *out, const struct kernel_param *kp)
++{
++	(void)kp;
++	return scnprintf(out, PAGE_SIZE, "%u\n",
++		opairshare_wondertap_is_retained() ? max(opairshare_teardown_failures, 1u) : 0);
++}
++static const struct kernel_param_ops opairshare_wondertap_retained_ops = { .get = opairshare_wondertap_retained_get };
++module_param_cb(opairshare_wondertap_retained, &opairshare_wondertap_retained_ops, NULL, 0444);
++
+ static int opairshare_teardown_state_get(char *out, const struct kernel_param *kp)
+ {
+ 	(void)kp;
+-- 
+2.53.0
+

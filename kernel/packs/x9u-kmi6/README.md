@@ -23,10 +23,10 @@ SoC `SM8850` / `canoe`，Wi-Fi 为 WCN7851（`17cb:110e`），原厂驱动 `qca_
 
 | 包 | 文件 | 原始字节 sha256（strip 后、gzip 前） | 说明 |
 | --- | --- | --- | --- |
-| `x9u-kmi6` | `qca_cld3_peach_v2.ko.gz` | `9042d543581cbd67805620bda6daa13b5eba5d8d0604a314cc38cb708ef0dd84` | qcacld `5.2.1.144V`（X9U）+ `source/0001`，`llvm-strip --strip-debug` |
-| `x9u-kmi6` | `wonder.ko.gz` | `c31f0a4a6816b93f5795e9436beb8af678ab9739221f5e2b449f08df48628ada` | 原厂 Google Wonder + `source/0002` |
-| `x9u-kmi6a17` | `qca_cld3_peach_v2.ko.gz` | `84586a25c23f80b0e83512465616bbd749bd1a8705113ed89a4acf852109797f` | 上一行的 qca 改一个导入 CRC，见下 |
-| `x9u-kmi6a17` | `wonder.ko.gz` | `c31f0a4a6816b93f5795e9436beb8af678ab9739221f5e2b449f08df48628ada` | 与 `x9u-kmi6` 相同 |
+| `x9u-kmi6` | `qca_cld3_peach_v2.ko.gz` | `97cddcbc4ace012cc49c98f72a2546a60ec99dfa02815136e7ae0b75f1499bab` | qcacld `5.2.1.144V`（X9U）+ `source/0001` + `source/fixes-*` 的 qca 部分，`llvm-strip --strip-debug` |
+| `x9u-kmi6` | `wonder.ko.gz` | `13eafd5fd015597433d67b5f03ca9dcd6079588f7f00d559a14071e31ca0397b` | 原厂 Google Wonder + `source/0002` + `fixes-0006`、`fixes-0009` |
+| `x9u-kmi6a17` | `qca_cld3_peach_v2.ko.gz` | `4a39d9afb9afb23e0d1ede20a865cb6f17ccd8da961b02ac99967005d2c40184` | 上一行的 qca 改一个导入 CRC，见下 |
+| `x9u-kmi6a17` | `wonder.ko.gz` | `13eafd5fd015597433d67b5f03ca9dcd6079588f7f00d559a14071e31ca0397b` | 与 `x9u-kmi6` 相同 |
 
 gz 字节已登记在 `kernel/PAYLOAD.sha256`。vermagic 为 `6.12.58-android16-6-o-g250ce37cf76c-4k SMP preempt mod_unload modversions aarch64`。
 
@@ -61,6 +61,7 @@ qcacld 与 cmn 只差三个文件，都不在补丁改动的范围内：
 
 - **`source/0001-opairdrop-passthru-sm8850.patch`**、**`source/0002-wonder-opairdrop-sm8850.patch`**：与 `canoe` 的同名补丁逐字节相同（git blob `e8bde6ea` / `e520717f`）。`0001` 改动的 53 个文件在 X9U 与 15T 16.0.8.300 两棵树里逐字节相同，所以补丁不需要合并：`patch -p1` 零偏移、零 fuzz，打完后的 `git diff` 与 `canoe` 的完全相同。没有冲突。
 - `canoe` 的 `0003`（provider）这里不用，原因见上面"载荷"一节。
+- **`source/fixes-0001` ～ `fixes-0010`**：所有包通用的修复，与 [`canoe`](../canoe/README.md#源码) 的同名文件逐字节相同，在 `0001`、`0002` 之后按编号打。在 `db64638e` 上按这个顺序零偏移、零 fuzz，改动的 60 个文件与构建用的树逐字节相同。`x9u-kmi6a17` 的 qca 用下面那条命令从本包的 qca 生成，结果与构建机上的候选逐字节相同。
 
 ### `x9u-kmi6a17` 改的那个 CRC
 
@@ -81,6 +82,7 @@ git -C kernel_platform/soc-repo fetch --depth=1 $O/android_kernel_oppo_sm8850 7f
 ln -s ../soc-repo/kleaf-scripts/msm_kernel_extensions.bzl kernel_platform/build/msm_kernel_extensions.bzl
 patch -p1 < <OPAirDrop>/kernel/packs/x9u-kmi6/source/0001-opairdrop-passthru-sm8850.patch
 patch -p1 < <OPAirDrop>/kernel/packs/x9u-kmi6/source/0002-wonder-opairdrop-sm8850.patch
+for p in <OPAirDrop>/kernel/packs/x9u-kmi6/source/fixes-*.patch; do patch -p1 < "$p"; done
 
 cd kernel_platform
 ./tools/bazel --host_jvm_args=-Xmx6g run --jobs=12 --local_resources=memory=20000 --ignore_missing_projects \

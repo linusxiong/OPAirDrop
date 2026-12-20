@@ -1,0 +1,36 @@
+From 302f3f5261f2d274d44b2c28adf913a8dc13535b Mon Sep 17 00:00:00 2001
+From: Linus Xiong <29816947+linusxiong@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:57:25 -0500
+Subject: [PATCH 2/2] wondertap: detach the aux receive route when the bridge
+ drain times out, so the interface deletion cannot hit BUG_ON in
+ netdev_run_todo
+
+---
+ .../wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c  | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+index f1bfa8d4..1cee1642 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -567,8 +567,16 @@ int __wlan_hdd_stop_wondertap_intf(struct hdd_context *hdd_ctx,
+ 
+ 	{
+ 		int ret = opairshare_pas_mgmt_stop(adapter->deflink->vdev_id);
+-		if (ret)
++		if (ret) {
++			/* Frames still with the firmware keep the bridge's resources, but nothing
++			 * may stay attached to a netdev that is about to be deleted: the aux
++			 * receive route's ETH_P_ALL handler and its dev_hold() go now. Left in
++			 * place, the deletion that follows hits BUG_ON(!list_empty(&dev->ptype_all))
++			 * in netdev_run_todo (kernel panic, 2026-12-16). Idempotent. */
++			opairshare_pas_aux_pre_stop(adapter);
++			hdd_err("OPAIRSHARETEARDOWN: bridge drain failed %d; aux receive route detached", ret);
+ 			return ret;
++		}
+ 	}
+ 
+ 	{
+-- 
+2.53.0
+

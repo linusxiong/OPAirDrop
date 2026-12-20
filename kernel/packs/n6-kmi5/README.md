@@ -19,8 +19,8 @@
 
 | 文件 | APK 内文件名 | 原始字节 sha256（strip 后、gzip 前） | 说明 |
 | --- | --- | --- | --- |
-| `qca_cld3_peach_v2.ko.gz` | `qca_cld3_peach_v2.n6-kmi5.ko` | `a70642a624c8af24d84b0ea1944aa951f1fa86f79f86e5989eea7cb38847b0d6` | N6 的 qcacld + `source/0001`、`0002` |
-| `wonder.ko.gz` | `wonder.n6-kmi5.ko` | `d262f99a51d1288fab1fdd94facdc95c3c37bdefd68d12c381c868c2717a8921` | 15T 的 Google Wonder + `source/0005` |
+| `qca_cld3_peach_v2.ko.gz` | `qca_cld3_peach_v2.n6-kmi5.ko` | `80f7e9c24e8738a232afa07df72965436e99cf5f731749e62175c44d8986eb18` | N6 的 qcacld + `source/0001`、`0002` + `source/fixes-*` 的 qca 部分 |
+| `wonder.ko.gz` | `wonder.n6-kmi5.ko` | `eea628342ddb7703ccdf3887f0f6c4a4f01f9672439b0f094fc3c69d8b2fe779` | 15T 的 Google Wonder + `source/0005` + `fixes-0006`、`fixes-0009` |
 | `opairshare_wonder_provider.ko.gz` | `opairshare_wonder_provider.n6-kmi5.ko` | `f6ea088ea91fe77ba50afa8b6a59fa4c27ea24f38c79d10e0b45850d1f91e796` | 与 `canoe` 的 provider 同一份源码 |
 
 gz 字节已登记在 `kernel/PAYLOAD.sha256`。vermagic 为 `6.12.38-android16-5-o-g05a798f33a5a-4k SMP preempt mod_unload modversions aarch64`。
@@ -106,6 +106,7 @@ OPPO 的仓库在 `oppo-source`，分支 `oppo/sm8850_b_16.0_find_n6`，提交�
 - **`source/0004-wonder-from-16.0.8.300.patch`**：加入 `vendor/oplus/kernel/wifi/wonder`，即 15T 16.0.8.300 的 Google Wonder（`bd5f07cb`，与 Find X9 Ultra、一加 15 相同），以及 OPPO 在 Find X9 Ultra 树里注册它的 bzl。
 - **`source/0005-wonder-opairdrop-sm8850.patch`**：与 `canoe` 的 `0002` 逐字节相同。
 - **`source/0006-opairshare-provider-ddk.patch`**：provider 的源码就是 `canoe` `0003` 里的 `provider.c`，注册写法照 `0003`，放进 OPPO 的 bzl。
+- **`source/fixes-0001` ～ `fixes-0010`**：所有包通用的修复，与 [`canoe`](../canoe/README.md#源码) 的同名文件逐字节相同，在 `0001`～`0006` 之后按编号打。在打完六个补丁的树上零偏移、零 fuzz，改动的 10 个文件与构建用的树逐字节相同。provider 没有变。
 
 ## 构建
 
@@ -120,7 +121,7 @@ git fetch --depth=1 $O/android_kernel_modules_and_devicetree_oppo_sm8850 fff955a
 git -C kernel_platform/common fetch --depth=1 $O/android_kernel_common_oppo_sm8850 05a798f33a5a9e04d16b166afaee54cd788f6d31 && git -C kernel_platform/common checkout FETCH_HEAD
 git -C kernel_platform/soc-repo fetch --depth=1 $O/android_kernel_oppo_sm8850 c3fadc6b12f855c5711bd5e122a0038f005e0cfc && git -C kernel_platform/soc-repo checkout FETCH_HEAD
 ln -s ../soc-repo/kleaf-scripts/msm_kernel_extensions.bzl kernel_platform/build/msm_kernel_extensions.bzl
-for p in <OPAirDrop>/kernel/packs/n6-kmi5/source/000*.patch; do patch -p1 < "$p"; done
+for p in <OPAirDrop>/kernel/packs/n6-kmi5/source/000*.patch <OPAirDrop>/kernel/packs/n6-kmi5/source/fixes-*.patch; do patch -p1 < "$p"; done
 
 cd kernel_platform
 ./tools/bazel --host_jvm_args=-Xmx6g run --jobs=12 --local_resources=memory=20000 --ignore_missing_projects \

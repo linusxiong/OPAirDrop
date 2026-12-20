@@ -1,0 +1,572 @@
+From 1407c305aaa7bd08366d0688a120680e765b82f3 Mon Sep 17 00:00:00 2001
+From: Linus Xiong <29816947+linusxiong@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 02:06:51 -0500
+Subject: [PATCH] wondertap: retire the RX filter mark once its vdev is really
+ deleted or the firmware restarted, dispose of aux monitor state an earlier
+ session left, and name the stage of a refused start (fixes/0005)
+
+---
+ .../qcacld-3.0/core/hdd/src/wlan_hdd_main.c   |  12 ++
+ .../core/hdd/src/wlan_hdd_opairshare_aux_rx.h |  25 ++-
+ .../core/hdd/src/wlan_hdd_wondertap.c         |  49 +++++-
+ .../src/wma_opairshare_awdl_rx_mac_filter.h   | 151 ++++++++++++++----
+ 4 files changed, 206 insertions(+), 31 deletions(-)
+
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+index e9b40fc..4ffe03b 100755
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+@@ -10119,10 +10119,22 @@ static inline void hdd_clear_usd_adapter(struct hdd_context *hdd_ctx,
+ }
+ #endif /* FEATURE_WLAN_SUPPORT_USD || FEATURE_WLAN_SUPPORT_P2P_R2 */
+ 
++#ifdef DRIVER_PASSTHRU_MODE
++/* wlan_hdd_wondertap.c: detach the aux receive route from this adapter and forget it */
++void opairshare_pas_aux_pre_stop(struct hdd_adapter *adapter);
++#endif
++
+ void hdd_close_adapter(struct hdd_context *hdd_ctx,
+ 		       struct hdd_adapter *adapter,
+ 		       bool rtnl_held)
+ {
++#ifdef DRIVER_PASSTHRU_MODE
++	/* fixes/0005: whoever destroys the aux monitor (or its target), nothing of the aux
++	 * route and no pointer to it may outlive the adapter -- after an SSR the script deletes
++	 * opairsharerx0 itself and the next start found a dangling opairshare_aux_adapter.
++	 * Idempotent; a no-op for every other adapter. */
++	opairshare_pas_aux_pre_stop(adapter);
++#endif
+ 	/*
+ 	 * Stop the global bus bandwidth timer while touching the adapter list
+ 	 * to avoid bad memory access by the timer handler.
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_opairshare_aux_rx.h b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_opairshare_aux_rx.h
+index be93b2e..63c338b 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_opairshare_aux_rx.h
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_opairshare_aux_rx.h
+@@ -45,6 +45,9 @@ MODULE_PARM_DESC(passthru_aux_wide,
+ 
+ extern bool opairshare_passthru_want_wide(void);
+ 
++/* wlan_hdd_wondertap.c: a stop that could not finish holds the aux monitor (fixes/0002-0004) */
++static bool opairshare_wondertap_is_retained(void);
++
+ /* Direct auxiliary creation must mirror the native OTHER_BSS setup. */
+ static bool opairshare_aux_flags_owned;
+ static uint32_t opairshare_aux_saved_flags;
+@@ -510,8 +513,26 @@ static int opairshare_aux_start(struct hdd_context *hdd_ctx,
+ 	if (!passthru_aux_monitor)
+ 		return 0;
+ 	ASSERT_RTNL();
+-	if (opairshare_aux_adapter)
+-		return -EBUSY;
++	/* fixes/0005: state an earlier session left without our stop -- the SSR force cleanup
++	 * detaches the route but keeps the monitor netdev and the monitor flags. That used to
++	 * fail this start with -EBUSY (adapter pointer or flags still "owned"). No session owns
++	 * it here: init is refused while a stop is retained, and that is checked again. */
++	if (opairshare_aux_adapter) {
++		if (opairshare_wondertap_is_retained())
++			return -EBUSY;
++		pr_info("OPAIRSHAREAUXSTALE: %s left by an earlier session; stopping it first\n",
++			opairshare_aux_adapter->dev->name);
++		ret = opairshare_aux_stop(hdd_ctx);
++		if (ret || opairshare_aux_adapter) {
++			pr_err("OPAIRSHAREAUXFAIL: phase=stale-monitor status=%d\n", ret);
++			return ret ? ret : -EBUSY;
++		}
++	} else if (opairshare_aux_flags_owned) {
++		ret = opairshare_aux_restore_flags(hdd_ctx);
++		pr_info("OPAIRSHAREAUXSTALE: monitor flags of an earlier session restored rc=%d\n", ret);
++		if (ret)
++			return ret;
++	}
+ 	support = ucfg_mlme_is_sta_mon_conc_supported(hdd_ctx->psoc);
+ 	pr_info("OPAIRSHAREAUXCAP: sta_mon=%u freq=%u\n", support, freq);
+ 	if (!support || ucfg_pkt_capture_get_mode(hdd_ctx->psoc) != PACKET_CAPTURE_MODE_DISABLE)
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+index c3e5dc3..234e93d 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -128,6 +128,7 @@ int opairshare_pas_rx_fixed_channel(u8 id, u16 freq, unsigned int bandwidth);
+ void opairshare_pas_rx_note_bandwidth(unsigned int bandwidth);
+ int opairshare_pas_rx_setup_abort(u8 id);
+ int opairshare_pas_rx_session_retire(u8 id);
++void opairshare_pas_rx_session_forget(void);
+ 
+ #include "wlan_hdd_opairshare_aux_rx.h"
+ 
+@@ -634,16 +635,21 @@ int __wlan_hdd_start_wondertap_intf(struct hdd_context *hdd_ctx,
+ 	bool session_added = false;
+ 	bool mgmt_started = false;
+ 	bool aux_started = false;
++	/* Named in OPAIRSHAREINIT when the start fails (fixes/0005): a refused wake used to
++	 * leave only the errno, and two different -EBUSY sources could not be told apart. */
++	const char *stage = "start-adapter";
+ 
+ 	ret = hdd_start_adapter(adapter, true);
+ 	if (ret) {
+ 		hdd_err("Failed to start wondertap adapter %d", ret);
++		pr_info("OPAIRSHAREINIT: start failed stage=%s rc=%d\n", stage, ret);
+ 		return ret;
+ 	}
+ 	g_wt_ctx->vdev_id = adapter->deflink->vdev_id;
+ 	wt_publish_event_ctx(g_wt_ctx);
+ 	set_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);
+ 
++	stage = "concurrency";
+ 	if (!READ_ONCE(passthru_awdl_allow_concurrent) &&
+ 	    !policy_mgr_allow_concurrency(hdd_ctx->psoc,
+ 					  PM_PASSTHRU_MODE,
+@@ -654,6 +660,7 @@ int __wlan_hdd_start_wondertap_intf(struct hdd_context *hdd_ctx,
+ 		goto stop_adapter;
+ 	}
+ 
++	stage = "vdev";
+ 	vdev = hdd_objmgr_get_vdev_by_user(adapter->deflink, WLAN_DP_ID);
+ 	if (!vdev) {
+ 		ret = -EINVAL;
+@@ -666,6 +673,7 @@ int __wlan_hdd_start_wondertap_intf(struct hdd_context *hdd_ctx,
+ 		goto stop_adapter;
+ 	}
+ 
++	stage = "pe-session";
+ 	status = sme_create_pe_session(hdd_ctx->mac_handle,
+ 				       adapter->mac_addr.bytes,
+ 				       adapter->deflink->vdev_id,
+@@ -680,6 +688,7 @@ int __wlan_hdd_start_wondertap_intf(struct hdd_context *hdd_ctx,
+ 	wlan_hdd_set_roaming_state(adapter->deflink, RSO_PASSTHRU_SET_CHANNEL,
+ 				   false);
+ 
++	stage = "channel";
+ 	status = __wlan_hdd_set_wondertap_channel(hdd_ctx, adapter,
+ 						  &params->channel, false);
+ 	if (QDF_IS_STATUS_ERROR(status)) {
+@@ -687,6 +696,7 @@ int __wlan_hdd_start_wondertap_intf(struct hdd_context *hdd_ctx,
+ 		goto delete_pe_session;
+ 	}
+ 
++	stage = "tx-rate";
+ 	ret = __wlan_hdd_wondertap_set_fixed_tx_rate(adapter, &params->tx_rate);
+ 	if (ret)
+ 		goto delete_pe_session;
+@@ -704,6 +714,7 @@ int __wlan_hdd_start_wondertap_intf(struct hdd_context *hdd_ctx,
+ 				       true);
+ 	session_added = true;
+ 
++	stage = "txrx-ops";
+ 	status = ucfg_dp_passthrough_register_txrx_ops(vdev);
+ 	if (QDF_IS_STATUS_ERROR(status)) {
+ 		hdd_err("wondertap tx/rx ops register failed:%d", status);
+@@ -721,6 +732,7 @@ int __wlan_hdd_start_wondertap_intf(struct hdd_context *hdd_ctx,
+ 			__wlan_hdd_convert_wt_bandwidth_to_phy_ch_width(params->channel.bandwidth);
+ 		txrx_desc.bw = hdd_convert_ch_width_to_cdp_peer_bw(ch_width);
+ 
++		stage = "peer-register";
+ 		status = cdp_peer_register(hdd_ctx->psoc->dp_handle,
+ 					   OL_TXRX_PDEV_ID, &txrx_desc);
+ 		if (QDF_IS_STATUS_ERROR(status)) {
+@@ -756,6 +768,7 @@ int __wlan_hdd_start_wondertap_intf(struct hdd_context *hdd_ctx,
+ 	/* Only this experimental PAS start path is affected. Preserve the
+ 	 * normal firmware command result and fail setup if it is rejected.
+ 	 */
++	stage = "peer-authorize";
+ 	if (passthru_ndi_fw_authorize) {
+ 		status = sme_set_peer_authorized(adapter->mac_addr.bytes,
+ 					 adapter->deflink->vdev_id);
+@@ -774,18 +787,21 @@ int __wlan_hdd_start_wondertap_intf(struct hdd_context *hdd_ctx,
+ 	 */
+ 	ucfg_dp_bus_bw_compute_timer_start(hdd_ctx->psoc);
+ 
++	stage = "bridge";
+ 	ret = opairshare_pas_mgmt_start(vdev, params->channel.freq);
+ 	if (ret)
+ 		goto delete_pe_session;
+ 	mgmt_started = true;
+ 
+ 	opairshare_trace_sta_hw(hdd_ctx, "before-monitor");
++	stage = "aux-monitor";
+ 	ret = opairshare_aux_start(hdd_ctx, adapter, params->channel.freq);
+ 	if (ret)
+ 		goto delete_pe_session;
+ 	aux_started = true;
+ 
+ 	/* Real matcher reply before queues/dev are opened to App traffic. */
++	stage = "rx-filter";
+ 	ret = opairshare_pas_rx_auto_start(adapter->deflink->vdev_id,
+ 			params->channel.freq, params->channel.bandwidth);
+ 	if (ret)
+@@ -820,6 +836,8 @@ delete_pe_session:
+ 			      QDF_PASSTHRU_MODE);
+ 
+ stop_adapter:
++	pr_info("OPAIRSHAREINIT: start failed stage=%s rc=%d vdev=%u\n", stage, ret,
++		adapter->deflink->vdev_id);
+ 	wt_reset_diagnostic_monitor_rx();
+ 	if (vdev)
+ 		hdd_objmgr_put_vdev_by_user(vdev, WLAN_DP_ID);
+@@ -851,6 +869,7 @@ int wlan_hdd_wondertap_init(void **handle,
+ 	struct hdd_wondertap_context *wt_ctx;
+ 	uint8_t curr_cc[REG_ALPHA2_LEN + 1] = {0};
+ 	QDF_STATUS status;
++	const char *stage = "vdev-sync";
+ 	int errno;
+ 
+ 	hdd_enter();
+@@ -863,6 +882,7 @@ int wlan_hdd_wondertap_init(void **handle,
+ 	 * (opairshare_teardown_retry; opairshare_wondertap_retained reads 0 then). */
+ 	if (opairshare_wondertap_is_retained() && g_wt_ctx) {
+ 		hdd_err("OPAIRSHARETEARDOWN: refusing WonderTap init while a failed stop is retained");
++		pr_info("OPAIRSHAREINIT: refused stage=retained rc=%d\n", -EBUSY);
+ 		return -EBUSY;
+ 	}
+ 
+@@ -887,24 +907,32 @@ int wlan_hdd_wondertap_init(void **handle,
+ 
+ 	errno = osif_vdev_sync_create_and_trans(hdd_ctx->parent_dev,
+ 						&vdev_sync);
+-	if (errno)
++	if (errno) {
++		pr_info("OPAIRSHAREINIT: refused stage=vdev-sync rc=%d\n", errno);
+ 		return errno;
++	}
+ 
++	stage = "driver-not-ready";
+ 	errno = wlan_hdd_validate_context(hdd_ctx);
+ 	if (errno)
+ 		goto destroy_sync;
+ 
++	stage = "mode";
+ 	if (hdd_get_conparam() != QDF_GLOBAL_MISSION_MODE) {
+ 		hdd_err("Command not allowed in mode:%d", hdd_get_conparam());
+ 		errno = -EPERM;
+ 		goto destroy_sync;
+ 	}
+ 
++	/* A STA connect, roam or key exchange in progress (an MLO link change included):
++	 * one of the -EBUSY a wake can meet; named so it is not taken for a busy teardown. */
++	stage = "sta-connection-in-progress";
+ 	if (hdd_is_connection_in_progress(NULL, NULL)) {
+ 		errno = -EBUSY;
+ 		goto destroy_sync;
+ 	}
+ 
++	stage = "idle-restart";
+ 	errno = hdd_trigger_psoc_idle_restart(hdd_ctx);
+ 	if (errno) {
+ 		hdd_err("Idle restart failed %d", errno);
+@@ -916,18 +944,22 @@ int wlan_hdd_wondertap_init(void **handle,
+ 	hdd_info("set regulatory cc:%s curr_cc:%s", params->country_code,
+ 		 curr_cc);
+ 
++	stage = "country";
+ 	errno = hdd_reg_set_country(hdd_ctx, (char *)params->country_code);
+ 	if (errno) {
+ 		hdd_info("set country code failed:%d", errno);
+ 		goto destroy_sync;
+ 	}
+ 
++	stage = "alloc";
+ 	wt_ctx = qdf_mem_malloc(sizeof(*wt_ctx));
+ 	if (!wt_ctx) {
+ 		hdd_err("wondertap memory alloc failed");
+ 		errno = -ENOMEM;
+ 		goto mem_malloc_failed;
+ 	}
++	/* Not vdev 0 (that is usually the STA's) until hdd_start_adapter() has given one. */
++	wt_ctx->vdev_id = WLAN_INVALID_VDEV_ID;
+ 
+ 	status = qdf_event_create(&wt_ctx->wondertap_vdev_event);
+ 	if (QDF_IS_STATUS_ERROR(status)) {
+@@ -957,6 +989,7 @@ int wlan_hdd_wondertap_init(void **handle,
+ 
+ 	g_wt_ctx = wt_ctx;
+ 
++	stage = "create-adapter";
+ 	adapter = __wlan_hdd_create_wondertap_intf(hdd_ctx, handle, params);
+ 	if (IS_ERR_OR_NULL(adapter)) {
+ 		errno = qdf_status_to_os_return(QDF_STATUS_E_FAILURE);
+@@ -967,6 +1000,7 @@ int wlan_hdd_wondertap_init(void **handle,
+ 	wt_ctx->wt_adapter = adapter;
+ 	osif_vdev_sync_register(adapter->dev, vdev_sync);
+ 
++	stage = "start";
+ 	errno = __wlan_hdd_start_wondertap_intf(hdd_ctx, adapter, params);
+ 	if (errno)
+ 		goto start_wondertap_intf_failed;
+@@ -988,12 +1022,19 @@ start_wondertap_intf_failed:
+ 			cleanup = opairshare_aux_stop(hdd_ctx);
+ 		if (cleanup < 0) {
+ 			hdd_err("RX auto setup cleanup failed %d; retain adapter/sync", cleanup);
++			pr_info("OPAIRSHAREINIT: failed stage=%s rc=%d; cleanup failed %d, adapter retained\n",
++				stage, errno, cleanup);
+ 			osif_vdev_sync_trans_stop(vdev_sync);
+ 			return cleanup;
+ 		}
+ 	}
+ 	osif_vdev_sync_unregister(adapter->dev);
+ 	__wlan_hdd_destroy_wondertap_intf(hdd_ctx, adapter);
++	/* The adapter and its vdev are gone: a filter set by this failed start (or a mark an
++	 * earlier session left) must not outlive them, or every later start answers -EALREADY
++	 * (2026-12-20, OnePlus 15). The retire only acts on a vdev the firmware confirmed
++	 * deleted (fixes/0005). */
++	opairshare_pas_rx_session_retire(wt_ctx->vdev_id);
+ 
+ create_wondertap_intf_failed:
+ 	qdf_runtime_pm_allow_suspend(&wt_ctx->wondertap_rtpm_lock);
+@@ -1014,6 +1055,7 @@ mem_malloc_failed:
+ 	hdd_reg_set_country(hdd_ctx, curr_cc);
+ 
+ destroy_sync:
++	pr_info("OPAIRSHAREINIT: failed stage=%s rc=%d\n", stage, errno);
+ 	osif_vdev_sync_trans_stop(vdev_sync);
+ 	osif_vdev_sync_destroy(vdev_sync);
+ 	g_wt_ctx = NULL;
+@@ -1716,6 +1758,11 @@ void wlan_hdd_wondertap_unregister_ops(struct device *dev, bool force_cleanup)
+ 		qdf_mem_free(g_wt_ctx);
+ 		g_wt_ctx = NULL;
+ 	}
++	/* Firmware gone (SSR) or the module leaving: whether or not a session was up, no reply
++	 * or delete can come for an RX filter session any more. abandon() keeps "used"; without
++	 * this every start after an in-place recovery failed with -EALREADY (fixes/0005). */
++	if (force_cleanup)
++		opairshare_pas_rx_session_forget();
+ 
+ 	hdd_release_rtnl_lock();
+ 	hdd_exit();
+diff --git a/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_awdl_rx_mac_filter.h b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_awdl_rx_mac_filter.h
+index 4e62cd0..00357dd 100644
+--- a/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_awdl_rx_mac_filter.h
++++ b/vendor/qcom/opensource/wlan/qcacld-3.0/core/wma/src/wma_opairshare_awdl_rx_mac_filter.h
+@@ -5,6 +5,13 @@ static DECLARE_WAIT_QUEUE_HEAD(opairshare_rx_filter_wait);
+ static bool opairshare_rx_filter_used;
+ static bool opairshare_rx_filter_pending, opairshare_rx_filter_active, opairshare_rx_filter_fault;
+ static bool opairshare_rx_filter_clear_submitted, opairshare_rx_filter_delete_acked;
++/* The firmware answered a real WMI vdev delete for the vdev that held this session's filter
++ * (never set by the timeout-synthesized delete). The filter is a vdev attribute: with its
++ * vdev gone the firmware holds nothing of the session, faults during the session or not, so
++ * the "used" mark may be retired. Without this a session that ended with a fault, or a
++ * start that failed after its set, kept "used" forever and every later start failed with
++ * -EALREADY until the module was reloaded (2026-12-20, OnePlus 15, 1.0.7.1). */
++static bool opairshare_rx_filter_vdev_gone;
+ static unsigned int opairshare_rx_filter_generation;
+ static u8 opairshare_rx_filter_id = WLAN_INVALID_VDEV_ID;
+ static u16 opairshare_rx_filter_freq;
+@@ -13,6 +20,26 @@ static struct wlan_objmgr_psoc *opairshare_rx_filter_psoc;
+ static int opairshare_rx_filter_reply_status = -1, opairshare_rx_filter_error;
+ static int opairshare_bridge_pause_locked(uint8_t id);
+ 
++/* Caller holds opairshare_rx_filter_lock (and the lifecycle mutex). Forget a session whose
++ * firmware state is provably gone; the next set starts from nothing. */
++static void opairshare_rx_filter_session_reset_locked(void)
++{
++	opairshare_rx_filter_used = false;
++	opairshare_rx_filter_armed = false;
++	opairshare_rx_filter_pending = false;
++	opairshare_rx_filter_active = false;
++	opairshare_rx_filter_fault = false;
++	opairshare_rx_filter_clear_submitted = false;
++	opairshare_rx_filter_delete_acked = false;
++	opairshare_rx_filter_vdev_gone = false;
++	opairshare_rx_filter_id = WLAN_INVALID_VDEV_ID;
++	opairshare_rx_filter_freq = 0;
++	opairshare_rx_filter_psoc = NULL;
++	opairshare_rx_filter_reply_status = -1;
++	opairshare_rx_filter_error = 0;
++	qdf_mem_zero(opairshare_rx_filter_mac, sizeof(opairshare_rx_filter_mac));
++	opairshare_rx_filter_generation++;
++}
+ 
+ bool opairshare_awdl_rx_filter_reply(struct wlan_objmgr_psoc *psoc,
+ 				  uint32_t id, uint32_t status)
+@@ -20,7 +47,10 @@ bool opairshare_awdl_rx_filter_reply(struct wlan_objmgr_psoc *psoc,
+ 	unsigned long flags;
+ 	bool owned, poison = false;
+ 	spin_lock_irqsave(&opairshare_rx_filter_lock, flags);
+-	owned = (passthru_awdl_rx_rearm ? opairshare_rx_filter_used : opairshare_rx_filter_armed) &&
++	/* Once its vdev is deleted, an event for that vdev id belongs to whoever has the id now. */
++	owned = (passthru_awdl_rx_rearm ?
++		 (opairshare_rx_filter_used && !opairshare_rx_filter_vdev_gone) :
++		 opairshare_rx_filter_armed) &&
+ 		psoc == opairshare_rx_filter_psoc && id == opairshare_rx_filter_id;
+ 	if (owned && opairshare_rx_filter_pending &&
+ 	    (!passthru_awdl_rx_rearm || (!opairshare_rx_filter_fault &&
+@@ -90,12 +120,13 @@ static int opairshare_rx_filter_state_get(char *out, const struct kernel_param *
+ 	(void)kp;
+ 	spin_lock_irqsave(&opairshare_rx_filter_lock, flags);
+ 	n = scnprintf(out, 256,
+-		"used=%u armed=%u pending=%u active=%u fault=%u clear_submitted=%u vdev=%u freq=%u reply=%d error=%d delete_ack=%u generation=%u\n",
++		"used=%u armed=%u pending=%u active=%u fault=%u clear_submitted=%u vdev=%u freq=%u reply=%d error=%d delete_ack=%u generation=%u vdev_gone=%u\n",
+ 		opairshare_rx_filter_used, opairshare_rx_filter_armed, opairshare_rx_filter_pending,
+ 		opairshare_rx_filter_active, opairshare_rx_filter_fault,
+ 		opairshare_rx_filter_clear_submitted, opairshare_rx_filter_id,
+ 		opairshare_rx_filter_freq, opairshare_rx_filter_reply_status, opairshare_rx_filter_error,
+-		opairshare_rx_filter_delete_acked, opairshare_rx_filter_generation);
++		opairshare_rx_filter_delete_acked, opairshare_rx_filter_generation,
++		opairshare_rx_filter_vdev_gone);
+ 	spin_unlock_irqrestore(&opairshare_rx_filter_lock, flags);
+ 	return n;
+ }
+@@ -135,8 +166,29 @@ static int opairshare_rx_filter_set(const char *value, const struct kernel_param
+ 		goto unlock;
+ 	}
+ 	if (opairshare_rx_filter_used) {
+-		rc = -EALREADY;
+-		goto unlock;
++		/* A mark left by an earlier session: retire it now if its vdev is gone (the
++		 * teardown that deleted it may have run before the bridge was idle, or a failed
++		 * start never reached the retire). Otherwise it stays: the firmware may still
++		 * hold that filter, and this start is refused. */
++		bool gone, fault;
++		u8 old_id;
++
++		spin_lock_irqsave(&opairshare_rx_filter_lock, flags);
++		gone = opairshare_rx_filter_vdev_gone && !opairshare_rx_filter_armed &&
++		       !opairshare_rx_filter_pending;
++		fault = opairshare_rx_filter_fault;
++		old_id = opairshare_rx_filter_id;
++		if (gone)
++			opairshare_rx_filter_session_reset_locked();
++		spin_unlock_irqrestore(&opairshare_rx_filter_lock, flags);
++		if (!gone) {
++			pr_info("OPAIRSHARERXSESSION: start refused: vdev=%u of an earlier session not confirmed deleted fault=%u (quarantined until the firmware deletes it or restarts)\n",
++				old_id, fault);
++			rc = -EALREADY;
++			goto unlock;
++		}
++		pr_info("OPAIRSHARERXSESSION: retired at start: old vdev=%u was deleted fault=%u generation=%u\n",
++			old_id, fault, opairshare_rx_filter_generation);
+ 	}
+ 	wma = cds_get_context(QDF_MODULE_ID_WMA);
+ 	if (!passthru_mgmt_bridge || !opairshare_bridge_wq || !wma ||
+@@ -164,6 +216,13 @@ static int opairshare_rx_filter_set(const char *value, const struct kernel_param
+ 	qdf_mem_copy(param.mac, wlan_vdev_mlme_get_macaddr(vdev), 6);
+ 	param.set = true;
+ 	spin_lock_irqsave(&opairshare_rx_filter_lock, flags);
++	/* A new session: nothing of an earlier one may carry over. */
++	opairshare_rx_filter_fault = false;
++	opairshare_rx_filter_error = 0;
++	opairshare_rx_filter_clear_submitted = false;
++	opairshare_rx_filter_delete_acked = false;
++	opairshare_rx_filter_vdev_gone = false;
++	opairshare_rx_filter_reply_status = -1;
+ 	opairshare_rx_filter_used = opairshare_rx_filter_armed = opairshare_rx_filter_pending = true;
+ 	opairshare_rx_filter_psoc = wma->psoc;
+ 	opairshare_rx_filter_id = id;
+@@ -234,9 +293,14 @@ void opairshare_pas_rx_vdev_event(struct wlan_objmgr_psoc *psoc, u8 id,
+ 	if (!passthru_awdl_rx_rearm)
+ 		return;
+ 	spin_lock_irqsave(&opairshare_rx_filter_lock, flags);
+-	owned = opairshare_rx_filter_used && psoc == opairshare_rx_filter_psoc &&
+-		id == opairshare_rx_filter_id;
++	/* After the real delete the id may already belong to a new vdev: not ours any more. */
++	owned = opairshare_rx_filter_used && !opairshare_rx_filter_vdev_gone &&
++		psoc == opairshare_rx_filter_psoc && id == opairshare_rx_filter_id;
+ 	if (owned) {
++		/* Only the firmware's own delete response gets here with deleted=true; a response
++		 * timeout comes with deleted=false and leaves the session quarantined. */
++		if (deleted)
++			opairshare_rx_filter_vdev_gone = true;
+ 		if (deleted && opairshare_rx_filter_clear_submitted &&
+ 		    !opairshare_rx_filter_armed && !opairshare_rx_filter_pending &&
+ 		    !opairshare_rx_filter_active && !opairshare_rx_filter_fault &&
+@@ -261,14 +325,21 @@ void opairshare_pas_rx_vdev_event(struct wlan_objmgr_psoc *psoc, u8 id,
+ 		pr_info("OPAIRSHARERXSESSION: vdev=%u real_delete=%u poison=%u\n", id, deleted, poison);
+ }
+ 
+-/* Normal deinit only, after actual adapter destruction and OSIF cleanup.
+- * Native API sends one response per set and none for clear. Never retry an
+- * uncertain set, accept a timeout-synthesized delete, or reset on init failure.
+- */
++/* After the adapter is destroyed: the end of a normal deinit, and the end of a failed init
++ * whose adapter (and vdev) was torn down (fixes/0005). The mark is retired when the firmware
++ * really deleted the vdev that held the filter (vdev_gone, set only by the WMI delete
++ * response) and no set or clear is outstanding -- whatever faults the session had: the
++ * filter went with its vdev. It is never retired on a timeout-synthesized delete, a vdev
++ * the firmware may still have, or an outstanding set; then the session stays quarantined
++ * (fault set, every start refused with -EALREADY) until a later real delete, a firmware
++ * restart (opairshare_pas_rx_session_forget) or a reload. A mark of an older session on
++ * another vdev is left as it is. `delete_ack` still tells a clean session from one that had
++ * faults; it no longer decides the retire. */
+ int opairshare_pas_rx_session_retire(u8 id)
+ {
+ 	unsigned long flags;
+-	bool drained;
++	bool drained, clean = false, retired = false;
++	u8 old_id;
+ 	int rc = 0;
+ 	if (!passthru_awdl_rx_rearm)
+ 		return 0;
+@@ -280,31 +351,55 @@ int opairshare_pas_rx_session_retire(u8 id)
+ 		!atomic64_read(&opairshare_bridge_pending);
+ 	spin_unlock_irqrestore(&opairshare_bridge_lock, flags);
+ 	spin_lock_irqsave(&opairshare_rx_filter_lock, flags);
++	old_id = opairshare_rx_filter_id;
+ 	if (opairshare_rx_filter_used) {
+-		if (id != opairshare_rx_filter_id || !drained || !opairshare_rx_filter_delete_acked ||
+-		    !opairshare_rx_filter_clear_submitted || opairshare_rx_filter_armed ||
+-		    opairshare_rx_filter_pending || opairshare_rx_filter_active ||
+-		    opairshare_rx_filter_fault || opairshare_rx_filter_error ||
+-		    opairshare_rx_filter_reply_status != 1) {
++		clean = drained && opairshare_rx_filter_delete_acked &&
++			opairshare_rx_filter_clear_submitted && !opairshare_rx_filter_active &&
++			!opairshare_rx_filter_fault && !opairshare_rx_filter_error &&
++			opairshare_rx_filter_reply_status == 1;
++		if (opairshare_rx_filter_vdev_gone && !opairshare_rx_filter_armed &&
++		    !opairshare_rx_filter_pending) {
++			opairshare_rx_filter_session_reset_locked();
++			retired = true;
++		} else if (id == opairshare_rx_filter_id) {
+ 			rc = -EIO;
+ 			opairshare_rx_filter_fault = true;
+ 			opairshare_rx_filter_error = rc;
+ 		} else {
+-			opairshare_rx_filter_used = false;
+-			opairshare_rx_filter_clear_submitted = false;
+-			opairshare_rx_filter_delete_acked = false;
+-			opairshare_rx_filter_id = WLAN_INVALID_VDEV_ID;
+-			opairshare_rx_filter_freq = 0;
+-			opairshare_rx_filter_psoc = NULL;
+-			opairshare_rx_filter_reply_status = -1;
+-			qdf_mem_zero(opairshare_rx_filter_mac, sizeof(opairshare_rx_filter_mac));
+-			opairshare_rx_filter_generation++;
++			rc = -EALREADY;
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&opairshare_rx_filter_lock, flags);
+ 	mutex_unlock(&opairshare_bridge_lifecycle);
+-	pr_info("OPAIRSHARERXSESSION: retire vdev=%u rc=%d generation=%u used=%u\n",
+-		id, rc, opairshare_rx_filter_generation, opairshare_rx_filter_used);
++	pr_info("OPAIRSHARERXSESSION: retire vdev=%u rc=%d generation=%u used=%u retired=%u clean=%u session_vdev=%u drained=%u gone=%u\n",
++		id, rc, opairshare_rx_filter_generation, opairshare_rx_filter_used, retired, clean,
++		old_id, drained, opairshare_rx_filter_vdev_gone);
+ 	return rc;
+ }
+ 
++/* The firmware that held any filter is gone: the SSR force cleanup (and the unload) in
++ * wlan_hdd_wondertap_unregister_ops(). opairshare_pas_mgmt_abandon() already drops
++ * armed/active/pending there but kept "used", so after a firmware restart in place (SM8850
++ * recovers without a reload) every later start failed with -EALREADY. Takes the lifecycle
++ * mutex: a set still waiting for its reply finishes first. */
++void opairshare_pas_rx_session_forget(void)
++{
++	unsigned long flags;
++	bool was;
++	u8 old_id;
++
++	if (!passthru_awdl_rx_rearm)
++		return;
++	mutex_lock(&opairshare_bridge_lifecycle);
++	spin_lock_irqsave(&opairshare_rx_filter_lock, flags);
++	was = opairshare_rx_filter_used;
++	old_id = opairshare_rx_filter_id;
++	if (was)
++		opairshare_rx_filter_session_reset_locked();
++	spin_unlock_irqrestore(&opairshare_rx_filter_lock, flags);
++	mutex_unlock(&opairshare_bridge_lifecycle);
++	if (was)
++		pr_info("OPAIRSHARERXSESSION: forgotten (firmware gone) vdev=%u generation=%u\n",
++			old_id, opairshare_rx_filter_generation);
++}
++
+-- 
+2.56.0
+

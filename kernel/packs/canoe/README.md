@@ -18,8 +18,8 @@
 
 | 文件 | APK 内文件名 | 原始字节 sha256 | 说明 |
 | --- | --- | --- | --- |
-| `qca_cld3_peach_v2.ko.gz` | `qca_cld3_peach_v2.canoe.ko` | `384c3b849a195d599d3629cbc44c6f66f06f3eda144110868fbabeb4c49cca62` | qcacld `5.2.1.144V` + `source/0001`，`llvm-strip --strip-debug` |
-| `wonder.ko.gz` | `wonder.canoe.ko` | `e1251e2a0026a3cb6618aa18dd5e889dc280ec959e85b9b1dfd382b9feb78333` | 原厂 Google Wonder + `source/0002` |
+| `qca_cld3_peach_v2.ko.gz` | `qca_cld3_peach_v2.canoe.ko` | `bf148caf99c5f819aae006d4a8fd033ebedb6d7fb604e59809a71042d21b7936` | qcacld `5.2.1.144V` + `source/0001` + `source/fixes-*` 的 qca 部分，`llvm-strip --strip-debug` |
+| `wonder.ko.gz` | `wonder.canoe.ko` | `bcbb0d6822bfd03c53a0731046540273b5580ebde27e1454f75d1a4bc0179d55` | 原厂 Google Wonder + `source/0002` + `fixes-0006`、`fixes-0009` |
 
 gz 字节已登记在 `kernel/PAYLOAD.sha256`。
 
@@ -80,6 +80,20 @@ gz 字节已登记在 `kernel/PAYLOAD.sha256`。
   - 无 DT provider 路径。
 
   此外，若 DT 里已有 `google,wonder-drv-v1` 节点，`wonder_init()` 不再自建 `wonder` 平台设备，否则两个 master 会争同一个 provider。
+- **`source/fixes-0001` ～ `fixes-0010`**：所有包通用的修复，在 `0001`、`0002` 之后按编号打：
+
+- `fixes-0001`：桥接排空超时时也摘掉辅助接收路由（否则删除接口时 `BUG_ON`，15T 2026-12-16 的崩溃）；
+- `fixes-0002`～`0004`：停不下来的停止变成可重试的保留状态（`opairshare_teardown_state` / `opairshare_teardown_retry` / `opairshare_wondertap_retained`），保留期间拒绝 init、打开和删除，拒绝放在 vdev sync 被动之前；
+- `fixes-0005`：持有 RX 过滤的 vdev 确认删掉之后，过滤标记随之作废（GlitchTip 9288148：一次没收尾的会话之后每次唤醒都 `EALREADY`）；`OPAIRSHAREINIT: ... stage=<阶段> rc=<rc>` 写明 init 失败在哪一步；
+- `fixes-0006`（wonder）：原厂 mac80211 没有编进任何速率控制算法时（16.0.5.701 等 35 个存档构建），注册回退到 `HAS_RATE_CONTROL`，不再 `Failed to select rate control algorithm`（GlitchTip 9275269）；新参数 `rate_control`；
+- `fixes-0007`：当前国家已经允许 AWDL 信道时，tap 的开始和停止不再改手机的国家；6 GHz 从 5935 MHz 算起；
+- `fixes-0008`：从上游取来的停止加固（SSR 清理取消定时器、辅助监听的 `NETDEV_UNREGISTER` 通知）和 `dp_rx_err.c` 的 SG MPDU peer id 修正；
+- `fixes-0009`（wonder）：`NETDEV_DOWN` 时 vdev 为空不再解引用；
+- `fixes-0010`：init 失败、它自己的清理也失败时，按失败的停止保留（`reason=init_cleanup`），重试补完那次清理。
+
+逐条的原因、读源码的依据和模型测试见 [`kernel/packs/fixes/README.md`](../fixes/README.md)。**没有实机验证**（2026-12-20）：编译 0 警告，qca 与 wonder 的导入（名字与 CRC）与上一版逐个相同，qca 多了 3 个参数（131 → 134），没有测试钩子；`tools/check-stock-builds.py` 对 130 个存档构建的选择与判定不变。
+
+  在 `d447f713` 上按 `0001`、`0002`、`fixes-0001`～`0010` 的顺序 `patch -p1`（零偏移、零 fuzz），改动的 60 个文件与构建用的树（`a857198c`）逐字节相同。下面「实机记录」各节是之前的驱动（`384c3b84` 及更早）。
 
 ## provider（16.0.5.701 及更早的系统）
 
@@ -103,6 +117,7 @@ ln -s ../soc-repo/kleaf-scripts/msm_kernel_extensions.bzl kernel_platform/build/
 patch -p1 < <OPAirDrop>/kernel/packs/canoe/source/0001-opairdrop-passthru-sm8850.patch
 patch -p1 < <OPAirDrop>/kernel/packs/canoe/source/0002-wonder-opairdrop-sm8850.patch
 patch -p1 < <OPAirDrop>/kernel/packs/canoe/source/0003-opairshare-provider-ddk.patch
+for p in <OPAirDrop>/kernel/packs/canoe/source/fixes-*.patch; do patch -p1 < "$p"; done
 
 cd kernel_platform
 ./tools/bazel --host_jvm_args=-Xmx6g run --jobs=12 --local_resources=memory=20000 --ignore_missing_projects \

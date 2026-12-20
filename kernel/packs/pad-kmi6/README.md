@@ -33,8 +33,8 @@
 
 | 包 | 文件 | 原始字节 sha256（strip 后、gzip 前） | 说明 |
 | --- | --- | --- | --- |
-| `pad-kmi6` | `qca_cld3_peach_v2.ko.gz` | `cb15e1a897fd705dfdab1063f35e5ffd2898898dcf3567c80cdc858a90ebf55d` | 平板的 qcacld + `source` 的 `0001`、`0002` |
-| `pad-kmi6` | `wonder.ko.gz` | `7ff6ae3eebef9eb31acc0e115b181f46bb8d3d49fdfa4bbe45185299bbfc2143` | 15T 的 Google Wonder + `0005` |
+| `pad-kmi6` | `qca_cld3_peach_v2.ko.gz` | `282e733b04a898b1c5342898998730ca945bbf92ee5e36bfef8fec28acc0fbed` | 平板的 qcacld + `source` 的 `0001`、`0002` + `fixes-*` 的 qca 部分 |
+| `pad-kmi6` | `wonder.ko.gz` | `cdcbd0a50a14e13041f7a46e20c65cbeb085f47e0e93a4ef4545811134d37e02` | 15T 的 Google Wonder + `0005` + `fixes-0006`、`fixes-0009` |
 | `pad-kmi6` | `opairshare_wonder_provider.ko.gz` | `aad4cd07e10c56d94ccb7a65b78d57fab3ce69c86ff93d2b45f0ce0d95982004` | 与 `canoe` 的 provider 同一份源码 |
 
 gz 字节已登记在 `kernel/PAYLOAD.sha256`。vermagic 为 `6.12.58-android16-6-o-gf2684f691d2d-4k SMP preempt mod_unload modversions aarch64`。
@@ -68,7 +68,7 @@ wlan：qcacld `36dcb08935`、cmn `92c4c04ab3`。它就是 Find N6 的 wlan 再�
 - `0001`、`0002`、`0003`、`0005`、`0006`：用 `n6-kmi5/source/` 的同名文件，在平板源码上零偏移、零 fuzz；
 - **`source/0004-wonder-from-16.0.8.300-pad.patch`**：删掉平板自带 wonder 的 `BUILD.bazel` 与 `oplus_local_modules.bzl`，把 `debugfs.c`、`main.c` 换成 15T 的版本（`wonder` 目录整体等于 `bd5f07cb`），并在 `oplus_local_modules.bzl` 里照 Find X9 Ultra 注册 wonder。
 
-按顺序打完这六个补丁，结果与构建用的树逐字节相同（在干净的 `9c00d760` 上验证过）。
+按顺序打完这六个补丁，结果与构建用的树逐字节相同（在干净的 `9c00d760` 上验证过）。之后再打 `n6-kmi5/source/fixes-0001`～`0010`（所有包通用的修复，见 [`canoe`](../canoe/README.md#源码)），同样零偏移、零 fuzz，改动的 10 个文件与构建用的树逐字节相同。provider 没有变。
 
 ## 构建
 
@@ -78,7 +78,7 @@ wlan：qcacld `36dcb08935`、cmn `92c4c04ab3`。它就是 Find N6 的 wlan 再�
 N=<OPAirDrop>/kernel/packs/n6-kmi5/source
 for p in $N/0001-*.patch $N/0002-*.patch $N/0003-*.patch \
          <OPAirDrop>/kernel/packs/pad-kmi6/source/0004-wonder-from-16.0.8.300-pad.patch \
-         $N/0005-*.patch $N/0006-*.patch; do patch -p1 < "$p"; done
+         $N/0005-*.patch $N/0006-*.patch $N/fixes-*.patch; do patch -p1 < "$p"; done
 # bazel / strip / gzip 同 n6-kmi5
 ```
 

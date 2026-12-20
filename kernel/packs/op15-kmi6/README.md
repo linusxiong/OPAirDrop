@@ -32,6 +32,14 @@
 
   另外，`pld_pcie_get_tsf_gpio()` 在 `DRIVER_PASSTHRU_MODE` 下不再调用 `cnss_get_wlan_tsf_gpio()`：ColorOS 17 与 15T 的 cnss2 都不再导出它，导入它会让模块以 `Unknown symbol` 被拒。拿不到引脚时，TSF GPIO 同步自己关掉（`wlan_hdd_tsf_plus_init` 打一行日志就放弃），AWDL 用不到它。
 - **`source/0002-wonder-opairdrop-op15.patch`**：与 canoe 的 `0002` 内容相同。一加 15（16.0.7.201 起）与 15T 的原厂 Wonder 源码逐字节一致。
+- **`source/fixes-0001` ～ `fixes-0010`**：所有包通用的修复，与 [`canoe`](../canoe/README.md#源码) 的同名文件逐字节相同，两个包都在 `0001`、`0002` 之后按编号打。在两棵树（`102eb4a`、`4c03af1` + 本包补丁）上都零偏移、零 fuzz，改动的 10 个文件与各自构建用的树逐字节相同。
+
+| 包 | qca 原始字节 sha256（strip 后、gzip 前） | wonder 原始字节 sha256 |
+| --- | --- | --- |
+| `op15-kmi5` | `109d8d70fab8f53fa96d31b53f324187b12384ab4d4e1ced628d280907fa1e94` | `ad3c23509a9fcb76a83ad141f3360f66804498a6b7cb31d1dab720d72a7cf975` |
+| `op15-kmi6` | `462ddf055a903d07ca646036e513ec1bff976b151e36aaab4b3375f960b671f6` | `975eb66117c0be84473956b1feeddf5cb8640f61483df9122ef93a546f1446c2` |
+
+  gz 字节已登记在 `kernel/PAYLOAD.sha256`。qca 是 137C + `0001` + `fixes-*` 的 qca 部分，wonder 是原厂 Wonder + `0002` + `fixes-0006`、`fixes-0009`。
 
 ## 构建
 
@@ -46,6 +54,7 @@ git -C kernel_platform/soc-repo fetch --depth=1 origin fc30e54174d254ff7f33622a9
 git fetch --depth=1 origin 102eb4ac5748c129df89e0226e9089f9534e4b38 && git checkout 102eb4ac
 patch -p1 < <OPAirDrop>/kernel/packs/op15-kmi6/source/0001-opairdrop-passthru-op15.patch
 patch -p1 < <OPAirDrop>/kernel/packs/op15-kmi6/source/0002-wonder-opairdrop-op15.patch
+for p in <OPAirDrop>/kernel/packs/op15-kmi6/source/fixes-*.patch; do patch -p1 < "$p"; done
 # 之后的 bazel / strip / gzip 与 canoe 相同
 ```
 
