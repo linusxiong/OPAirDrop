@@ -1854,10 +1854,57 @@ stack_kept_running() {
     boot_receipt 0
 }
 
-# For the entry points: 0 (refuse) when a stop failed earlier in this boot.
+# For the entry points: 0 (refuse) when a stop failed earlier in this boot and the driver does
+# not say it has finished it since (stop_failure_lifted). The refusal quotes what the driver says
+# now, when it can say anything, next to what the mark recorded then.
 stop_failure_refuses() {
     stop_failed_this_boot || return 1
-    say "DRIVER_STOP_FAILED_EARLIER $1 refused: the driver could not stop its link earlier in this boot ($(stop_failure_why)); restart the phone"
+    stop_failure_lifted && return 1
+    _sr_live=$(stop_state_live) || _sr_live=
+    say "DRIVER_STOP_FAILED_EARLIER $1 refused: the driver could not stop its link earlier in this boot ($(stop_failure_why))${_sr_live:+; the driver says now: $_sr_live}; restart the phone"
+    return 0
+}
+
+# What the loaded driver says about a stop it kept, on a driver that has the parameters
+# (kernel/packs/fixes): its retained count, and its teardown state's first line when it has that
+# too. 1, and nothing, without them.
+stop_state_live() {
+    _sl_r=$(qca_param "$STOP_RETAINED_PARAM")
+    [ -n "$_sl_r" ] || return 1
+    _sl_t=$(qca_param opairshare_teardown_state | head -n 1 | cut -c1-160)
+    printf '%s=%s%s' "$STOP_RETAINED_PARAM" "$_sl_r" "${_sl_t:+, $_sl_t}"
+}
+
+# 0 when the driver says the stop is finished: nothing retained, and its teardown state -- when
+# it has that parameter -- `state=ok`.
+stop_finished_live() {
+    case "$(qca_param "$STOP_RETAINED_PARAM")" in
+        0|N|n) ;;
+        *) return 1 ;;
+    esac
+    [ -e "$SYS_MODULE/qca_cld3_peach_v2/parameters/opairshare_teardown_state" ] || return 0
+    case " $(qca_param opairshare_teardown_state | head -n 1) " in
+        *' state=ok '*) return 0 ;;
+    esac
+    return 1
+}
+
+# A stop marked failed earlier in this boot that the driver has finished since -- its retry,
+# written by anyone (a person's `echo 1 > opairshare_teardown_retry`, another run). Only a driver
+# that says so through its own parameters lifts the mark; with an older one it stands until the
+# restart, as before. Nothing is retried here: after the mark only a person's stop asks the driver
+# to retry (recover_failed_stop) -- each try reruns its stop under RTNL, and the page already
+# offers that. On 0 the mark is gone from every state directory and the receipt says what is there
+# now, so the app stops treating the boot as one that needs a restart.
+stop_failure_lifted() {
+    stop_finished_live || return 1
+    for _sm in $(stop_marker_dirs); do
+        rm -f "$_sm/driver-stop-failed" "$_sm/driver-stop-why"
+    done
+    say "DRIVER_STOP_RECOVERED the driver reports the stop finished ($(stop_state_live)); the boot is no longer marked"
+    DAEMON_PID=$(ctl_daemon 2>/dev/null) || DAEMON_PID=
+    DAEMON_TUN=$(tun_dev >/dev/null 2>&1 && echo up || echo absent)
+    boot_receipt 0
     return 0
 }
 

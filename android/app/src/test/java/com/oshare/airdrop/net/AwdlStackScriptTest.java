@@ -1359,11 +1359,108 @@ public class AwdlStackScriptTest {
             String out = sh(env + entry + "; echo \"rc=$?\"");
             assertTrue(entry + ": " + out, out.endsWith("rc=26"));
             assertTrue(entry + ": " + out, out.contains("DRIVER_STOP_FAILED_EARLIER"));
+            // A driver without the retained/teardown parameters cannot say it finished: the mark
+            // stands until the restart, as it always did.
+            assertFalse(entry + ": " + out, out.contains("DRIVER_STOP_RECOVERED") || out.contains("the driver says now"));
         }
+        assertTrue(new File(state, "driver-stop-failed").exists());
         assertEquals("", netLog());
         // A restart is a new boot: the marker of the last one refuses nothing.
         write(new File(root, "boot_id"), "boot-1\n", false);
         assertTrue(sh(env + "stop_failure_refuses x; echo \"rc=$?\"").endsWith("rc=1"));
+    }
+
+    /**
+     * A boot marked after a failed stop on a fixed driver ({@code (retry possible)}), as on the phone:
+     * the receipt and both mark files, the driver's retained count and teardown state as given, and
+     * the tap and its monitor in place or (gone) removed. Returns the stubs for what lies outside
+     * the stop's bookkeeping.
+     */
+    private String markedFixedDriver(String retained, String teardownState, boolean gone) throws Exception {
+        String env = liveLink(false, "", 0, 0);
+        if (gone) {
+            for (String i : new String[] {"wonder0", "opairsharerx0"}) {
+                new File(root, "net/" + i + "/flags").delete();
+                new File(root, "net/" + i).delete();
+            }
+        }
+        retryableDriver(retained);
+        write(new File(root, "sysmodule/qca_cld3_peach_v2/parameters/opairshare_teardown_state"), teardownState + "\n", false);
+        File state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "driver-stop-failed"), "boot-0\n", false);
+        write(new File(state, "driver-stop-why"), "the driver's stop failed: opairshare_wondertap_retained=1 (retry possible)\n", false);
+        write(new File(root, "app/stack-state"), "stack failed boot=boot rc=26 stage=driver-stop detail=the driver's stop"
+                + " failed: opairshare_wondertap_retained=1 (retry possible)\n", false);
+        return env + "start_guard() { :; }; stop_guard() { :; }; freezer_off() { :; }; find_wonder_phy() { echo wonder; };"
+                + " ctl_daemon() { return 1; }; stop_daemon() { :; }; link_up() { mkdir -p \"$PCI/wonder0\"; return 0; };"
+                + " start_daemon() { DAEMON_PID=4242; DAEMON_TUN=up; }; ensure_tun_route() { :; }; listening() { return 1; };"
+                + " app_uid() { :; }; ";
+    }
+
+    private static final String[][] MARK_ENTRIES = {
+            {"cmd_sleep", "STACK_SLEEPING"},
+            {"cmd_sleep_iface", "STACK_SLEEPING_IFACE"},
+            {"cmd_wake wake Air", "STACK_AWAKE"},
+            {"cmd_wake_iface", "STACK_WAKE_IFACE ok"},
+            {"cmd_boot boot Air", "BOOT_RESULT stack up"}};
+
+    /**
+     * The driver finished its retained stop outside the script (its retry written by hand, the tap
+     * and the monitor gone, `state=ok`): the next sleep, wake or boot reads the driver, lifts the
+     * mark in one line, replaces the failed stop's receipt and carries on -- nothing retried. The
+     * app follows: the receipt no longer asks for a restart, and the wakes it held off may go on.
+     */
+    @Test
+    public void aStopTheDriverFinishedSinceLiftsTheMarkAndTheEntryCarriesOn() throws Exception {
+        for (String[] e : MARK_ENTRIES) {
+            String env = markedFixedDriver("0", "state=ok reason=none failures=1 last_rc=0 pending=0", true);
+            String out = sh(env + e[0] + "; echo \"rc=$?\"");
+            assertTrue(e[0] + ": " + out, out.endsWith("rc=0") && out.contains(e[1]));
+            assertTrue(out, out.contains("DRIVER_STOP_RECOVERED the driver reports the stop finished"
+                    + " (opairshare_wondertap_retained=0, state=ok reason=none"));
+            assertEquals(out, 1, out.split("DRIVER_STOP_RECOVERED", -1).length - 1);
+            assertFalse(out, out.contains("DRIVER_STOP_FAILED_EARLIER") || out.contains("STOP_RETRY"));
+            assertFalse(new File(base, "state/driver-stop-failed").exists() || new File(base, "state/driver-stop-why").exists());
+            String receipt = read(new File(root, "app/stack-state")).trim();
+            com.oshare.airdrop.StackState.State st = com.oshare.airdrop.StackState.parse(receipt, "boot");
+            assertTrue(receipt, st.present() && !st.failed() && !st.driverStopFailed());
+            WakeRun run = new WakeRun();
+            run.onFailure(null, DriverSetup.DRIVER_STOP_RC, 0L, false, true, false);
+            run.followReceipt(st.driverStopFailed());
+            assertTrue(e[0], run.wakeAllowed(1L));
+            assertFalse(netLog(), netLog().contains("retry "));
+            tearDown();
+            setUp();
+        }
+    }
+
+    /**
+     * Still retained: refused as before -- no retry from an automatic entry, the mark and its
+     * receipt kept -- but the refusal says what the driver says now, not only what the mark
+     * recorded. A teardown state that is not ok keeps it too, whatever the count reads.
+     */
+    @Test
+    public void aStopStillRetainedIsRefusedWithWhatTheDriverSaysNow() throws Exception {
+        String[][] drivers = {
+                {"2", "state=retained reason=stop_drain failures=2 last_rc=-110 pending=3"},
+                {"0", "state=retained reason=init_cleanup failures=1 last_rc=-16 pending=0"}};
+        for (String[] d : drivers) {
+            for (String[] e : MARK_ENTRIES) {
+                String env = markedFixedDriver(d[0], d[1], false);
+                String out = sh(env + retryWrite(true) + e[0] + "; echo \"rc=$?\"");
+                assertTrue(e[0] + ": " + out, out.endsWith("rc=26"));
+                assertTrue(out, out.contains("DRIVER_STOP_FAILED_EARLIER") && out.contains("(the driver's stop failed:"
+                        + " opairshare_wondertap_retained=1 (retry possible)); the driver says now: opairshare_wondertap_retained="
+                        + d[0] + ", " + d[1] + "; restart the phone"));
+                assertFalse(out, out.contains("DRIVER_STOP_RECOVERED") || out.contains("STOP_RETRY") || out.contains(e[1]));
+                assertTrue(new File(base, "state/driver-stop-failed").exists());
+                assertTrue(read(new File(root, "app/stack-state")).contains(" rc=26 stage=driver-stop "));
+                assertEquals("", netLog());
+                tearDown();
+                setUp();
+            }
+        }
     }
 
     /** Every delete of the link and every unload of our modules sits behind the check. */

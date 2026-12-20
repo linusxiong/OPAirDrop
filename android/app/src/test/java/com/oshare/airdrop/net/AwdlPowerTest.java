@@ -19,6 +19,13 @@ public class AwdlPowerTest {
         org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("driver-swap", 18, ""));
         // A driver that could not stop: every script command refuses until a restart.
         org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("driver-stop", 26, ""));
+        // Unless it can still finish the stop: the script lifts the mark once it says so.
+        org.junit.Assert.assertFalse(AwdlPower.Policy.failedForGood("driver-stop", 26, "", true));
+        org.junit.Assert.assertTrue(com.oshare.airdrop.StackState.parse("stack failed boot=b rc=26 stage=driver-stop"
+                + " detail=the driver's stop failed: opairshare_wondertap_retained=1 (retry possible)", "b")
+                .driverStopRetryPossible());
+        org.junit.Assert.assertFalse(com.oshare.airdrop.StackState.parse("stack failed boot=b rc=26 stage=driver-stop"
+                + " detail=the driver's stop failed: WonderTap stop failed -110", "b").driverStopRetryPossible());
         org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("driver-swap", 12,
                 "unknown symbol cnss_set_vendor_wonder_priv_data in qca_cld3_peach_v2"));
         // The HAL holding the driver, or wonder without a wiphy: may pass on the next try.

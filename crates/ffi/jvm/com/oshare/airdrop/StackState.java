@@ -988,6 +988,15 @@ public final class StackState {
             return !stale && standing == Standing.FAILED && "driver-stop".equals(stage());
         }
 
+        /**
+         * A failed stop on a driver that can still finish it ({@code (retry possible)} in the
+         * detail): its retry -- a person's uninstall, or written by anyone -- lifts the mark, and
+         * the script then writes a receipt that is no longer this one.
+         */
+        public boolean driverStopRetryPossible() {
+            return driverStopFailed() && detail.contains("retry possible");
+        }
+
         /** The one sentence when a stop waited for frames still out and did not try. */
         public static String driverBusySentence() {
             return L10n.tr(

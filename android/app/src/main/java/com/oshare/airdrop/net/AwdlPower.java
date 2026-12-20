@@ -926,7 +926,7 @@ public final class AwdlPower {
             return;
         }
         String stage = state.stage();
-        if (!Policy.failedForGood(stage, state.rc(), state.kernelRefusal())) {
+        if (!Policy.failedForGood(stage, state.rc(), state.kernelRefusal(), state.driverStopRetryPossible())) {
             return;
         }
         String here = autoInstallMark();
@@ -1102,9 +1102,11 @@ public final class AwdlPower {
         if (state != State.SLEEPING && linkUp) {
             return false;
         }
-        if (!driverReadyThisBoot(app)) {
+        StackState.State receipt = StackState.read(app.getFilesDir());
+        if (!driverReady(receipt)) {
             return false;
         }
+        RUN.followReceipt(receipt.driverStopFailed());
         return linkUp || RUN.wakeAllowed(android.os.SystemClock.elapsedRealtime());
     }
 
@@ -1413,8 +1415,20 @@ public final class AwdlPower {
          * 出 wiphy（rc=16，多半是内存碎片）这类可能是偶发的，不算，只按 10 分钟间隔限速。
          */
         static boolean failedForGood(String stage, int rc, String kernelRefusal) {
-            // The driver could not stop its link: the script refuses everything until a restart.
-            if ("preflight".equals(stage) || "driver-stop".equals(stage)) {
+            return failedForGood(stage, rc, kernelRefusal, false);
+        }
+
+        /**
+         * {@code stopRetryPossible}: a failed stop on a driver that can still finish it (the
+         * receipt says "retry possible"). The script lifts that mark as soon as the driver reports
+         * the stop finished -- by its retry, written by anyone -- so a later automatic install may
+         * find the boot free; only a driver that cannot is refused until the restart.
+         */
+        static boolean failedForGood(String stage, int rc, String kernelRefusal, boolean stopRetryPossible) {
+            if ("driver-stop".equals(stage)) {
+                return !stopRetryPossible;
+            }
+            if ("preflight".equals(stage)) {
                 return true;
             }
             if (!"driver-swap".equals(stage)) {
@@ -1654,7 +1668,10 @@ public final class AwdlPower {
 
     /** 本次开机已装过自建驱动才值得 sleep/wake；未装驱动时绝不无端跑 su。 */
     private static boolean driverReadyThisBoot(Context app) {
-        StackState.State state = StackState.read(app.getFilesDir());
+        return driverReady(StackState.read(app.getFilesDir()));
+    }
+
+    private static boolean driverReady(StackState.State state) {
         return state.present() && !state.stale() && !state.failed();
     }
 

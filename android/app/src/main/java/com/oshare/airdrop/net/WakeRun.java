@@ -115,6 +115,17 @@ final class WakeRun {
         return had;
     }
 
+    /**
+     * The receipt as it reads now. A failed stop that the script has since found finished by the
+     * driver (it lifts its mark and writes a receipt that no longer says driver-stop) holds off no
+     * more wakes; the rest of the run is untouched.
+     */
+    void followReceipt(boolean receiptSaysStopFailed) {
+        if (stopFailed && !receiptSaysStopFailed) {
+            stopFailed = false;
+        }
+    }
+
     boolean wakeAllowed(long now) {
         return !stopFailed && AwdlPower.Policy.wakeAllowed(failures, now, retryAt);
     }
