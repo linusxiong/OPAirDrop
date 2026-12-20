@@ -1524,11 +1524,18 @@ public final class AwdlPower {
             // A start the driver refused for the station's links (the script's `coex-refused`:
             // a Wi-Fi multi-link connection with 5 GHz and 6 GHz both active) is the STA's state,
             // which reloading the drivers would not change. Nor is one refused while the station
-            // reconnects right after a firmware restart (`fw-restarted`): the next try works.
+            // reconnects right after the Wi-Fi driver came back -- a firmware restart
+            // (`fw-restarted`) or a reload (`driver-reloaded`, ours included, where a restart of
+            // the stack would only reload again): the next try works.
             return failure != null && failure.equals(previous) && !triedThisRun
-                    && !failure.contains("coex-refused") && !failure.contains("fw-restarted")
+                    && !failure.contains("coex-refused") && !wifiComingBack(failure)
                     && code != DriverSetup.DRIVER_STOP_RC && code != DriverSetup.DRIVER_BUSY_RC
                     && !transferBusy && !stopFailed && !crashGuard;
+        }
+
+        /** A wake refused while Wi-Fi reconnects after a firmware restart or a reload of the driver. */
+        static boolean wifiComingBack(String failure) {
+            return failure != null && (failure.contains("fw-restarted") || failure.contains("driver-reloaded"));
         }
 
         /**
@@ -1538,6 +1545,12 @@ public final class AwdlPower {
          */
         static String pausedTitle(int failures, String failure) {
             String title = "AWDL wake failed " + failures + " times in a row; automatic wake paused";
+            if (failure != null && failure.contains("fw-restarted")) {
+                return title + ": Wi-Fi was reconnecting after a firmware restart";
+            }
+            if (failure != null && failure.contains("driver-reloaded")) {
+                return title + ": Wi-Fi was reconnecting after the driver was reloaded";
+            }
             if (failure == null || !failure.contains("coex-refused")) {
                 return title;
             }

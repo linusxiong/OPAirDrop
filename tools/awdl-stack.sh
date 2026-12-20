@@ -5653,25 +5653,43 @@ attempt_stamp() {
 # -- the RX filter of an earlier session whose vdev the firmware never confirmed deleted. Only a
 # reload of the driver forgets it, so it is the one failure the stack's restart is for, and two
 # wakes refused by it look the same to the app.
-# A firmware restart: the assert, the hang event, the wonder SSR hook, the QMI service going away,
-# the driver's shutdown. The same lines the reports' firmware block gathers (DiagBundle).
-FW_RESTART_RE='cnss: .*Asserted in|Received firmware hang event|\[wonder\]\[ssr\]|QMI WLFW service disconnected|hdd_wlan_shutdown'
+# Why the Wi-Fi driver was just coming back. Two different things print some of the same lines:
+#   a firmware restart -- the lines only it prints, the same anchors as the reports' firmware
+#   section (DiagBundle): the cnss assert, the hang event, hdd_wlan_shutdown (the SSR shutdown,
+#   not the unload), the wonder SSR hook;
+#   a reload of the driver -- ours (a stop, an install, a restart of the stack) or anyone's: the
+#   qca's de-init and load lines, and a QMI disconnect that no firmware restart explains.
+# A firmware restart's own QMI disconnect follows its anchors within FW_FOLLOW_S and is its own.
+FW_RESTART_RE='cnss: .*Asserted in|Received firmware hang event|hdd_wlan_shutdown|\[wonder\]\[ssr\]'
+DRIVER_RELOAD_RE='qca_cld3_peach_v2: (Driver De-initialized|Loading driver)|QMI WLFW service disconnected'
 FW_RECENT_S=${FW_RECENT_S:-90}
+FW_FOLLOW_S=${FW_FOLLOW_S:-60}
 
-# The seconds, said next to a wake failure marked fw-restarted. $1 = the wake's start (uptime_cs),
+# The seconds, said next to a wake failure marked as either. $1 = the wake's start (uptime_cs),
 # $2 = its reason.
 say_fw_before() {
     case "$2" in
-        *fw-restarted*) say "FW_RESTART_BEFORE_WAKE the firmware restarted $(fw_restart_before "$(attempt_stamp "${1:-0}")")s before this wake" ;;
+        *fw-restarted*|*driver-reloaded*)
+            set -- "$(wifi_back_before "$(attempt_stamp "${1:-0}")")"
+            case "$1" in
+                firmware\ *) say "FW_RESTART_BEFORE_WAKE the firmware restarted ${1#firmware }s before this wake" ;;
+                reload\ *) say "DRIVER_RELOAD_BEFORE_WAKE the Wi-Fi driver was reloaded ${1#reload }s before this wake (no firmware restart)" ;;
+            esac
+            ;;
     esac
 }
 
-# Seconds from this boot's last firmware-restart line to the kernel stamp $1 (0 when it came after
-# it, during the attempt), when it is no more than FW_RECENT_S before it; nothing otherwise.
-fw_restart_before() {
-    klog | grep -E "$FW_RESTART_RE" | awk -v t0="${1:-0}" -v win="$FW_RECENT_S" '
+# `firmware <s>` or `reload <s>`: the last time this boot's Wi-Fi driver came back, and why, when
+# it was no more than FW_RECENT_S before the kernel stamp $1 (0 s when it came during the
+# attempt); nothing otherwise.
+wifi_back_before() {
+    klog | grep -E "$FW_RESTART_RE|$DRIVER_RELOAD_RE" \
+        | awk -v t0="${1:-0}" -v win="$FW_RECENT_S" -v follow="$FW_FOLLOW_S" '
         { s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s); t = s + 0 }
-        END { if (t > 0 && t0 - t <= win) printf "%d", (t0 - t < 0 ? 0 : t0 - t) }'
+        /QMI WLFW service disconnected/ { if (kind == "firmware" && t - at <= follow) next; kind = "reload"; at = t; next }
+        /qca_cld3_peach_v2: (Driver De-initialized|Loading driver)/ { kind = "reload"; at = t; next }
+        { kind = "firmware"; at = t }
+        END { if (kind != "" && t0 - at <= win) printf "%s %d", kind, (t0 - at < 0 ? 0 : t0 - at) }'
 }
 
 wake_failure_reason() {
@@ -5687,14 +5705,18 @@ wake_failure_reason() {
         *'OPAIRSHARECOEXTOPO: refused'*)
             _wr_st="${_wr_st:+$_wr_st; }$(coex_refusal_words "$_wr_l")" ;;
     esac
-    # Refused while the station reconnects, right after the firmware restarted: the next try works
-    # (it did every time on the phone), so it is said as that and marked `fw-restarted` -- the app
-    # asks no restart of the stack for it. How long before is said apart (FW_RESTART_BEFORE_WAKE),
-    # not in the reason, so that two of them read the same.
+    # Refused while the station reconnects, right after the Wi-Fi driver came back: the next try
+    # works (it did every time on the phone). Said as which it was -- `fw-restarted` after a
+    # firmware restart, `driver-reloaded` after a reload (our own included: a restart of the stack
+    # there would only reload again) -- and the app asks no restart of the stack for either. How
+    # long before is said apart (FW_RESTART_BEFORE_WAKE / DRIVER_RELOAD_BEFORE_WAKE), not in the
+    # reason, so that two of them read the same.
     case "$_wr_st" in
         *'stage=sta-connection-in-progress '*)
-            _wr_fw=$(fw_restart_before "$(attempt_stamp "${1:-0}")")
-            [ -n "$_wr_fw" ] && _wr_st="$_wr_st; fw-restarted: Wi-Fi restarted, reconnecting"
+            case "$(wifi_back_before "$(attempt_stamp "${1:-0}")")" in
+                firmware\ *) _wr_st="$_wr_st; fw-restarted: Wi-Fi restarted, reconnecting" ;;
+                reload\ *) _wr_st="$_wr_st; driver-reloaded: the Wi-Fi driver was reloaded, reconnecting" ;;
+            esac
             ;;
     esac
     printf '%s%s' "${2:-unknown}" "${_wr_st:+; $_wr_st}"

@@ -182,6 +182,11 @@ public class AwdlPowerTest {
         String fw = "link_up: RTNETLINK answers: Device or resource busy; stage=sta-connection-in-progress rc=-114;"
                 + " fw-restarted: Wi-Fi restarted, reconnecting";
         assertFalse(AwdlPower.Policy.shouldRestart(fw, fw, false, 1, false, false, false));
+        String reloaded = "link_up: RTNETLINK answers: Device or resource busy; stage=sta-connection-in-progress rc=-114;"
+                + " driver-reloaded: the Wi-Fi driver was reloaded, reconnecting";
+        assertFalse(AwdlPower.Policy.shouldRestart(reloaded, reloaded, false, 1, false, false, false));
+        assertEquals("AWDL wake failed 3 times in a row; automatic wake paused: Wi-Fi was reconnecting after a firmware"
+                + " restart", AwdlPower.Policy.pausedTitle(3, fw));
         assertEquals("AWDL wake failed 4 times in a row; automatic wake paused: Wi-Fi multi-link (5 GHz + 6 GHz)"
                 + " conflicts with AirDrop's channel", AwdlPower.Policy.pausedTitle(4, coex));
         assertEquals("AWDL wake failed 4 times in a row; automatic wake paused",

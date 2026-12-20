@@ -2091,6 +2091,54 @@ public class AwdlStackScriptTest {
         assertEquals(WakeRun.Verdict.RESTART, last);
     }
 
+    /**
+     * The same refusal after a reload of the driver -- our own stop and install, as the phone's
+     * kernel printed it (de-init, the QMI disconnect, the load, the QMI connect) -- is no firmware
+     * restart and is not called one: `driver-reloaded`, its own seconds line, and no restart of the
+     * stack for two of them either (a restart there would only reload again). A firmware restart's
+     * own QMI disconnect stays the restart's; a reload a minute after a restart is the reload.
+     */
+    @Test
+    public void aWakeRefusedAfterADriverReloadIsNotCalledAFirmwareRestart() throws Exception {
+        String env = liveLink(false, "", 0, 0)
+                + "find_wonder_phy() { echo wonder; }; stop_daemon() { :; }; ctl_daemon() { return 1; };"
+                + " link_up() { LINK_UP_ERR='RTNETLINK answers: Device or resource busy'; return 1; }; cmd_boot() { echo REBOUND; }; ";
+        String refused = "[39431.200000][T5] OPAIRSHAREINIT: start failed stage=sta-connection-in-progress rc=-114 vdev=2\n";
+        String reload = "[39417.531257] OPAIRSHAREABANDON: vdev=255 pending=0 still_held=0 puts=25\n"
+                + "[39418.234810] qca_cld3_peach_v2: Driver De-initialized\n"
+                + "[39418.381534] msm_pcie_disable: PCIe: Assert the reset of endpoint of RC0.\n"
+                + "[39418.384185] cnss: QMI WLFW service disconnected, state: 0x32fa6000\n"
+                + "[39418.529915] qca_cld3_peach_v2: Loading driver v5.2.1.144V\n"
+                + "[39419.221903] cnss: QMI WLFW service connected, state: 0x46f26011\n";
+        write(new File(root, "dmesg"), reload + refused, false);
+        WakeRun run = new WakeRun();
+        for (int i = 0; i < 2; i++) {
+            String out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+            assertTrue(out, out.endsWith("rc=1") && out.contains("WAKE_FAILED link_up (RTNETLINK answers: Device or resource busy;"
+                    + " stage=sta-connection-in-progress rc=-114; driver-reloaded: the Wi-Fi driver was reloaded, reconnecting)"));
+            assertTrue(out, out.matches("(?s).*DRIVER_RELOAD_BEFORE_WAKE the Wi-Fi driver was reloaded \\d+s before this wake"
+                    + " \\(no firmware restart\\).*"));
+            assertFalse(out, out.contains("fw-restarted") || out.contains("FW_RESTART_BEFORE_WAKE") || out.contains("REBOUND"));
+            String signature = AwdlPower.Policy.wakeFailureSignature(java.util.Arrays.asList(out.split("\n")));
+            assertEquals(WakeRun.Verdict.COUNTED, run.onFailure(signature, 1, i, false, false, false));
+            assertEquals("AWDL wake failed 3 times in a row; automatic wake paused: Wi-Fi was reconnecting after the driver"
+                    + " was reloaded", AwdlPower.Policy.pausedTitle(3, signature));
+        }
+        assertFalse(run.restartTried);
+        assertTrue(read(new File(root, "app/wake-fail-first")).contains("driver-reloaded"));
+        // A firmware restart: its own QMI disconnect (within a minute of its anchors) does not make it a reload.
+        write(new File(root, "dmesg"), "[39410.000000][T1] cnss: fatal: Asserted in wlan_fw.c:1234\n"
+                + "[39410.100000][T1] peach_v2: hdd_wlan_shutdown: Invoking packetdump deregistration API\n"
+                + "[39410.300000][T1] [wonder][ssr] Physical device wlan0 is down. Triggering recovery.\n"
+                + "[39410.400000][T1] cnss: QMI WLFW service disconnected, state: 0x32fa6000\n" + refused, false);
+        String out = sh(env + "wake_failure_reason \"$(uptime_cs)\" x");
+        assertTrue(out, out.endsWith("fw-restarted: Wi-Fi restarted, reconnecting"));
+        // A restart, then a reload a minute later: the reload is what the wake met.
+        write(new File(root, "dmesg"), "[39350.000000][T1] cnss: fatal: Asserted in wlan_fw.c:1234\n" + reload + refused, false);
+        out = sh(env + "wake_failure_reason \"$(uptime_cs)\" x");
+        assertTrue(out, out.endsWith("driver-reloaded: the Wi-Fi driver was reloaded, reconnecting"));
+    }
+
     /** Replaces the fixture's dmesg with one that counts its calls (fake/dmesg-calls). */
     private void countKernelLogReads() throws IOException {
         write(new File(root, "bin/dmesg"), "#!/bin/sh\necho x >> '" + fake + "/dmesg-calls'\ncat '" + root + "/dmesg'\n", true);
