@@ -60,9 +60,13 @@ pub const TRACE_HEAD_CAP: usize = 300;
 
 /// Payload bytes per chunked frame on the way out.
 ///
-/// 64 KiB matches `dvzip::CHUNK` and JNI `READ_CHUNK`, cutting JNI `WriteCallback`
-/// crossings and TLS record overhead by 4x at 60+ MB/s while staying bounded.
-pub const UPLOAD_CHUNK: usize = 64 * 1024;
+/// Chosen so that a whole frame -- `fff8\r\n` (6 B), the payload, `\r\n` (2 B) -- is
+/// exactly 64 KiB: one JNI `WriteCallback` crossing (the sink copies at most 64 KiB per
+/// crossing) and four full 16 KiB TLS records. With 64 KiB of payload the frame was 65,545 B,
+/// so every frame crossed twice and the second write of 9 B became a TLS record of its own:
+/// with `TCP_NODELAY` a tiny segment per 64 KiB, which the link then sends in several copies
+/// because it is short. (Upstream cyan-lamp 4a51f76 aligns the same way at 256 KiB.)
+pub const UPLOAD_CHUNK: usize = 64 * 1024 - 8;
 
 /// Everything that can go wrong reading a request head or body.
 ///
@@ -1092,6 +1096,38 @@ mod tests {
         // Chunked framing declares its own length, so a `Content-Length: 0` here would
         // be a second, contradictory answer to the same question.
         assert!(!text.contains("Content-Length"));
+    }
+
+    /// A full upload frame is one 64 KiB write: four whole 16 KiB TLS records and one JNI
+    /// crossing, with no short write left over.
+    #[test]
+    fn a_full_upload_frame_is_exactly_sixty_four_kibibytes() {
+        let header = format!("{UPLOAD_CHUNK:x}\r\n");
+        assert_eq!(header, "fff8\r\n");
+        assert_eq!(header.len() + UPLOAD_CHUNK + 2, 64 * 1024);
+        assert_eq!((64 * 1024) % (16 * 1024), 0);
+
+        let mut writes: Vec<usize> = Vec::new();
+        struct Recorder<'a>(&'a mut Vec<usize>);
+        impl io::Write for Recorder<'_> {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.push(data.len());
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = Recorder(&mut writes);
+        let mut writer = body::ChunkedWriter::new(&mut sink, UPLOAD_CHUNK);
+        io::Write::write_all(&mut writer, &vec![7u8; UPLOAD_CHUNK * 3 + 100]).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(
+            writes[..3],
+            [64 * 1024; 3],
+            "three whole frames, one write each"
+        );
+        assert_eq!(writes[3], 4 + 100 + 2, "then the partial frame");
     }
 
     #[test]
