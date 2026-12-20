@@ -140,7 +140,7 @@ AWDL_IF=wonder0
 # (AWDL_STACK_LIB=1) may point them at fixtures.
 if [ "${AWDL_STACK_LIB:-}" != 1 ]; then
     PROC_MODULES= PROC_KALLSYMS= STOCK_KO_DIRS= MODCHECK_REF_DIRS= SYS_PCI= BOOT_ID_FILE=
-    SYS_MODULE= BOOT_MODULE_PAYLOAD= SYS_NET= SYS_IEEE80211=
+    SYS_MODULE= BOOT_MODULE_PAYLOAD= SYS_NET= SYS_IEEE80211= DATA_DIR=
 fi
 PROC_MODULES=${PROC_MODULES:-/proc/modules}
 PROC_KALLSYMS=${PROC_KALLSYMS:-/proc/kallsyms}
@@ -151,6 +151,7 @@ BOOT_ID_FILE=${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
 SYS_MODULE=${SYS_MODULE:-/sys/module}
 SYS_NET=${SYS_NET:-/sys/class/net}
 SYS_IEEE80211=${SYS_IEEE80211:-/sys/class/ieee80211}
+DATA_DIR=${DATA_DIR:-/data}
 
 # PHY class for the AWDL data frames.
 #
@@ -669,6 +670,21 @@ BOOT_MODULE_ID=opairdrop_sm8850_boot
 # The boot module's payload: its service.sh runs this script with BASE set to it.
 BOOT_MODULE_PAYLOAD=${BOOT_MODULE_PAYLOAD:-/data/adb/modules/$BOOT_MODULE_ID/payload}
 app_dir() { echo "/data/data/$APP/files"; }
+# Whether the app is installed. Not `/data/data/$APP` alone: before the first unlock after a
+# boot, file-based encryption leaves the credential-encrypted data directories without their
+# names, so the guard the boot module starts read a locked phone as an uninstall and stopped
+# the daemon (upstream 7fa8093). The device-encrypted data and the code directory are there.
+app_data_readable() { [ -d "$DATA_DIR/data/$APP" ]; }
+app_installed() {
+    app_data_readable && return 0
+    [ -d "$DATA_DIR/user_de/0/$APP" ] && return 0
+    # One pattern at a time: `ls -d a b` fails when either is missing, and on Android 11+
+    # the second form (no random parent) never exists.
+    for _ai in "$DATA_DIR"/app/*/"$APP"-* "$DATA_DIR"/app/"$APP"-*; do
+        [ -d "$_ai" ] && return 0
+    done
+    return 1
+}
 app_uid() { stat -c %u "/data/data/$APP" 2>/dev/null; }
 ctl_req() { echo "$(app_dir)/radio-share"; }
 ctl_ack() { echo "$(app_dir)/radio-state"; }
@@ -3546,7 +3562,7 @@ cmd_guard() {
     quiet=
     revive_n=0
     while :; do
-        if [ ! -d "/data/data/$APP" ]; then
+        if ! app_installed; then
             say 'GUARD_EXIT app uninstalled; stopping awdld'
             stop_daemon || true
             break
@@ -3558,6 +3574,12 @@ cmd_guard() {
         if stop_failed_this_boot; then
             say 'GUARD_EXIT the driver could not stop its link; nothing is revived until a restart'
             break
+        fi
+        if ! app_data_readable; then
+            # Installed, its data still locked (before the first unlock): nothing below
+            # can be read yet, and none of it is wrong. Look again shortly.
+            sleep 2
+            continue
         fi
         if [ -e "$STATE/boot-running" ]; then
             _bpid=$(cat "$STATE/boot-running" 2>/dev/null || true)

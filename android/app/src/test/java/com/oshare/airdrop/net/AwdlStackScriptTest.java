@@ -519,6 +519,23 @@ public class AwdlStackScriptTest {
         assertEquals("rc=1", sh(env + "find_wonder_phy; echo \"rc=$?\""));
     }
 
+    /** A locked phone is not an uninstall (upstream 7fa8093). */
+    @Test
+    public void theGuardTellsALockedPhoneFromAnUninstall() throws Exception {
+        String app = "com.oshare.airdrop.sm8850";
+        File data = dir(root, "data");
+        String ask = "app_installed && echo installed || echo gone; app_data_readable && echo readable || echo locked";
+        assertEquals("gone\nlocked", sh(ask));
+        dir(dir(dir(data, "app"), "~~Xy12=="), app + "-Ab3==");
+        assertEquals("installed\nlocked", sh(ask));
+        tearDown();
+        setUp();
+        dir(dir(dir(root, "data"), "user_de/0"), app);
+        assertEquals("installed\nlocked", sh(ask));
+        dir(dir(dir(root, "data"), "data"), app);
+        assertEquals("installed\nreadable", sh(ask));
+    }
+
     // ------------------------------------------------------------------ the driver's stop, before any delete
 
     /** The kernel log before the stop: a failure of an earlier link, then this link's start. */
@@ -1171,6 +1188,7 @@ public class AwdlStackScriptTest {
         // Never the host's own interfaces.
         env.put("SYS_NET", dir(root, "net").getPath());
         env.put("SYS_IEEE80211", dir(root, "ieee80211").getPath());
+        env.put("DATA_DIR", dir(root, "data").getPath());
         env.put("PATH", new File(root, "bin").getPath() + File.pathSeparator + env.get("PATH"));
         env.remove("PACK");
         if (!new File(root, "boot_id").isFile()) {
