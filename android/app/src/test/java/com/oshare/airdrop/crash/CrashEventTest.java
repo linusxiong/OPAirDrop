@@ -258,6 +258,25 @@ public class CrashEventTest {
         assertFalse(Scrub.head("peer aa:bb:cc:dd:ee:ff joined\n", 100).contains("aa:bb:cc:dd:ee:ff"));
     }
 
+    /** Reports never carry a Wi-Fi country code, on any line that talks about one; other lines keep theirs. */
+    @Test
+    public void reportsCarryNoCountryCode() {
+        String raw = "driver| tap_country=US (the driver's own)\n"
+                + "driver| DIAG_COUNTRY country effective=US framework=US driver=US source=ours ours=US six_ghz=24\n"
+                + "[  12.0] hdd: set regulatory cc:JP curr_cc:CN\n"
+                + "[  12.1] wonder:     Country: CN\n"
+                + "country| COUNTRY_PENDING the framework has DE; the driver still says CN\n"
+                + "driver| PACK_SELECTED canoe tier=named OK\n";
+        String out = Scrub.tail(raw, 4096);
+        for (String cc : new String[] {"=US", "cc:JP", "curr_cc:CN", "Country: CN", "has DE", "says CN"}) {
+            assertFalse(cc + " in " + out, out.contains(cc));
+        }
+        assertTrue(out, out.contains("tap_country=<cc>") && out.contains("six_ghz=24"));
+        // A line about something else keeps its two-letter words.
+        assertTrue(out, out.contains("PACK_SELECTED canoe tier=named OK"));
+        assertTrue(Scrub.head(raw, 4096).contains("Country: <cc>"));
+    }
+
     private static CrashEvent.Env env() {
         CrashEvent.Env env = new CrashEvent.Env();
         env.release = "com.oshare.airdrop.sm8850@1.0.6.4-sm8850";

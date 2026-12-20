@@ -129,6 +129,23 @@ public class WifiCountryTest {
         assertNull(WifiCountry.current(WifiCountry.Status.parse("country effective=US"), "4f1c"));
     }
 
+    /** The exported bundle has the codes; an automatic report never does. */
+    @Test
+    public void theReportsCountryLineHasNoCode() {
+        WifiCountry.Status s = st("effective=US framework=US driver=US source=ours ours=US six_ghz=24"
+                + " six_ghz_noir=24 six_ghz_listed=59 awdl_5745=ok step=applied");
+        String report = WifiCountry.diagnosticsLine("US", s, true);
+        assertEquals("set_by_app=yes six_ghz=24/59 (no-IR 24) awdl_5745=ok step=applied", report);
+        assertFalse(report, report.contains("US"));
+        String bundle = WifiCountry.diagnosticsLine("US", s, false);
+        assertTrue(bundle, bundle.startsWith("setting=US effective=US framework=US driver=US source=ours"));
+        assertEquals("set_by_app=no status=none-this-boot", WifiCountry.diagnosticsLine("", null, true));
+        // Following the system, the system on US: still no code in a report.
+        WifiCountry.Status sys = st("effective=US framework=US driver=US source=system ours=- six_ghz=24"
+                + " six_ghz_noir=24 six_ghz_listed=59 awdl_5745=ok step=status");
+        assertFalse(WifiCountry.diagnosticsLine("", sys, true).contains("US"));
+    }
+
     @Test
     public void theWordsSayWhat6GhzReallyIs() {
         assertEquals("Country US (set by this app); 59 6 GHz channels usable",

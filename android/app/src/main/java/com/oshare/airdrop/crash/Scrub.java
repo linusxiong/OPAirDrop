@@ -84,7 +84,31 @@ public final class Scrub {
         if (s.indexOf('=') >= 0 || s.indexOf(':') >= 0) {
             s = NAMED_VALUE.matcher(s).replaceAll("$1$2<redacted>");
         }
-        return s;
+        return countryCodes(s);
+    }
+
+    /** A line that talks about a Wi-Fi country (ours, the framework's, the driver's, the tap's). */
+    private static final java.util.regex.Pattern COUNTRY_LINE = java.util.regex.Pattern.compile(
+            "(?i)country|regulatory|curr_cc|tap_country|OPAIRSHARECOUNTRY|force-country-code");
+    private static final java.util.regex.Pattern TWO_LETTERS = java.util.regex.Pattern.compile("\\b[A-Z]{2}\\b");
+
+    /**
+     * Wi-Fi country codes out of automatic reports: they say where the phone is. Every two-letter
+     * upper-case word on a line about a country becomes {@code <cc>} (the user-exported bundle keeps
+     * them; it uses DiagSanitizer alone). Package-private for the test.
+     */
+    static String countryCodes(String s) {
+        if (!COUNTRY_LINE.matcher(s).find()) {
+            return s;
+        }
+        StringBuilder out = new StringBuilder(s.length());
+        for (String line : s.split("\n", -1)) {
+            if (out.length() > 0) {
+                out.append('\n');
+            }
+            out.append(COUNTRY_LINE.matcher(line).find() ? TWO_LETTERS.matcher(line).replaceAll("<cc>") : line);
+        }
+        return out.toString();
     }
 
     /** Each shared-storage path becomes {@code <root>/<user-file>} through to a known error suffix or the line end. */

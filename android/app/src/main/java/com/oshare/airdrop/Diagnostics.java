@@ -291,6 +291,15 @@ public final class Diagnostics {
 
     /** 采集不依赖 Root 的基础脱敏环境快照（供快照展示与诊断包复用）。 */
     static String buildBaseSnapshot(Context ctx) {
+        return buildBaseSnapshot(ctx, false);
+    }
+
+    /**
+     * {@code forReport}: for an automatic crash report, whose Wi-Fi country line says only whether
+     * this app set a code, the 6 GHz channels and AirDrop's channel state -- not the code, which
+     * says where the phone is. The user-exported bundle keeps the code.
+     */
+    static String buildBaseSnapshot(Context ctx, boolean forReport) {
         Context app = ctx.getApplicationContext();
         StringBuilder sb = new StringBuilder(512);
         sb.append("===== OPAirDrop 诊断快照 (").append(today()).append(' ').append(stamp()).append(") =====\n");
@@ -321,7 +330,7 @@ public final class Diagnostics {
 
         // Wi-Fi 规格（不输出 SSID / BSSID / MAC / IP）
         sb.append("Wi-Fi 规格: ").append(describeWifi(app)).append('\n');
-        sb.append("Wi-Fi 国家码: ").append(describeCountry(app)).append('\n');
+        sb.append("Wi-Fi 国家码: ").append(describeCountry(app, forReport)).append('\n');
         sb.append("蜂窝/网络: ").append(describeNetwork(app)).append('\n');
         return sb.toString();
     }
@@ -384,18 +393,11 @@ public final class Diagnostics {
      * The country-code setting (net.WifiCountry): what the person chose, and the last status
      * the script read back (effective code, its source, 6 GHz channels the driver enables).
      */
-    private static String describeCountry(Context app) {
+    private static String describeCountry(Context app, boolean forReport) {
         try {
-            String want = com.oshare.airdrop.net.WifiCountry.chosen(app);
-            com.oshare.airdrop.net.WifiCountry.Status st = com.oshare.airdrop.net.WifiCountry.readCurrent(app);
-            String setting = want.isEmpty() ? "follow-system" : want;
-            if (st == null) {
-                return "setting=" + setting + " status=none-this-boot";
-            }
-            return "setting=" + setting + " effective=" + st.effective + " framework=" + st.framework
-                    + " driver=" + st.driver + " source=" + st.source + " six_ghz=" + st.sixGhz + "/"
-                    + st.sixGhzListed + " (no-IR " + st.sixGhzNoIr + ") awdl_5745=" + st.awdl5745
-                    + " step=" + st.step + " boot=" + st.boot;
+            return com.oshare.airdrop.net.WifiCountry.diagnosticsLine(
+                    com.oshare.airdrop.net.WifiCountry.chosen(app),
+                    com.oshare.airdrop.net.WifiCountry.readCurrent(app), forReport);
         } catch (Throwable t) {
             return "err(" + t.getClass().getSimpleName() + ")";
         }

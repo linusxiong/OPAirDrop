@@ -497,7 +497,7 @@ public final class DiagBundle {
     /** Collects a {@link ReportContext}. Runs {@code su}; call on a background thread. */
     public static ReportContext reportContext(Context ctx) {
         Context app = ctx.getApplicationContext();
-        StringBuilder snapshot = new StringBuilder(Diagnostics.buildBaseSnapshot(app));
+        StringBuilder snapshot = new StringBuilder(Diagnostics.buildBaseSnapshot(app, true));
         RootInfo.Snapshot rootInfo = RootInfo.get();
         snapshot.append("Root 管理器: ").append(rootInfo.granted ? "已授权" : "未授权");
         if (!rootInfo.manager.isEmpty()) {

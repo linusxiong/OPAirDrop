@@ -235,6 +235,30 @@ public final class WifiCountry {
         return code == REFUSED_AWDL_CHANNEL_RC ? "" : want;
     }
 
+    /**
+     * The diagnostics' "Wi-Fi 国家码" line. The exported bundle ({@code forReport} false) has the
+     * codes; an automatic report only whether this app set one, the 6 GHz channels and 5745's
+     * state, never a code.
+     */
+    public static String diagnosticsLine(String want, Status st, boolean forReport) {
+        boolean ours = !want.isEmpty() || (st != null && "ours".equals(st.source));
+        if (forReport) {
+            if (st == null) {
+                return "set_by_app=" + (ours ? "yes" : "no") + " status=none-this-boot";
+            }
+            return "set_by_app=" + (ours ? "yes" : "no") + " six_ghz=" + st.sixGhz + "/" + st.sixGhzListed
+                    + " (no-IR " + st.sixGhzNoIr + ") awdl_5745=" + st.awdl5745 + " step=" + st.step;
+        }
+        String setting = want.isEmpty() ? "follow-system" : want;
+        if (st == null) {
+            return "setting=" + setting + " status=none-this-boot";
+        }
+        return "setting=" + setting + " effective=" + st.effective + " framework=" + st.framework
+                + " driver=" + st.driver + " source=" + st.source + " six_ghz=" + st.sixGhz + "/"
+                + st.sixGhzListed + " (no-IR " + st.sixGhzNoIr + ") awdl_5745=" + st.awdl5745
+                + " step=" + st.step + " boot=" + st.boot;
+    }
+
     private static int number(String word) {
         if (word == null) {
             return 0;
