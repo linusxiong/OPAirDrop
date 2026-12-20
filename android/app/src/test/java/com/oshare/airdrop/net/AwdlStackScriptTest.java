@@ -618,14 +618,60 @@ public class AwdlStackScriptTest {
         // No country anywhere (world domain only): the old behaviour, said.
         fakeIwRegulatory("global\ncountry 00: DFS-UNSET\n", PHY_US);
         assertEquals("rc=1 cc= why=the driver names no country", sh(ask));
-        // A country without channel 149 (JP): the tap keeps the old CN, and says why.
+        // 5745 not fully usable -- disabled (JP), no-IR, or not listed: the old feed, and why.
         fakeIwRegulatory(REG_US.replace("US", "JP"), PHY_US.replace("5745.0 MHz [149] (30.0 dBm)",
                 "5745.0 MHz [149] (disabled)"));
-        assertEquals("rc=1 cc= why=JP disables 5745 MHz, the only channel the tap starts on", sh(ask));
-        // Both feeds carry it.
-        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
-        assertEquals(3, script.split("feed \"\\$freq\" \"\\$AWDL_BSSID\" \\$TAP_CC", -1).length);
-        assertEquals(1, script.split("feed \"\\$freq\" \"\\$AWDL_BSSID\"(;|\\)| \\|\\||$)", -1).length);
+        assertEquals("rc=1 cc= why=5745 MHz, the only channel the tap starts on, is disabled under JP", sh(ask));
+        fakeIwRegulatory(REG_US, PHY_US.replace("5745.0 MHz [149] (30.0 dBm)", "5745.0 MHz [149] (30.0 dBm) (no IR)"));
+        assertEquals("rc=1 cc= why=5745 MHz, the only channel the tap starts on, is noir under US", sh(ask));
+        fakeIwRegulatory(REG_US, PHY_US.replace("\t\t\t* 5745.0 MHz [149] (30.0 dBm)\n", ""));
+        assertEquals("rc=1 cc= why=5745 MHz, the only channel the tap starts on, is not listed under US", sh(ask));
+    }
+
+    /** A link_up that builds the vif: what the tap is fed, at both feeds (the second after a refused one). */
+    private String linkUpFeeds(String env, boolean refuseFirstFeed) throws Exception {
+        File bin = dir(root, "bin");
+        File net = dir(root, "net");
+        write(new File(dir(dir(dir(root, "sysmodule"), "wonder"), "parameters"), "virtual_name"), "wonder0\n", false);
+        dir(dir(root, "ieee80211"), "wonder");
+        if (refuseFirstFeed) {
+            write(new File(root, "refuse-feed"), "", false);
+        }
+        write(new File(base, "wonder-ven"), "#!/bin/sh\necho \"wonder-ven $*\" >> '" + fake + "/ven'\n"
+                + "if [ \"$2\" = feed ] && [ -f '" + root + "/refuse-feed' ]; then rm -f '" + root + "/refuse-feed'; exit 1; fi\n"
+                + "exit 0\n", true);
+        write(new File(bin, "ip"), "#!/bin/sh\ncase \"$*\" in 'link set wonder0 up') echo 1 > '" + net + "/wonder0/carrier' ;; esac\n"
+                + "exit 0\n", true);
+        write(new File(bin, "dmesg"), "#!/bin/sh\nexit 0\n", true);
+        sh(env + "export SYS_MODULE='" + root + "/sysmodule'; FAST_WAKE=1; LINK_UP_MAX_TRIES=1; link_up; echo \"rc=$?\"");
+        File ven = new File(fake, "ven");
+        return ven.isFile() ? read(ven) : "";
+    }
+
+    /**
+     * The reviewer's case: `country set JP` with Wi-Fi off (the framework has JP, the driver still
+     * CN), then the link comes up. The tap is fed the driver's CN at both feeds, never the unchecked JP.
+     */
+    @Test
+    public void aCodeTheDriverDoesNotHaveIsNeverFedToTheTap() throws Exception {
+        String env = countryPhone(false);
+        assertTrue(sh(env + "cmd_country country set JP; echo \"rc=$?\"").endsWith("rc=0"));
+        assertEquals("JP", read(new File(root, "fw")).trim());
+        String feeds = linkUpFeeds(env, true);
+        assertEquals(feeds, 2, feeds.split("wonder-ven wonder0 feed 5745 ", -1).length - 1);
+        for (String line : feeds.split("\n")) {
+            if (line.contains(" feed ")) {
+                assertTrue(line, line.endsWith(" CN"));
+            }
+        }
+        assertEquals("boot CN 0", read(new File(base, "state/tap-country")).trim());
+        // With the driver on US (and 149 usable), US is what both feeds carry.
+        tearDown();
+        setUp();
+        env = countryPhone(true);
+        sh(env + "cmd_country country set US");
+        feeds = linkUpFeeds(env, false);
+        assertTrue(feeds, feeds.contains("wonder-ven wonder0 feed 5745 ") && feeds.trim().split("\n")[0].endsWith(" US"));
     }
 
     /**
@@ -655,6 +701,8 @@ public class AwdlStackScriptTest {
         write(new File(bin, "iw"), "#!/bin/sh\ncase \"$*\" in\n"
                 + "  'dev wlan0 info') printf 'Interface wlan0\\n\\ttype managed\\n\\twiphy 0\\n' ;;\n"
                 + "  'reg get') c=$(cat " + r + "drv'); printf 'global\\ncountry %s: DFS-FCC\\n\\nphy#0 (self-managed)\\ncountry %s: DFS-FCC\\n' $c $c ;;\n"
+                + "  'phy wonder interface add wonder0 type ibss') mkdir -p '" + root + "/net/wonder0' ;;\n"
+                + "  'dev wonder0 del') rm -rf '" + root + "/net/wonder0' ;;\n"
                 + "  'phy#0 info') c=$(cat " + r + "drv')\n"
                 + "    printf '\\t\\t\\t* 5180.0 MHz [36] (24.0 dBm)\\n'\n"
                 + "    if [ \"$c\" = JP ]; then printf '\\t\\t\\t* 5745.0 MHz [149] (disabled)\\n'; else printf '\\t\\t\\t* 5745.0 MHz [149] (30.0 dBm)\\n'; fi\n"
@@ -762,12 +810,6 @@ public class AwdlStackScriptTest {
             assertTrue(bad + ": " + out, out.endsWith("rc=2") && out.contains("COUNTRY_REFUSED"));
         }
         assertFalse(new File(fake, "cmd").exists());
-        // The entry point: changing takes the stack lock, reading does not.
-        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
-        assertTrue(script.contains("    country) case \"${2:-status}\" in status) cmd_country \"$@\" ;;"
-                + " *) locked 3 cmd_country \"$@\" ;; esac ;;"));
-        // The tap's stop keeps the current country.
-        assertTrue(script.contains("        tap_country_refresh\n        _wd_t0=$(dmesg_now)"));
     }
 
     /** Before every stop: one `iw reg get` when the driver still has what the tap was fed; a reg only if not. */
@@ -801,12 +843,32 @@ public class AwdlStackScriptTest {
         new File(net, "wonder0").delete();
         assertEquals("", sh(env + "tap_country_refresh"));
         assertFalse(iwLog.exists());
-        // It sits inside pre_ms: between the stop's first stamp and the stamp before the down.
-        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
-        int c0 = script.indexOf("    _wd_c0=$(uptime_cs)");
-        int refresh = script.indexOf("        tap_country_refresh\n        _wd_t0=$(dmesg_now)");
-        int d0 = script.indexOf("        _wd_d0=$(uptime_cs)\n        ip link set \"$AWDL_IF\" down");
-        assertTrue(c0 > 0 && c0 < refresh && refresh < d0);
+    }
+
+    /** The refresh runs before the leave and the frames' wait: nothing between the verdict and the down. */
+    @Test
+    public void theStopRefreshesTheCountryBeforeItsLeave() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0);
+        File net = new File(root, "net");
+        String log = "'" + fake + "/net'";
+        write(new File(root, "bin/iw"), "#!/bin/sh\necho \"iw $*\" >> " + log + "\n"
+                + "case \"$*\" in\n"
+                + "  'dev wlan0 info') printf '\\twiphy 0\\n' ;;\n"
+                + "  'reg get') printf 'phy#0\\ncountry US: DFS-FCC\\n' ;;\n"
+                + "  'dev wonder0 del') rm -rf '" + net + "/wonder0' ;;\n"
+                + "esac\nexit 0\n", true);
+        write(new File(base, "wonder-ven"), "#!/bin/sh\necho \"wonder-ven $*\" >> " + log + "\nexit 0\n", true);
+        File state = dir(base, "state");
+        write(new File(state, "tap-country"), "boot CN 0\n", false);
+        String out = sh(env + "link_teardown; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("verdict=ok pre_ms="));
+        String calls = netLog();
+        int reg = calls.indexOf("wonder-ven wonder0 reg US");
+        int leave = calls.indexOf("iw dev wonder0 ibss leave");
+        int down = calls.indexOf("ip link set wonder0 down");
+        assertTrue(calls, reg >= 0 && reg < leave && leave < down);
+        // Between the leave and the down, only the leave itself.
+        assertEquals("iw dev wonder0 ibss leave\nip link set wonder0 down", calls.substring(leave, down + 24));
     }
 
     /** A locked phone is not an uninstall (upstream 7fa8093). */

@@ -1905,6 +1905,9 @@ wonder_down_checked() {
     DRIVER_STOP_LINES=
     [ -e "$PCI/$AWDL_IF" ] || return 0
     _wd_c0=$(uptime_cs)
+    # The stop sets the driver's country to the tap's cached one: make that the current one
+    # first, so nothing runs between the frames' verdict and the down (still part of pre_ms).
+    iface_up "$AWDL_IF" && tap_country_refresh
     iw dev "$AWDL_IF" ibss leave 2>/dev/null || true
     if iface_up "$AWDL_IF"; then
         if ! bridge_drained "${1:-$STOP_DRAIN_TRIES_SLEEP}"; then
@@ -1913,8 +1916,6 @@ wonder_down_checked() {
             note_busy
             return "$DRIVER_BUSY_RC"
         fi
-        # The stop sets the driver's country to the tap's cached one: make that the current one.
-        tap_country_refresh
         _wd_t0=$(dmesg_now)
         _wd_re=$STOP_FAIL_RE
         _wd_d0=$(uptime_cs)
@@ -2405,9 +2406,9 @@ sta_freq() {
 #
 # The tap now gets the country the driver already has (tap_country), so a start or a stop
 # changes nothing. Two exceptions keep the old behaviour (no country; wonder-ven's CN), each
-# said in the log: the driver names no country, or its country disables 5745 MHz -- the tap
-# only starts on 5745, and a link that worked under the forced CN is not taken away here
-# (Japan has no channel 149; whether the passthru vdev obeys the rule is unverified).
+# said in the log: the driver names no country, or 5745 MHz is not fully usable under its
+# country (disabled, no-IR, or not listed) -- the tap only starts on 5745, and a link that
+# worked under the forced CN is not taken away here (Japan has no channel 149).
 
 # The qca wiphy as `phy#<index>` (iw takes that form), from wlan0; nothing without wlan0.
 sta_phy() {
@@ -2463,8 +2464,12 @@ tap_country() {
         TAP_CC_WHY="the driver names no country"
         return 1
     fi
-    if [ "$(phy_channels "$_tp" | awk '$1 == 5745 { print $2; exit }')" = disabled ]; then
-        TAP_CC_WHY="$_tc disables 5745 MHz, the only channel the tap starts on"
+    # Only a fully usable 5745 (`ok`): disabled, no-IR / passive, or not listed keeps the old
+    # feed -- as the fixed driver does, which keeps the current country only when the channel's
+    # state is ENABLE and applies the fed one otherwise.
+    _t5745=$(phy_channels "$_tp" | awk '$1 == 5745 { print $2; exit }')
+    if [ "$_t5745" != ok ]; then
+        TAP_CC_WHY="5745 MHz, the only channel the tap starts on, is ${_t5745:-not listed} under $_tc"
         return 1
     fi
     TAP_CC=$_tc
