@@ -498,13 +498,11 @@ public final class DiagBundle {
     static final String RAMDUMP_DIR = "/data/vendor/ramdump";
 
     /**
-     * The snapshot's firmware-restart line for this boot: the Wi-Fi ramdumps ({@code
-     * wlan_driver_*.elf}, {@code ramdump_wlan.elf}) under {@code dir} written since the boot -- how
-     * many, the newest one's time, and up to ten names with their times. Names and times only:
-     * the dumps themselves never leave the phone. {@code 固件重启: fw_restarts=N last=<time|none>
-     * [files=[name@HH:MM:SS ...]]}.
+     * This boot's Wi-Fi ramdumps under {@code dir} ({@code wlan_driver_*.elf}, {@code
+     * ramdump_wlan.elf} written since the boot), into the shell: {@code FN} how many, {@code FL}
+     * the newest one's mtime, {@code FW} up to ten {@code name@HH:MM:SS}. Names and times only.
      */
-    public static String fwRestartSummaryScript(String dir) {
+    static String dumpCountScript(String dir) {
         return "FBT=$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) )); FN=0; FL=0; FW=''; "
                 + "for f in '" + dir + "'/wlan_driver_*.elf '" + dir + "'/ramdump_wlan.elf; do "
                 + "  [ -f \"$f\" ] || continue; "
@@ -512,34 +510,64 @@ public final class DiagBundle {
                 + "  [ \"$m\" -ge \"$FBT\" ] 2>/dev/null || continue; "
                 + "  FN=$((FN + 1)); [ \"$m\" -gt \"$FL\" ] && FL=$m; "
                 + "  [ \"$FN\" -le 10 ] && FW=\"$FW $(basename \"$f\")@$(date -d \"@$m\" +%H:%M:%S 2>/dev/null || echo \"$m\")\"; "
-                + "done; "
+                + "done; ";
+    }
+
+    /**
+     * The snapshot's firmware-restart line for this boot, from the dumps ({@link
+     * #dumpCountScript}): {@code 固件重启: fw_restarts=N last=<time|none> [files=[name@HH:MM:SS
+     * ...]]}. The dumps themselves never leave the phone.
+     */
+    public static String fwRestartSummaryScript(String dir) {
+        return dumpCountScript(dir)
                 + "if [ \"$FL\" -gt 0 ]; then FLT=$(date -d \"@$FL\" +%Y-%m-%dT%H:%M:%S 2>/dev/null || echo \"$FL\"); else FLT=none; fi; "
                 + "echo \"固件重启: fw_restarts=$FN last=$FLT${FW:+ files=[${FW# }]}\"; ";
     }
 
     /**
-     * This boot's firmware restarts in the kernel log, with their timestamps: the cnss assert, the
-     * hang event, the driver's shutdown, the wonder SSR hook, the QMI service going away, a station
-     * removed for want of firmware, our abandon and init-failure lines; and before each assert the
-     * {@code OPAIRSHARETARGET: create}, {@code OPAIRSHARETARGETASSOC} and {@code OPAIRSHARETDLS:
-     * state=CONNECTED} lines of the two seconds before it (marked {@code before-assert}). Peer
-     * addresses go through the report's and the bundle's redaction like every kernel line;
-     * {@code peer_he=} is no address and stays.
+     * This boot's firmware restarts in the kernel log, anchored on the lines only a restart prints:
+     * the cnss assert, the hang event, {@code hdd_wlan_shutdown} (the SSR shutdown, not the unload)
+     * and the wonder SSR hook. Each restart (anchors within {@value #FW_GROUP_S} s of each other) is
+     * headed {@code # restart N at [t]}, with the {@code OPAIRSHARETARGET: create}, {@code
+     * OPAIRSHARETARGETASSOC} and {@code OPAIRSHARETDLS: state=CONNECTED} lines of the 2 s before it
+     * marked {@code before-assert}; what follows a restart -- the QMI service going away, a station
+     * removed for want of firmware, our abandon and init-failure lines -- is shown only within
+     * {@value #FW_FOLLOW_S} s after its last anchor. Our own stop and install print those too (the
+     * QMI disconnect after the driver's de-init, an abandon with nothing pending): outside a
+     * restart they are not shown. When the dumps count restarts the kernel log no longer holds, one
+     * line says so, with where the log now begins. Peer addresses go through the redaction as
+     * every kernel line does; {@code peer_he=} is no address and stays.
      */
-    public static String fwRestartKernelScript() {
-        return "echo '# 本次开机的固件重启（每次断言前 2 秒的建链行标 before-assert）:'; "
-                + "dmesg 2>/dev/null | awk '"
+    public static String fwRestartKernelScript(String dumpDir) {
+        return dumpCountScript(dumpDir)
+                + "echo '# 本次开机的固件重启（以断言 / SSR 行为准；断言前 2 秒的建链行标 before-assert）:'; "
+                + "dmesg 2>/dev/null | awk -v dumps=\"$FN\" -v grp=" + FW_GROUP_S + " -v follow=" + FW_FOLLOW_S + " '"
                 + "function ts(l, s) { s = l; sub(/^\\[ */, \"\", s); sub(/\\].*/, \"\", s); return s + 0 } "
+                + "BEGIN { last = -1; first = -1 } "
+                + "{ t = ts($0); if (first < 0) first = t } "
                 + "/OPAIRSHARETARGET: create|OPAIRSHARETARGETASSOC|OPAIRSHARETDLS: state=CONNECTED/ "
-                + "  { n++; k = n % 64; bt[k] = ts($0); bl[k] = $0; next } "
-                + "/cnss: .*Asserted in/ { t = ts($0); "
-                + "  for (i = (n > 63 ? n - 63 : 1); i <= n; i++) { k = i % 64; "
-                + "    if (bt[k] >= t - 2 && bt[k] <= t) print \"before-assert \" bl[k] } "
-                + "  print; next } "
-                + "/Received firmware hang event|hdd_wlan_shutdown|\\[wonder\\]\\[ssr\\]|QMI WLFW service disconnected"
-                + "|OPAIRSHARESTABSS: remove .* no_fw=1|OPAIRSHAREABANDON|OPAIRSHAREINIT: (start )?failed stage=/ { print }"
+                + "  { n++; k = n % 64; bt[k] = t; bl[k] = $0; next } "
+                + "/cnss: .*Asserted in|Received firmware hang event|hdd_wlan_shutdown|\\[wonder\\]\\[ssr\\]/ { "
+                + "  if (last < 0 || t - last > grp) { "
+                + "    g++; printf \"# restart %d at [%.6f]\\n\", g, t; "
+                + "    for (i = (n > 63 ? n - 63 : 1); i <= n; i++) { k = i % 64; "
+                + "      if (bt[k] >= t - 2 && bt[k] <= t) print \"before-assert \" bl[k] } } "
+                + "  last = t; print; next } "
+                + "/QMI WLFW service disconnected|OPAIRSHARESTABSS: remove .* no_fw=1|OPAIRSHAREABANDON|OPAIRSHAREINIT: (start )?failed stage=/ "
+                + "  { if (last >= 0 && t - last <= follow) print } "
+                + "END { "
+                + "  if (g == 0 && dumps > 0) "
+                + "    printf \"# the %d firmware restart(s) counted from this boot\\047s dumps are no longer in the kernel log (it begins at [%.6f])\\n\", dumps, first; "
+                + "  else if (g == 0) print \"# no firmware restart in this boot\\047s kernel log\"; "
+                + "  else if (dumps > g) "
+                + "    printf \"# %d more counted from the dumps are no longer in the kernel log (it begins at [%.6f])\\n\", dumps - g, first }"
                 + "' | tail -n 150; ";
     }
+
+    /** Anchors of one restart lie within this many seconds of each other. */
+    static final int FW_GROUP_S = 10;
+    /** What follows a restart (QMI gone, stations removed, our abandon) is its own within this many seconds. */
+    static final int FW_FOLLOW_S = 60;
 
     /** Collects a {@link ReportContext}. Runs {@code su}; call on a background thread. */
     public static ReportContext reportContext(Context ctx) {
@@ -812,7 +840,7 @@ public final class DiagBundle {
                 + "  | grep -vE 'OPAIRSHAREBRIDGE(SEND|COMP)|Modules linked in:' | tail -n 600; "
                 // Last in the section: a report keeps the section's tail, and a restart early in the
                 // boot would otherwise be cut from it.
-                + fwRestartKernelScript()
+                + fwRestartKernelScript(RAMDUMP_DIR)
                 + "echo '" + MARKER_AWDLD + "'; "
                 + "tail -c 524288 '" + kState + "/awdld.log' 2>/dev/null; "
                 + "echo ''; echo '" + MARKER_GUARD + "'; "

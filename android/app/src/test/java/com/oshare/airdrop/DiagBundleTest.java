@@ -371,36 +371,72 @@ public class DiagBundleTest {
             assertTrue(line, line.contains(" ramdump_wlan.elf@") && line.endsWith("]"));
             assertFalse(line, line.contains("20261219") || line.contains("cnss_other") || line.contains("dump\u0001"));
 
-            write(new File(root, "dmesg.txt"), "[   90.000000][T1] OPAIRSHARETARGET: create peer=02:11:22:33:44:01 peer_he=1\n"
+            String restart = "[   90.000000][T1] OPAIRSHARETARGET: create peer=02:11:22:33:44:01 peer_he=1\n"
                     + "[  100.000000][T1] OPAIRSHARETARGET: create peer=02:11:22:33:44:55 peer_he=1 vdev=2\n"
                     + "[  101.500000][T1] OPAIRSHARETARGETASSOC: peer=02:11:22:33:44:55 aid=1\n"
                     + "[  101.900000][T1] OPAIRSHARETDLS: state=CONNECTED peer=02:11:22:33:44:66\n"
                     + "[  102.000000][T1] cnss: fatal: Asserted in wlan_fw.c:1234\n"
                     + "[  102.100000][T1] icnss: Received firmware hang event\n"
                     + "[  102.200000][T1] peach_v2: hdd_wlan_shutdown: Invoking packetdump deregistration API\n"
-                    + "[  102.300000][T1] [wonder][ssr] down\n"
-                    + "[  102.400000][T1] cnss: QMI WLFW service disconnected\n"
-                    + "[  103.000000][T1] OPAIRSHARESTABSS: remove sta=02:11:22:33:44:55 no_fw=1\n"
-                    + "[  103.500000][T1] OPAIRSHARESTABSS: remove sta=02:11:22:33:44:55 no_fw=0\n"
-                    + "[  104.000000][T1] OPAIRSHAREABANDON: vdev=2\n"
+                    + "[  102.300000][T1] [wonder][ssr] Physical device wlan0 is down. Triggering recovery.\n"
+                    + "[  102.400000][T1] cnss: QMI WLFW service disconnected, state: 0x32fa6000\n"
+                    + "[  103.000000][T1] OPAIRSHARESTABSS: remove vdev=1 no_fw=1 status=0\n"
+                    + "[  103.500000][T1] OPAIRSHARESTABSS: remove vdev=1 no_fw=0 status=0\n"
+                    + "[  104.000000][T1] OPAIRSHAREABANDON: vdev=2 pending=3 still_held=1 puts=4\n"
                     + "[  105.000000][T1] OPAIRSHAREINIT: start failed stage=sta-connection-in-progress rc=-114\n"
-                    + "[  106.000000][T1] wlan: unrelated\n");
+                    + "[  106.000000][T1] wlan: unrelated\n";
+            write(new File(root, "dmesg.txt"), restart);
             write(new File(bin, "dmesg"), "#!/bin/sh\ncat '" + root + "/dmesg.txt'\n");
             assertTrue(new File(bin, "dmesg").setExecutable(true));
-            String kernel = runWithBin(DiagBundle.fwRestartKernelScript(), bin);
-            assertEquals(kernel, "# 本次开机的固件重启（每次断言前 2 秒的建链行标 before-assert）:\n"
+            String kernelScript = DiagBundle.fwRestartKernelScript(dumps.getPath());
+            String head = "# 本次开机的固件重启（以断言 / SSR 行为准；断言前 2 秒的建链行标 before-assert）:\n";
+            String kernel = runWithBin(kernelScript, bin);
+            assertEquals(kernel, head
+                    + "# restart 1 at [102.000000]\n"
                     + "before-assert [  100.000000][T1] OPAIRSHARETARGET: create peer=02:11:22:33:44:55 peer_he=1 vdev=2\n"
                     + "before-assert [  101.500000][T1] OPAIRSHARETARGETASSOC: peer=02:11:22:33:44:55 aid=1\n"
                     + "before-assert [  101.900000][T1] OPAIRSHARETDLS: state=CONNECTED peer=02:11:22:33:44:66\n"
                     + "[  102.000000][T1] cnss: fatal: Asserted in wlan_fw.c:1234\n"
                     + "[  102.100000][T1] icnss: Received firmware hang event\n"
                     + "[  102.200000][T1] peach_v2: hdd_wlan_shutdown: Invoking packetdump deregistration API\n"
-                    + "[  102.300000][T1] [wonder][ssr] down\n"
-                    + "[  102.400000][T1] cnss: QMI WLFW service disconnected\n"
-                    + "[  103.000000][T1] OPAIRSHARESTABSS: remove sta=02:11:22:33:44:55 no_fw=1\n"
-                    + "[  104.000000][T1] OPAIRSHAREABANDON: vdev=2\n"
-                    + "[  105.000000][T1] OPAIRSHAREINIT: start failed stage=sta-connection-in-progress rc=-114\n", kernel);
+                    + "[  102.300000][T1] [wonder][ssr] Physical device wlan0 is down. Triggering recovery.\n"
+                    + "[  102.400000][T1] cnss: QMI WLFW service disconnected, state: 0x32fa6000\n"
+                    + "[  103.000000][T1] OPAIRSHARESTABSS: remove vdev=1 no_fw=1 status=0\n"
+                    + "[  104.000000][T1] OPAIRSHAREABANDON: vdev=2 pending=3 still_held=1 puts=4\n"
+                    + "[  105.000000][T1] OPAIRSHAREINIT: start failed stage=sta-connection-in-progress rc=-114\n"
+                    + "# 1 more counted from the dumps are no longer in the kernel log (it begins at [90.000000])\n", kernel);
+
+            // Device phase 4: the asserts had left the kernel log, and what was left of the kind
+            // was an ordinary stop and unload (the de-init's QMI disconnect, an abandon with
+            // nothing pending). Not one of those is a restart's; one line says where they went.
+            String unload = "[39417.531257] OPAIRSHAREABANDON: vdev=255 pending=0 still_held=0 puts=25\n"
+                    + "[39418.234810] qca_cld3_peach_v2: Driver De-initialized\n"
+                    + "[39418.381534] msm_pcie_disable: PCIe: Assert the reset of endpoint of RC0.\n"
+                    + "[39418.384185] cnss: QMI WLFW service disconnected, state: 0x32fa6000\n"
+                    + "[39443.331247] cnss: QMI WLFW service disconnected, state: 0x32fa6000\n";
+            write(new File(root, "dmesg.txt"), "[39400.000000][T1] wlan: the oldest line left\n" + unload);
+            for (int i = 0; i < 2; i++) {
+                File d = new File(dumps, "wlan_driver_2026122007192" + i + ".elf");
+                write(d, "dump");
+                assertTrue(d.setLastModified(now - 3000));
+            }
+            assertEquals(head + "# the 4 firmware restart(s) counted from this boot's dumps are no longer in the kernel"
+                    + " log (it begins at [39400.000000])\n", runWithBin(kernelScript, bin));
+            // No dump, nothing of a restart in the log: said, and still none of the unload's lines.
+            File noDumps = new File(root, "none");
+            assertTrue(noDumps.mkdirs());
+            assertEquals(head + "# no firmware restart in this boot's kernel log\n",
+                    runWithBin(DiagBundle.fwRestartKernelScript(noDumps.getPath()), bin));
+            // A restart, and an unload long after it: the restart's lines, not the unload's.
+            write(new File(root, "dmesg.txt"), "[39300.000000][T1] cnss: fatal: Asserted in wlan_fw.c:77\n"
+                    + "[39301.000000][T1] cnss: QMI WLFW service disconnected, state: 0x1\n" + unload);
+            assertEquals(head + "# restart 1 at [39300.000000]\n[39300.000000][T1] cnss: fatal: Asserted in wlan_fw.c:77\n"
+                    + "[39301.000000][T1] cnss: QMI WLFW service disconnected, state: 0x1\n"
+                    + "# 3 more counted from the dumps are no longer in the kernel log (it begins at [39300.000000])\n",
+                    runWithBin(kernelScript, bin));
             // What leaves the phone: the addresses masked, peer_he kept.
+            write(new File(root, "dmesg.txt"), restart);
+            kernel = runWithBin(kernelScript, bin);
             String sent = com.oshare.airdrop.crash.Scrub.tail(kernel, 6 * 1024);
             assertFalse(sent, sent.contains("33:44:55") || sent.contains("33:44:66"));
             assertTrue(sent, sent.contains("peer_he=1"));
@@ -412,7 +448,7 @@ public class DiagBundleTest {
             String probe = read(new File(System.getProperty("user.dir"),
                     "src/main/java/com/oshare/airdrop/DiagBundle.java"));
             assertTrue(probe.contains("+ fwRestartSummaryScript(RAMDUMP_DIR)")
-                    && probe.indexOf("+ fwRestartKernelScript()") < probe.indexOf("+ \"echo '\" + MARKER_AWDLD + \"'; \""));
+                    && probe.indexOf("+ fwRestartKernelScript(RAMDUMP_DIR)") < probe.indexOf("+ \"echo '\" + MARKER_AWDLD + \"'; \""));
         } finally {
             try (java.util.stream.Stream<java.nio.file.Path> walk = Files.walk(root.toPath())) {
                 walk.sorted(Comparator.reverseOrder()).map(java.nio.file.Path::toFile).forEach(File::delete);
