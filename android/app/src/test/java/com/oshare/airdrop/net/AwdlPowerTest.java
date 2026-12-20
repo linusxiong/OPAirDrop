@@ -2,6 +2,7 @@ package com.oshare.airdrop.net;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -124,6 +125,75 @@ public class AwdlPowerTest {
         assertEquals(AwdlPower.State.AWAKE, AwdlPower.Policy.initialState(true, true));
         // 本次开机尚未装驱动 → 保持 AWAKE，使磁贴按链路缺失引导去功能页建链而非误显绿灯。
         assertEquals(AwdlPower.State.AWAKE, AwdlPower.Policy.initialState(false, false));
+    }
+
+    // ------------------------------------------------------------------ report B: wakes that keep failing
+
+    private static java.util.List<String> lines(String... l) {
+        return java.util.Arrays.asList(l);
+    }
+
+    @Test
+    public void aWakeFailureIsNamedByWhatLinkUpSaid() {
+        // The su path (cmd_wake) after awdld's wake-iface had failed, as in report B.
+        assertEquals("link_up: RTNETLINK answers: Operation already in progress",
+                AwdlPower.Policy.wakeFailureSignature(lines(
+                        "STACK_SCRIPT_BEGIN",
+                        "link up refused (RTNETLINK answers: Device or resource busy); retry 1 in 3s",
+                        "link up failed after 2 tries: RTNETLINK answers: Operation already in progress",
+                        "WAKE_FAILED link_up (RTNETLINK answers: Operation already in progress)")));
+        assertEquals("link_up: wonder-ven feed failed",
+                AwdlPower.Policy.wakeFailureSignature(lines("WAKE_IFACE_FAILED link_up (wonder-ven feed failed)")));
+        // Not link_up's: no restart is ever asked for these.
+        assertNull(AwdlPower.Policy.wakeFailureSignature(lines("WAKE_FAILED start_daemon")));
+        assertNull(AwdlPower.Policy.wakeFailureSignature(lines("CTL_POWER timeout wake 12")));
+        assertNull(AwdlPower.Policy.wakeFailureSignature(lines("WAKE_SKIPPED driver not loaded")));
+        assertNull(AwdlPower.Policy.wakeFailureSignature(lines("WAKE_FAILED link_up (unknown)")));
+        assertNull(AwdlPower.Policy.wakeFailureSignature(null));
+    }
+
+    @Test
+    public void aRestartIsMadeOnceWhenTwoWakesFailTheSameWay() {
+        String ealready = "link_up: RTNETLINK answers: Operation already in progress";
+        String ebusy = "link_up: RTNETLINK answers: Device or resource busy";
+        // First failure: nothing to compare with.
+        assertFalse(AwdlPower.Policy.shouldRestart(ealready, null, false, 1, false, false, false));
+        // The same way twice: once.
+        assertTrue(AwdlPower.Policy.shouldRestart(ealready, ealready, false, 1, false, false, false));
+        assertFalse(AwdlPower.Policy.shouldRestart(ealready, ealready, true, 1, false, false, false));
+        // Two different failures are not a pattern.
+        assertFalse(AwdlPower.Policy.shouldRestart(ealready, ebusy, false, 1, false, false, false));
+        assertFalse(AwdlPower.Policy.shouldRestart(null, null, false, 1, false, false, false));
+        // A stop the driver could not make, or frames still out: the restart's stop would be refused.
+        assertFalse(AwdlPower.Policy.shouldRestart(ealready, ealready, false, 26, false, false, false));
+        assertFalse(AwdlPower.Policy.shouldRestart(ealready, ealready, false, 27, false, false, false));
+        // Never during a transfer, after a failed stop, or under the crash guard.
+        assertFalse(AwdlPower.Policy.shouldRestart(ealready, ealready, false, 1, true, false, false));
+        assertFalse(AwdlPower.Policy.shouldRestart(ealready, ealready, false, 1, false, true, false));
+        assertFalse(AwdlPower.Policy.shouldRestart(ealready, ealready, false, 1, false, false, true));
+    }
+
+    @Test
+    public void thePausedReportCarriesTheFirstFailureAndTheRestart() {
+        String first = "boot=4f1c\nentry=wake-iface\nreason=RTNETLINK answers: Operation already in progress\n"
+                + "at=1766150216\n---\n[ 9201.1][T5] OPAIRSHARERXAUTO: start vdev=2 rc=-16 active=0 used=1\n";
+        String restart = AwdlPower.Policy.restartOutcome(27, false, lines(
+                "DRIVER_BUSY frames still with the firmware (opairshare_bridge_pending=3); the stop was not attempted",
+                "BOOT_RESULT stack failed boot=4f1c rc=27 stage=driver-busy"));
+        assertEquals("rc=27, the stop found frames still out; nothing changed: "
+                + "BOOT_RESULT stack failed boot=4f1c rc=27 stage=driver-busy", restart);
+        String detail = AwdlPower.Policy.pausedReportDetail(
+                "link_up: RTNETLINK answers: Operation already in progress", first, restart);
+        assertTrue(detail, detail.startsWith("last failure: link_up: RTNETLINK answers: Operation already in progress\n"
+                + "stack restart: rc=27, the stop found frames still out"));
+        assertTrue(detail, detail.contains("--- first failure (awdl-stack.sh wake-fail-first) ---\nboot=4f1c\n"));
+        assertTrue(detail, detail.contains("rc=-16 active=0 used=1"));
+        assertEquals("rc=25, refused by the script: REBIND_SKIPPED crash guard: autoload stopped (x)",
+                AwdlPower.Policy.restartOutcome(25, false, lines("REBIND_SKIPPED crash guard: autoload stopped (x)")));
+        assertEquals("rc=0, link up", AwdlPower.Policy.restartOutcome(0, true, null));
+        String none = AwdlPower.Policy.pausedReportDetail(null, "", null);
+        assertEquals("last failure: not at link_up\nstack restart: not tried\n"
+                + "--- first failure (awdl-stack.sh wake-fail-first) ---\nnone kept\n", none);
     }
 
     @Test

@@ -287,7 +287,7 @@ public final class DriverSetup {
      * for the phone. Only one runs at a time; see {@link #RUNNING}.
      */
     public static Result boot(Context context, String name) {
-        return boot(context, name, false);
+        return boot(context, name, "");
     }
 
     /**
@@ -297,10 +297,23 @@ public final class DriverSetup {
      * see {@code compat_verified} in {@code awdl-stack.sh}).
      */
     public static Result bootAutoload(Context context, String name) {
-        return boot(context, name, true);
+        return boot(context, name, "BOOT_AUTOLOAD=1 ");
     }
 
-    private static Result boot(Context context, String name, boolean autoload) {
+    /**
+     * One restart of the stack, for {@link AwdlPower} after wakes that kept failing the same way:
+     * {@code boot} with {@code BOOT_REBIND=1}, which skips the fast path's link_up and takes the
+     * link down the checked way before loading the drivers again (see {@code rebind_allowed} in
+     * {@code awdl-stack.sh}). {@link #AUTOLOAD_SKIPPED_RC} means the script refused, with nothing
+     * changed: no stack of this boot, or the crash guard; {@link #DRIVER_BUSY_RC} and
+     * {@link #DRIVER_STOP_RC} mean the stop did not go through, and nothing was loaded.
+     */
+    public static Result rebind(Context context, String name, String reason) {
+        return boot(context, name, "BOOT_REBIND=1 REBIND_REASON=" + quote(reason) + " ");
+    }
+
+    /** {@code env}: the assignments {@link #commandWithEnv} puts in front of the script, or empty. */
+    private static Result boot(Context context, String name, String env) {
         if (!RUNNING.compareAndSet(false, true)) {
             return new Result(-1, new ArrayList<>(), StackState.read(context.getFilesDir()),
                     L10n.tr("正在装驱动，这一次要先跑完", "正在安裝驅動，請等待目前作業完成", "Driver installation is already running; please wait", "ドライバをインストール中です。完了までお待ちください", "드라이버 설치가 진행 중입니다. 완료될 때까지 기다려 주세요"));
@@ -322,10 +335,10 @@ public final class DriverSetup {
                 return new Result(-1, new ArrayList<>(), StackState.read(context.getFilesDir()),
                         L10n.fmt("解包失败：%s", "解壓失敗：%s", "Unpack failed: %s", "展開に失敗しました：%s", "압축 해제 실패: %s", detail));
             }
-            Result result = autoload
-                    ? exec(commandWithEnv(dir(context).getAbsolutePath(), "boot " + quote(name), "BOOT_AUTOLOAD=1 "),
-                            context, "driver")
-                    : run("boot " + quote(name), context);
+            Result result = env.isEmpty()
+                    ? run("boot " + quote(name), context)
+                    : exec(commandWithEnv(dir(context).getAbsolutePath(), "boot " + quote(name), env),
+                            context, "driver");
             answered = result.code() != STILL_RUNNING;
             if (result.code() == 0) {
                 AwdlPower.onBooted();

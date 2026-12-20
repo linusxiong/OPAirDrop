@@ -120,6 +120,17 @@ public final class AwdlPower {
     private static volatile int wakeFailures;
     private static volatile long wakeRetryAt;
     private static volatile Runnable pendingWakeRetry;
+    /**
+     * 这一串失败里上一次唤醒失败的样子（{@link Policy#wakeFailureSignature}），以及这一串里是否已经
+     * 重启过一次驱动栈、结果如何。都在 {@link #STATE_LOCK} 下改，随 {@link #clearWakeBackoff} 清掉。
+     */
+    private static volatile String lastWakeFailure;
+    private static volatile boolean restartTried;
+    private static volatile String restartOutcome;
+    /** 重启前那份「第一次失败」：重启里的 boot 会清掉计数和文件，这一串的第一次要留到报告里。 */
+    private static volatile String firstFailureBeforeRestart;
+    /** 脚本给这一串失败里第一次留下的内核日志（awdl-stack.sh {@code note_wake_failure}）。 */
+    static final String WAKE_FAIL_FILE = "wake-fail-first";
 
     private static final String PREFERENCES = "opairdrop";
     /** 功能页「空闲让路 Wi-Fi」开关（默认开）。 */
@@ -1099,12 +1110,20 @@ public final class AwdlPower {
                 wakeFailures, android.os.SystemClock.elapsedRealtime(), wakeRetryAt);
     }
 
-    /** 记一次链路没起来的唤醒失败，按 {@link Policy#wakeBackoffMs} 定下一次自动重试。 */
-    private static void noteWakeFailure(Context app) {
+    /**
+     * 记一次链路没起来的唤醒失败，按 {@link Policy#wakeBackoffMs} 定下一次自动重试。
+     * {@code failure} 是这一次的样子（{@link Policy#wakeFailureSignature}），不是 link_up 的失败时为 null。
+     */
+    private static void noteWakeFailure(Context app, String failure) {
         int failures;
         long backoff;
+        String restart;
+        String keptFirst;
         synchronized (STATE_LOCK) {
             failures = ++wakeFailures;
+            lastWakeFailure = failure;
+            restart = restartOutcome;
+            keptFirst = firstFailureBeforeRestart;
             backoff = Policy.wakeBackoffMs(failures);
             wakeRetryAt = backoff < 0L ? Long.MAX_VALUE
                     : android.os.SystemClock.elapsedRealtime() + backoff;
@@ -1112,9 +1131,22 @@ public final class AwdlPower {
         if (backoff < 0L) {
             Log.w(TAG, "power| wake failed " + failures + " times in a row; automatic wake paused"
                     + " until receive is switched on, the send page opens or the driver is reinstalled");
-            // 到这一步本机对附近设备已经隐身，且不会自己恢复：这是要上报的那种故障。
-            CrashReporter.severe("awdl-wake-paused",
-                    "AWDL wake failed " + failures + " times in a row; automatic wake paused", "");
+            // 到这一步本机对附近设备已经隐身，且不会自己恢复：这是要上报的那种故障。报告收集时内核
+            // 日志的尾巴只剩最后几次；决定性的往往是第一次（报告 B 里第一次的 EBUSY），所以带上
+            // 脚本给第一次留下的那几行，还有这一串里重启栈的结果。
+            String first = readSmallFile(new java.io.File(app.getFilesDir(), WAKE_FAIL_FILE), 16 * 1024);
+            if (keptFirst != null && !keptFirst.isEmpty()) {
+                first = keptFirst + (first.isEmpty() ? "" : "--- first failure after the restart ---\n" + first);
+            }
+            String detail = Policy.pausedReportDetail(failure, first, restart);
+            if (failure == null) {
+                CrashReporter.severe("awdl-wake-paused",
+                        "AWDL wake failed " + failures + " times in a row; automatic wake paused", detail);
+            } else {
+                CrashReporter.severe("awdl-wake-paused",
+                        "AWDL wake failed " + failures + " times in a row; automatic wake paused", detail,
+                        failure);
+            }
             return;
         }
         Log.i(TAG, "power| wake failure #" + failures + "; next automatic try in "
@@ -1149,13 +1181,102 @@ public final class AwdlPower {
                 MAIN.removeCallbacks(old);
                 pendingWakeRetry = null;
             }
-            if (wakeFailures == 0) {
-                return;
-            }
+            // The run of failures is over: its count, and what was learnt and tried in it. (A
+            // restart that brought the link up has a count of 0 here already: its boot cleared it.)
+            boolean had = wakeFailures != 0 || restartTried || lastWakeFailure != null;
             wakeFailures = 0;
             wakeRetryAt = 0L;
+            lastWakeFailure = null;
+            restartTried = false;
+            restartOutcome = null;
+            firstFailureBeforeRestart = null;
+            if (!had) {
+                return;
+            }
         }
         Log.i(TAG, "power| wake backoff cleared (" + why + ")");
+        // 下一串失败从头记：第一次的内核日志由脚本在那一次重新写。
+        Context app = appContext;
+        if (app != null) {
+            //noinspection ResultOfMethodCallIgnored
+            new java.io.File(app.getFilesDir(), WAKE_FAIL_FILE).delete();
+        }
+    }
+
+    /** 读一个小文本文件，最多 {@code max} 字节；不在或读不了时为空串。 */
+    private static String readSmallFile(java.io.File file, int max) {
+        if (!file.isFile()) {
+            return "";
+        }
+        try (java.io.InputStream in = new java.io.FileInputStream(file)) {
+            byte[] buf = new byte[max];
+            int n = 0;
+            int r;
+            while (n < max && (r = in.read(buf, n, max - n)) > 0) {
+                n += r;
+            }
+            return new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.io.IOException unreadable) {
+            return "";
+        }
+    }
+
+    /**
+     * 报告 B：驱动的 tap 有一次启动被拒（EBUSY）之后，之后每次启动都同样失败（EALREADY），
+     * 只有重装驱动才好。连续两次唤醒在 link_up 以同样的原因失败时，重启一次驱动栈
+     * （{@link DriverSetup#rebind}：先按自动拆链路的规矩停，再装）；一串失败里最多一次，
+     * 传输中、驱动停不下来之后、崩溃守卫停了自动加载时都不做（{@link Policy#shouldRestart}），
+     * 脚本那边还会在没有本次开机的驱动栈、或崩溃守卫在管的时候拒绝（rc=25，什么都不动）。
+     * 重启把链路拉起来了就返回 true，调用方不用再记失败。
+     */
+    private static boolean restartAfterRepeatedFailure(Context app, String failure, int code) {
+        boolean transfer = SendSession.busy() || Listener.transferring();
+        boolean stopFailed = StackState.read(app.getFilesDir()).driverStopFailed();
+        boolean crashGuard = !BootDriver.autoloadStopped(app).isEmpty();
+        int failuresBefore;
+        synchronized (STATE_LOCK) {
+            if (!Policy.shouldRestart(failure, lastWakeFailure, restartTried, code,
+                    transfer, stopFailed, crashGuard)) {
+                return false;
+            }
+            restartTried = true;
+            failuresBefore = wakeFailures;
+        }
+        // Read before the restart: a boot that answers 0 clears the count and this file with it.
+        String firstBefore = readSmallFile(new java.io.File(app.getFilesDir(), WAKE_FAIL_FILE), 16 * 1024);
+        Log.w(TAG, "power| wake failed the same way twice (" + failure
+                + "); restarting the driver stack once");
+        DriverSetup.Result restart = null;
+        String outcome;
+        try {
+            restart = DriverSetup.rebind(app, BootDriverJob.readPeerName(app),
+                    "wake failed twice: " + failure);
+            outcome = Policy.restartOutcome(restart.code(), restart.code() == 0 && StackKeeper.link(),
+                    restart.lines());
+        } catch (Throwable failed) {
+            outcome = "threw " + failed.getClass().getSimpleName();
+            Log.w(TAG, "power| stack restart failed", failed);
+        }
+        boolean up = restart != null && restart.code() == 0 && StackKeeper.link();
+        synchronized (STATE_LOCK) {
+            // The run of failures goes on unless the link is up, whatever the restart's boot
+            // cleared on its way (AwdlPower.onBooted): still one restart per run, and the count
+            // and the first failure are this run's.
+            restartTried = true;
+            restartOutcome = outcome;
+            if (!up) {
+                wakeFailures = Math.max(wakeFailures, failuresBefore);
+                if (firstFailureBeforeRestart == null && !firstBefore.isEmpty()) {
+                    firstFailureBeforeRestart = firstBefore;
+                }
+            }
+        }
+        Log.i(TAG, "power| stack restart: " + outcome);
+        if (!up) {
+            return false;
+        }
+        onWakeSucceeded(app, "stack restart");
+        return true;
     }
 
     /** 刚手动打开接收时给一小段热身窗口，避免刚点磁贴对方立即发送时多等一次 BLE 扫描。 */
@@ -1349,6 +1470,107 @@ public final class AwdlPower {
                 return -1L;
             }
             return WAKE_BACKOFF_MS[Math.min(failures, WAKE_BACKOFF_MS.length) - 1];
+        }
+
+        /** The two lines the script ends a link_up failure of a wake with (cmd_wake, cmd_wake_iface). */
+        private static final String[] WAKE_LINK_FAILED = {"WAKE_FAILED link_up (", "WAKE_IFACE_FAILED link_up ("};
+
+        /**
+         * What a failed wake looked like, to tell "the same way twice": {@code link_up: <reason>},
+         * the reason link_up gave in the script's last {@code WAKE_FAILED link_up (...)} line (the
+         * su path) or {@code WAKE_IFACE_FAILED link_up (...)} (awdld's). Null when the wake did not
+         * fail at link_up -- a timeout, a daemon that did not start, a driver not loaded.
+         */
+        static String wakeFailureSignature(java.util.List<String> lines) {
+            if (lines == null) {
+                return null;
+            }
+            for (int i = lines.size() - 1; i >= 0; i--) {
+                String line = lines.get(i);
+                if (line == null) {
+                    continue;
+                }
+                for (String head : WAKE_LINK_FAILED) {
+                    int at = line.indexOf(head);
+                    if (at < 0) {
+                        continue;
+                    }
+                    String reason = line.substring(at + head.length()).trim();
+                    if (reason.endsWith(")")) {
+                        reason = reason.substring(0, reason.length() - 1).trim();
+                    }
+                    return reason.isEmpty() || "unknown".equals(reason) ? null : "link_up: " + reason;
+                }
+            }
+            return null;
+        }
+
+        /**
+         * One restart of the stack after this failure? Only when it failed at link_up exactly as
+         * the one before it did, none has been tried in this run of failures, and the script did
+         * not answer with a stop it could not make (26) or frames still out (27); never during a
+         * transfer, after a stop the driver could not do, or while the crash guard has stopped the
+         * autoload. A restart takes the driver down: whatever the crash guard or a failed stop is
+         * protecting, a restart would undo.
+         */
+        static boolean shouldRestart(String failure, String previous, boolean triedThisRun, int code,
+                                     boolean transferBusy, boolean stopFailed, boolean crashGuard) {
+            return failure != null && failure.equals(previous) && !triedThisRun
+                    && code != DriverSetup.DRIVER_STOP_RC && code != DriverSetup.DRIVER_BUSY_RC
+                    && !transferBusy && !stopFailed && !crashGuard;
+        }
+
+        /** One line for the restart's result: the log, and the report when wake is paused anyway. */
+        static String restartOutcome(int code, boolean linkUp, java.util.List<String> lines) {
+            if (code == 0 && linkUp) {
+                return "rc=0, link up";
+            }
+            String why = "";
+            if (lines != null) {
+                for (int i = lines.size() - 1; i >= 0 && why.isEmpty(); i--) {
+                    String line = lines.get(i);
+                    if (line != null && (line.startsWith("REBIND_SKIPPED ") || line.startsWith("BOOT_RESULT ")
+                            || line.startsWith("DRIVER_STOP_FAILED") || line.startsWith("DRIVER_BUSY "))) {
+                        why = line;
+                    }
+                }
+            }
+            String what;
+            switch (code) {
+                case DriverSetup.AUTOLOAD_SKIPPED_RC:
+                    what = "refused by the script";
+                    break;
+                case DriverSetup.DRIVER_BUSY_RC:
+                    what = "the stop found frames still out; nothing changed";
+                    break;
+                case DriverSetup.DRIVER_STOP_RC:
+                    what = "the driver could not stop; nothing unloaded";
+                    break;
+                default:
+                    what = linkUp ? "link up" : "link still down";
+            }
+            return "rc=" + code + ", " + what + (why.isEmpty() ? "" : ": " + why);
+        }
+
+        /**
+         * The {@code detail} of the "automatic wake paused" report: the last failure, the first
+         * failure's kernel lines the script kept ({@code wake-fail-first}; the report's own kernel
+         * log tail only reaches the last attempts), and the restart, if one was made.
+         */
+        static String pausedReportDetail(String lastFailure, String firstFailureFile, String restart) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("last failure: ").append(lastFailure == null ? "not at link_up" : lastFailure).append('\n');
+            sb.append("stack restart: ").append(restart == null ? "not tried" : restart).append('\n');
+            sb.append("--- first failure (awdl-stack.sh wake-fail-first) ---\n");
+            if (firstFailureFile == null || firstFailureFile.isEmpty()) {
+                sb.append("none kept\n");
+            } else {
+                sb.append(firstFailureFile);
+                if (!firstFailureFile.endsWith("\n")) {
+                    sb.append('\n');
+                }
+            }
+            return sb.toString();
         }
 
         /** 链路没起来时，按失败退避判断此刻能不能再自动试一次唤醒。 */
@@ -1613,36 +1835,46 @@ public final class AwdlPower {
             }
         }
         if (result.code() == 0 && StackKeeper.link()) {
-            synchronized (STATE_LOCK) {
-                state = State.AWAKE;
-                HOLD.awake(SystemClock.elapsedRealtime());
-            }
-            clearWakeBackoff("wake ok");
-            Log.i(TAG, "power| AWDL link awake");
-            if (ReceiveService.running()) {
-                Listener.of(app).rebindAnnouncing();
-            }
-            Peers.nudgeAwake();
-            StackKeeper.nudge();
-            refreshSurfaces(app);
-            // 唤醒耗时 1-2 s；若期间已息屏或关开关，补挂一次休眠裁决。
-            if (!needAwake(app)) {
-                scheduleSleep(app);
-            }
-            // 新的一段清醒：60 秒从现在算，排上截止时刻的复查。
-            armIdleTick(app);
+            onWakeSucceeded(app, "wake ok");
         } else {
-            synchronized (STATE_LOCK) {
-                settleWakingLocked();
-            }
             Log.w(TAG, "power| wake failed rc=" + result.code()
                     + " tun=" + StackKeeper.link() + " " + result.problem()
                     + tailOutput(result));
+            String failure = Policy.wakeFailureSignature(result.lines());
+            // Still WAKING while the restart runs: nothing else starts a wake or a sleep meanwhile.
+            if (!StackKeeper.link() && restartAfterRepeatedFailure(app, failure, result.code())) {
+                return;
+            }
+            synchronized (STATE_LOCK) {
+                settleWakingLocked();
+            }
             if (!StackKeeper.link()) {
-                noteWakeFailure(app);
+                noteWakeFailure(app, failure);
             }
             AirdropTile.refresh(app);
         }
+    }
+
+    /** 链路起来了（唤醒成功，或重启驱动栈之后）：收尾、清掉失败计数、按需排休眠。 */
+    private static void onWakeSucceeded(Context app, String why) {
+        synchronized (STATE_LOCK) {
+            state = State.AWAKE;
+            HOLD.awake(SystemClock.elapsedRealtime());
+        }
+        clearWakeBackoff(why);
+        Log.i(TAG, "power| AWDL link awake");
+        if (ReceiveService.running()) {
+            Listener.of(app).rebindAnnouncing();
+        }
+        Peers.nudgeAwake();
+        StackKeeper.nudge();
+        refreshSurfaces(app);
+        // 唤醒耗时 1-2 s；若期间已息屏或关开关，补挂一次休眠裁决。
+        if (!needAwake(app)) {
+            scheduleSleep(app);
+        }
+        // 新的一段清醒：60 秒从现在算，排上截止时刻的复查。
+        armIdleTick(app);
     }
 
     private static String tailOutput(DriverSetup.Result result) {
