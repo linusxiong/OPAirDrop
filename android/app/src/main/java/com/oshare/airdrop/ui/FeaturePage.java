@@ -1414,14 +1414,20 @@ public final class FeaturePage {
 
     /** 那一行的副标题：上次读回的结果（国家码、来源、6 GHz），还没读过时说默认是什么。 */
     private String countryLine() {
-        WifiCountry.Status st = WifiCountry.read(host);
+        String problem = WifiCountry.lastProblem(host);
+        if (!problem.isEmpty()) {
+            return L10n.fmt("状态未知：%s", "狀態未知：%s", "Status unknown: %s", "状態不明：%s", "상태 알 수 없음: %s", problem);
+        }
+        // Only this boot's: an earlier boot's says nothing about now.
+        WifiCountry.Status st = WifiCountry.readCurrent(host);
         if (st != null) {
             return st.sentence(WifiCountry.chosen(host));
         }
         return WifiCountry.chosen(host).isEmpty()
                 ? L10n.tr("默认不改动系统的国家码", "預設不改動系統的國家碼", "By default the system's code is left alone",
                         "既定ではシステムの国コードを変更しません", "기본값은 시스템 국가 코드를 그대로 둡니다")
-                : L10n.tr("还没应用", "尚未套用", "Not applied yet", "まだ適用されていません", "아직 적용되지 않음");
+                : L10n.tr("还没应用，状态未知", "尚未套用，狀態未知", "Not applied yet; status unknown",
+                        "まだ適用されていません（状態不明）", "아직 적용되지 않음(상태 알 수 없음)");
     }
 
     private void refreshCountryRow() {

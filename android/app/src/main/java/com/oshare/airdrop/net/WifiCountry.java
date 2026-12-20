@@ -40,6 +40,8 @@ public final class WifiCountry {
     /** 「跟随系统」后还欠一次清除（上次是我们设的）。 */
     static final String KEY_CLEAR_OWED = "wifi.country.clear_owed";
     static final String STATE_FILE = "country-state";
+    /** Why the last apply did not run the script (no root, su denied); empty after one that did. */
+    static final String KEY_LAST_PROBLEM = "wifi.country.last_problem";
     /** 界面上给的预设。 */
     public static final String PRESET = "US";
 
@@ -264,7 +266,37 @@ public final class WifiCountry {
         prefs(context).edit().putBoolean(KEY_CONFIRMED, true).apply();
     }
 
-    /** The last line the script published, or null. */
+    /**
+     * The status of this boot, or null: one from an earlier boot says nothing about now (the
+     * framework forgets its override at a reboot), so it is never shown as the current result.
+     */
+    public static Status readCurrent(Context context) {
+        return current(read(context), StackState.currentBoot());
+    }
+
+    /** {@code s} if it is of {@code boot}, else null. */
+    static Status current(Status s, String boot) {
+        if (s == null || s.boot.isEmpty() || boot == null || boot.isEmpty()) {
+            return null;
+        }
+        return s.boot.equalsIgnoreCase(boot) ? s : null;
+    }
+
+    /** Why the last apply could not run (root denied, su missing), or empty. */
+    public static String lastProblem(Context context) {
+        return prefs(context).getString(KEY_LAST_PROBLEM, "");
+    }
+
+    /**
+     * Whether this choice is something to run at all. Following the system when this app never
+     * set a code (no stored code, no clear owed) touches nothing: the framework's override may be
+     * someone else's.
+     */
+    static boolean touchesPhone(String c, String before, boolean clearOwed) {
+        return !c.isEmpty() || !before.isEmpty() || clearOwed;
+    }
+
+    /** The last line the script published, of any boot, or null. */
     public static Status read(Context context) {
         File f = new File(context.getFilesDir(), STATE_FILE);
         if (!f.isFile()) {
@@ -307,11 +339,15 @@ public final class WifiCountry {
                     "국가 코드는 영문자 두 개입니다(예: US)"), read(app));
         }
         String before = chosen(app);
+        boolean owed = prefs(app).getBoolean(KEY_CLEAR_OWED, false);
         SharedPreferences.Editor edit = prefs(app).edit().putString(KEY_CODE, c);
         if (c.isEmpty() && !before.isEmpty()) {
             edit.putBoolean(KEY_CLEAR_OWED, true);
         }
         edit.apply();
+        if (!touchesPhone(c, before, owed)) {
+            return new Outcome(0, "", readCurrent(app));
+        }
         return apply(app, c);
     }
 
@@ -327,13 +363,21 @@ public final class WifiCountry {
     static Outcome apply(Context app, String c, boolean tell) {
         String no = refusal(SendSession.busy() || Listener.transferring(), DriverSetup.busy());
         if (no != null) {
-            return new Outcome(-1, no, read(app));
+            return new Outcome(-1, no, readCurrent(app));
         }
         if (!APPLYING.compareAndSet(false, true)) {
-            return new Outcome(-1, refusal(false, true), read(app));
+            return new Outcome(-1, refusal(false, true), readCurrent(app));
         }
         try {
             DriverSetup.Result r = DriverSetup.country(app, c.isEmpty() ? "clear" : "set " + c);
+            if (!r.problem().isEmpty()) {
+                // The script did not run (no root, su denied): whatever status there is, it is
+                // not this attempt's.
+                prefs(app).edit().putString(KEY_LAST_PROBLEM, r.problem()).apply();
+                Log.w(TAG, "country| " + (c.isEmpty() ? "clear" : "set " + c) + " did not run: " + r.problem());
+                return new Outcome(r.code(), r.problem(), null);
+            }
+            prefs(app).edit().putString(KEY_LAST_PROBLEM, "").apply();
             if (c.isEmpty() && r.code() == 0) {
                 prefs(app).edit().putBoolean(KEY_CLEAR_OWED, false).apply();
             }
@@ -341,14 +385,14 @@ public final class WifiCountry {
                 // Undone by the script: follow the system again, and say why.
                 prefs(app).edit().putString(KEY_CODE, "").putBoolean(KEY_CLEAR_OWED, false).apply();
                 Log.w(TAG, "country| " + c + " disables AirDrop's channel; back to the system's code");
-                Status s = read(app);
+                Status s = readCurrent(app);
                 if (tell && s != null) {
                     toast(app, s.sentence(c));
                 }
             }
             Log.i(TAG, "country| " + (c.isEmpty() ? "clear" : "set " + c) + " rc=" + r.code());
             String no2 = r.code() == DriverSetup.STACK_BUSY_RC ? refusal(false, true) : null;
-            return new Outcome(r.code(), no2, read(app));
+            return new Outcome(r.code(), no2, readCurrent(app));
         } finally {
             APPLYING.set(false);
         }
@@ -400,11 +444,26 @@ public final class WifiCountry {
      * driver swap, restore or restart, which that status predates. Setting it again is harmless:
      * the framework takes the same code and pushes it to the driver once more.
      */
+    /**
+     * What a re-apply does (after an app start, a boot, a rebind, a stop, Wi-Fi on): null for
+     * nothing, empty for the one clear still owed, else the code to set. Following the system
+     * with nothing owed never touches the phone -- which is also where a code the script undid
+     * (rc 31) leaves the choice. {@code current} is this boot's status or null; {@code force}
+     * sets it again even when that status holds (after a driver swap the status predates).
+     */
+    static String reapplyAction(String want, boolean clearOwed, Status current, String boot, boolean force) {
+        if (want.isEmpty()) {
+            return clearOwed ? "" : null;
+        }
+        if (!force && current != null && current.holds(want, boot)) {
+            return null;
+        }
+        return want;
+    }
+
     public static void reapplySoon(Context context, String why, boolean force) {
         Context app = context.getApplicationContext();
-        String want = chosen(app);
-        boolean clearOwed = want.isEmpty() && prefs(app).getBoolean(KEY_CLEAR_OWED, false);
-        if (want.isEmpty() && !clearOwed) {
+        if (reapplyAction(chosen(app), prefs(app).getBoolean(KEY_CLEAR_OWED, false), null, "", true) == null) {
             return;
         }
         com.oshare.airdrop.AppExecutors.io().execute(() -> {
@@ -415,13 +474,9 @@ public final class WifiCountry {
                     }
                     Thread.sleep(2_000L);
                 }
-                String now = chosen(app);
-                if (!now.isEmpty()) {
-                    Status s = read(app);
-                    if (!force && s != null && s.holds(now, StackState.currentBoot())) {
-                        return;
-                    }
-                } else if (!prefs(app).getBoolean(KEY_CLEAR_OWED, false)) {
+                String now = reapplyAction(chosen(app), prefs(app).getBoolean(KEY_CLEAR_OWED, false),
+                        readCurrent(app), StackState.currentBoot(), force);
+                if (now == null) {
                     return;
                 }
                 Log.i(TAG, "country| re-applying " + (now.isEmpty() ? "clear" : now) + " (" + why + ")");

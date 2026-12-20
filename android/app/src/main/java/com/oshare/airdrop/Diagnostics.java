@@ -387,10 +387,10 @@ public final class Diagnostics {
     private static String describeCountry(Context app) {
         try {
             String want = com.oshare.airdrop.net.WifiCountry.chosen(app);
-            com.oshare.airdrop.net.WifiCountry.Status st = com.oshare.airdrop.net.WifiCountry.read(app);
+            com.oshare.airdrop.net.WifiCountry.Status st = com.oshare.airdrop.net.WifiCountry.readCurrent(app);
             String setting = want.isEmpty() ? "follow-system" : want;
             if (st == null) {
-                return "setting=" + setting + " status=none";
+                return "setting=" + setting + " status=none-this-boot";
             }
             return "setting=" + setting + " effective=" + st.effective + " framework=" + st.framework
                     + " driver=" + st.driver + " source=" + st.source + " six_ghz=" + st.sixGhz + "/"

@@ -696,14 +696,17 @@ public class AwdlStackScriptTest {
                 + "  'force-country-code enabled')\n"
                 + "    if [ -f " + r + "refuse-output' ]; then cat " + r + "refuse-output'; exit 255; fi\n"
                 + "    echo \"$4\" > " + r + "fw' ;;\n"
-                + "  'force-country-code disabled') echo CN > " + r + "fw' ;;\n"
+                + "  'force-country-code disabled')\n"
+                + "    if [ -f " + r + "refuse-clear' ]; then echo 'Exception: not now'; exit 1; fi\n"
+                + "    echo CN > " + r + "fw' ;;\n"
                 + "  'get-country-code '*|'get-country-code') echo \"Wifi Country Code = $(cat " + r + "fw')\"; exit 0 ;;\n"
                 + "  *) echo 'Wifi is enabled'; exit 0 ;;\n"
                 + "esac\n"
                 + "[ \"$(cat " + r + "wifi-on')\" = 1 ] && cp " + r + "fw' " + r + "drv'\nexit 0\n", true);
         write(new File(bin, "iw"), "#!/bin/sh\ncase \"$*\" in\n"
                 + "  'dev wlan0 info') printf 'Interface wlan0\\n\\ttype managed\\n\\twiphy 0\\n' ;;\n"
-                + "  'reg get') c=$(cat " + r + "drv'); printf 'global\\ncountry %s: DFS-FCC\\n\\nphy#0 (self-managed)\\ncountry %s: DFS-FCC\\n' $c $c ;;\n"
+                + "  'reg get') [ -f " + r + "lock-log' ] && echo \"reg get locked=$([ -f " + r + "locked' ] && echo 1 || echo 0)\" >> " + r + "lock-log'\n"
+                + "    c=$(cat " + r + "drv'); printf 'global\\ncountry %s: DFS-FCC\\n\\nphy#0 (self-managed)\\ncountry %s: DFS-FCC\\n' $c $c ;;\n"
                 + "  'phy wonder interface add wonder0 type ibss') mkdir -p '" + root + "/net/wonder0' ;;\n"
                 + "  'dev wonder0 del') rm -rf '" + root + "/net/wonder0' ;;\n"
                 + "  'phy#0 info') c=$(cat " + r + "drv')\n"
@@ -813,6 +816,77 @@ public class AwdlStackScriptTest {
             assertTrue(bad + ": " + out, out.endsWith("rc=2") && out.contains("COUNTRY_REFUSED"));
         }
         assertFalse(new File(fake, "cmd").exists());
+    }
+
+    /**
+     * Stack-lock stubs that say what they do in lock-log and hold a `locked` file while held
+     * (the fake `iw reg get` logs whether it is); a `busy` file makes a try fail, `busy-after`
+     * makes every try after the first fail.
+     */
+    private String lockLog() throws IOException {
+        File log = new File(root, "lock-log");
+        write(log, "", false);
+        String r = "'" + root + "/";
+        return "n_lock=0; stack_lock() { n_lock=$((n_lock + 1));"
+                + " if [ -f " + r + "busy' ] || { [ -f " + r + "busy-after' ] && [ $n_lock -gt 1 ]; }; then"
+                + " echo \"lock $1 busy\" >> " + r + "lock-log'; STACK_LOCK_BUSY='9 boot'; return 1; fi;"
+                + " echo \"lock $1\" >> " + r + "lock-log'; : > " + r + "locked'; STACK_LOCK_HELD=1; };"
+                + " stack_unlock() { [ -n \"$STACK_LOCK_HELD\" ] || return 0; STACK_LOCK_HELD=;"
+                + " echo unlock >> " + r + "lock-log'; rm -f " + r + "locked'; }; ";
+    }
+
+    /** The country changes hold the stack lock only around each change; the driver wait runs without it. */
+    @Test
+    public void theCountryHoldsTheStackLockOnlyAroundItsChanges() throws Exception {
+        String env = countryPhone(true) + lockLog();
+        String out = sh(env + "cmd_country country set US; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        String log = read(new File(root, "lock-log"));
+        // The change under the lock, the read-back after it.
+        assertTrue(log, log.startsWith("lock 3\nunlock\n"));
+        assertTrue(log, log.contains("reg get locked=0") && !log.contains("reg get locked=1"));
+        // Busy at the change: refused (rc 23) before anything is asked of the framework.
+        write(new File(root, "busy"), "", false);
+        new File(fake, "cmd").delete();
+        out = sh(env + "cmd_country country set DE; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=23") && out.contains("STACK_BUSY country refused after 3s"));
+        assertFalse(new File(fake, "cmd").isFile() && read(new File(fake, "cmd")).contains("enabled DE"));
+        new File(root, "busy").delete();
+        tearDown();
+        setUp();
+        // Busy at the undo of a code that disables 5745: left for the app's next apply, said.
+        env = countryPhone(true) + lockLog();
+        write(new File(root, "busy-after"), "", false);
+        out = sh(env + "cmd_country country set JP; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=23"));
+        assertEquals("JP", read(new File(root, "fw")).trim());
+        assertTrue(countryState(), countryState().contains("step=undo-pending"));
+    }
+
+    /** Clear touches the phone only for a code this app set in this boot, and keeps the record if refused. */
+    @Test
+    public void clearOnlyUndoesOurOwnCode() throws Exception {
+        String env = countryPhone(true);
+        // Someone else's override (no record of ours): nothing cleared.
+        write(new File(root, "fw"), "DE\n", false);
+        String out = sh(env + "cmd_country country clear; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("COUNTRY_CLEAR_SKIPPED no code of ours in this boot"));
+        assertFalse(read(new File(fake, "cmd")).contains("force-country-code disabled"));
+        assertEquals("DE", read(new File(root, "fw")).trim());
+        // Ours from an earlier boot: not ours any more.
+        write(new File(dir(base, "state"), "country-forced"), "boot-9 US\n", false);
+        assertTrue(sh(env + "cmd_country country clear").contains("COUNTRY_CLEAR_SKIPPED"));
+        // Ours, and the framework refuses: rc 30, the record (and so the status) still ours.
+        sh(env + "cmd_country country set US");
+        write(new File(root, "refuse-clear"), "", false);
+        out = sh(env + "cmd_country country clear; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=30") && out.contains("COUNTRY_CLEAR_FAILED step=framework rc=1: Exception: not now"));
+        assertEquals("boot-0 US", read(new File(base, "state/country-forced")).trim());
+        assertTrue(countryState(), countryState().contains("source=ours ours=US") && countryState().contains("step=clear-refused"));
+        // Accepted: the record goes.
+        new File(root, "refuse-clear").delete();
+        assertTrue(sh(env + "cmd_country country clear; echo \"rc=$?\"").endsWith("rc=0"));
+        assertFalse(new File(base, "state/country-forced").exists());
     }
 
     /** Before every stop: one `iw reg get` when the driver still has what the tap was fed; a reg only if not. */

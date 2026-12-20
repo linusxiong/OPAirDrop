@@ -2613,6 +2613,25 @@ country_settle() {
     return 1
 }
 
+# The stack lock for one change of the country (the framework command, an undo): never held
+# through a wait, so a wake or a sleep (3 s for the lock) is not refused because of us.
+country_lock() {
+    if stack_lock "${1:-3}" country; then
+        trap 'stack_unlock' EXIT
+        return 0
+    fi
+    say "STACK_BUSY country refused after ${1:-3}s: another stack operation is running (holder=${STACK_LOCK_BUSY:-unknown})"
+    return 23
+}
+
+# The tap's cache follows the driver's country now, if the stack is free this moment; a wake
+# or a sleep holding it reads the driver's country itself.
+country_tap_refresh() {
+    stack_lock 0 country || return 0
+    tap_country_refresh
+    stack_unlock
+}
+
 cmd_country() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
     mkdir -p "$STATE"
@@ -2628,20 +2647,32 @@ cmd_country() {
                 say "COUNTRY_REFUSED '${3:-}' is not a country code (two letters, A-Z)"
                 return 2
             fi
+            country_lock || return 23
             _cc_out=$(cmd wifi force-country-code enabled "$_cc_want" 2>&1)
             _cc_rc=$?
             if [ "$_cc_rc" != 0 ] || country_refused "$_cc_out"; then
+                stack_unlock
                 COUNTRY_STEP=framework-refused
                 say "COUNTRY_SET_FAILED step=framework rc=$_cc_rc: $(printf '%s' "${_cc_out:-no output}" | head -n 1 | cut -c1-200)"
                 country_status
                 return 30
             fi
             printf '%s %s\n' "$(boot_id)" "$_cc_want" > "$STATE/$COUNTRY_FILE" 2>/dev/null
+            stack_unlock
             say "COUNTRY_SET step=framework cmd wifi force-country-code enabled $_cc_want: ok"
+            # The wait for the driver, outside the lock.
             if country_settle "$_cc_want"; then
                 if [ "$(phy_channels | awk '$1 == 5745 { print $2; exit }')" = disabled ]; then
+                    if ! country_lock; then
+                        # Not undone now: the app's next apply finds it again (its status
+                        # does not hold) and undoes it then.
+                        COUNTRY_STEP=undo-pending
+                        country_status
+                        return 23
+                    fi
                     cmd wifi force-country-code disabled >/dev/null 2>&1
                     for _ccd in $(stop_marker_dirs); do rm -f "$_ccd/$COUNTRY_FILE"; done
+                    stack_unlock
                     COUNTRY_STEP=refused-awdl-channel
                     say "COUNTRY_REFUSED $_cc_want disables 5745 MHz (channel 149), the only channel AirDrop runs on; undone"
                     country_status
@@ -2654,26 +2685,38 @@ cmd_country() {
                 COUNTRY_STEP=framework-only
                 say "COUNTRY_PENDING the framework has $_cc_want; the driver still says $(driver_country || true)"
             fi
-            tap_country_refresh
+            country_tap_refresh
             country_status
             return 0
             ;;
         clear)
+            # Only a code this app set in this boot is cleared: the framework's override may be
+            # someone else's, and after a reboot ours is gone anyway.
+            if ! our_country >/dev/null; then
+                COUNTRY_STEP=clear-not-ours
+                say 'COUNTRY_CLEAR_SKIPPED no code of ours in this boot; nothing cleared'
+                country_status
+                return 0
+            fi
+            country_lock || return 23
             _cc_out=$(cmd wifi force-country-code disabled 2>&1)
             _cc_rc=$?
-            for _ccd in $(stop_marker_dirs); do rm -f "$_ccd/$COUNTRY_FILE"; done
             if [ "$_cc_rc" != 0 ] || country_refused "$_cc_out"; then
+                # Still ours: the record stays, so the status says so.
+                stack_unlock
                 COUNTRY_STEP=clear-refused
                 say "COUNTRY_CLEAR_FAILED step=framework rc=$_cc_rc: $(printf '%s' "${_cc_out:-no output}" | head -n 1 | cut -c1-200)"
                 country_status
                 return 30
             fi
+            for _ccd in $(stop_marker_dirs); do rm -f "$_ccd/$COUNTRY_FILE"; done
+            stack_unlock
             say 'COUNTRY_CLEARED step=framework cmd wifi force-country-code disabled: ok'
-            # Give the framework a moment to push the system's own code, then make the tap's
-            # stop restore that one rather than ours.
+            # Give the framework a moment to push the system's own code (outside the lock), then
+            # make the tap's stop restore that one rather than ours.
             _fw_now=$(framework_country)
             [ -n "$_fw_now" ] && country_settle "$_fw_now" || true
-            tap_country_refresh
+            country_tap_refresh
             COUNTRY_STEP=cleared
             country_status
             return 0
@@ -5403,8 +5446,8 @@ case "${1:-status}" in
     exclusive) cmd_exclusive ;;
     status) cmd_status ;;
     survey) cmd_survey ;;
-    # Reading needs no lock; changing waits for no start, stop, sleep or wake.
-    country) case "${2:-status}" in status) cmd_country "$@" ;; *) locked 3 cmd_country "$@" ;; esac ;;
+    # Takes the stack lock itself, only around each change (cmd_country).
+    country) cmd_country "$@" ;;
     crash-hold) cmd_crash_hold "$@" ;;
     guard) cmd_guard ;;
     watch) cmd_watch ;;

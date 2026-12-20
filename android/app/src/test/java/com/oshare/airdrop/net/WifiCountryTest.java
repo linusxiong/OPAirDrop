@@ -35,7 +35,8 @@ public class WifiCountryTest {
     }
 
     @Test
-    public void nothingIsChangedDuringATransferOrAStackOperation() {
+    /** The refusal's words (the gate itself is WifiCountry.apply's first line). */
+    public void theRefusalNamesTheTransferBeforeTheStack() {
         assertNull(WifiCountry.refusal(false, false));
         assertTrue(WifiCountry.refusal(true, false).contains("transfer"));
         assertTrue(WifiCountry.refusal(false, true).contains("driver"));
@@ -86,6 +87,46 @@ public class WifiCountryTest {
         assertEquals("US", WifiCountry.choiceAfter("US", 0));
         assertEquals("US", WifiCountry.choiceAfter("US", 30));
         assertEquals("US", WifiCountry.choiceAfter("US", 23));
+    }
+
+    /** The reviewer's case: a code the script undid (rc 31) is not set again at an app start, a boot or a stop. */
+    @Test
+    public void aCodeTheScriptUndidIsNotSetAgainByAnyReapply() {
+        String after31 = WifiCountry.choiceAfter("JP", 31);
+        WifiCountry.Status undone = st("effective=CN framework=CN driver=CN source=system ours=- awdl_5745=ok"
+                + " step=refused-awdl-channel");
+        // app start (not forced), driver boot / rebind / stop (forced): nothing, each time.
+        assertNull(WifiCountry.reapplyAction(after31, false, undone, "4f1c", false));
+        assertNull(WifiCountry.reapplyAction(after31, false, undone, "4f1c", true));
+        assertNull(WifiCountry.reapplyAction(after31, false, null, "4f1c", true));
+        // A chosen code: set when it does not hold, kept when it does, always after a swap.
+        WifiCountry.Status us = st("effective=US framework=US driver=US source=ours ours=US awdl_5745=ok step=applied");
+        assertNull(WifiCountry.reapplyAction("US", false, us, "4f1c", false));
+        assertEquals("US", WifiCountry.reapplyAction("US", false, us, "4f1c", true));
+        assertEquals("US", WifiCountry.reapplyAction("US", false, null, "4f1c", false));
+        // Following the system with a clear owed: the one clear.
+        assertEquals("", WifiCountry.reapplyAction("", true, null, "4f1c", false));
+    }
+
+    /** Following the system runs nothing unless this app set a code or owes a clear. */
+    @Test
+    public void followingTheSystemTouchesNothingThatIsNotOurs() {
+        assertFalse(WifiCountry.touchesPhone("", "", false));
+        assertTrue(WifiCountry.touchesPhone("", "US", false));
+        assertTrue(WifiCountry.touchesPhone("", "", true));
+        assertTrue(WifiCountry.touchesPhone("US", "", false));
+    }
+
+    /** A status of another boot is not the current one. */
+    @Test
+    public void aStatusOfAnotherBootIsNotCurrent() {
+        WifiCountry.Status s = st("effective=US framework=US driver=US source=ours ours=US awdl_5745=ok step=applied");
+        assertEquals(s, WifiCountry.current(s, "4f1c"));
+        assertEquals(s, WifiCountry.current(s, "4F1C"));
+        assertNull(WifiCountry.current(s, "9999"));
+        assertNull(WifiCountry.current(s, ""));
+        assertNull(WifiCountry.current(null, "4f1c"));
+        assertNull(WifiCountry.current(WifiCountry.Status.parse("country effective=US"), "4f1c"));
     }
 
     @Test
