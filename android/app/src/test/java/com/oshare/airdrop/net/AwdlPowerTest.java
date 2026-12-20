@@ -185,9 +185,10 @@ public class AwdlPowerTest {
                 + "at=1766150216\n---\n[ 9201.1][T5] OPAIRSHARERXAUTO: start vdev=2 rc=-16 active=0 used=1\n";
         String restart = AwdlPower.Policy.restartOutcome(27, false, lines(
                 "DRIVER_BUSY frames still with the firmware (opairshare_bridge_pending=3); the stop was not attempted",
-                "BOOT_RESULT stack failed boot=4f1c rc=27 stage=driver-busy"));
-        assertEquals("rc=27, postponed, the stop found frames still out; nothing unloaded, the link comes back with the next wake: "
-                + "BOOT_RESULT stack failed boot=4f1c rc=27 stage=driver-busy", restart);
+                "REBIND_POSTPONED frames still with the firmware; nothing was unloaded; the stack sleeps until the next wake"));
+        assertEquals("rc=27, postponed, the stop found frames still out; nothing unloaded, the stack sleeps and the next"
+                + " wake rebuilds the link: REBIND_POSTPONED frames still with the firmware; nothing was unloaded;"
+                + " the stack sleeps until the next wake", restart);
         assertEquals("rc=25, refused by the script: REBIND_SKIPPED crash guard: autoload stopped (x)",
                 AwdlPower.Policy.restartOutcome(25, false, lines("REBIND_SKIPPED crash guard: autoload stopped (x)")));
         assertEquals("rc=0, link up", AwdlPower.Policy.restartOutcome(0, true, null));

@@ -98,6 +98,27 @@ public class WakeRunTest {
         assertEquals(WakeRun.Verdict.COUNTED, fail(run, EALREADY, LINK_FAILED, 5L));
     }
 
+    /**
+     * A restart postponed because its stop found frames still out (rc 27): not made, so not this
+     * run's one restart; the failure that asked for it is counted, and the next one the same way
+     * may ask again. A second postponement pauses as any third failure does.
+     */
+    @Test
+    public void aPostponedRestartIsNotTheRunsOne() {
+        WakeRun run = new WakeRun();
+        fail(run, EALREADY, LINK_FAILED, 0L);
+        assertEquals(WakeRun.Verdict.RESTART, fail(run, EALREADY, LINK_FAILED, 1L));
+        assertFalse(run.onRestartDone(run.generation, EALREADY, DriverSetup.DRIVER_BUSY_RC, false,
+                "rc=27, postponed", "slip", 2L));
+        assertFalse(run.restartTried);
+        assertEquals(2, run.failures);
+        assertEquals(2L + 120_000L, run.retryAt);
+        assertEquals(WakeRun.Verdict.RESTART, fail(run, EALREADY, LINK_FAILED, 120_002L));
+        run.onRestartDone(run.generation, EALREADY, DriverSetup.DRIVER_BUSY_RC, false, "rc=27, postponed", "", 120_003L);
+        assertEquals(3, run.failures);
+        assertEquals(-1L, run.backoffMs());
+    }
+
     @Test
     public void twoFailuresWithAWorkingLinkBetweenAreNotInARow() {
         WakeRun run = new WakeRun();

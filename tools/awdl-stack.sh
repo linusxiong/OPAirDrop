@@ -1452,8 +1452,9 @@ cmd_crash_hold() {
 # way at link_up, at most once per run of failures, never during a transfer. This is the
 # script's half: `boot` with BOOT_REBIND=1 skips the fast path's link_up and takes the
 # rebind branch -- the link's stop judged as every automatic stop is (link_teardown; frames
-# still out is rc 27 and nothing changes, a failed stop is rc 26 and the boot is marked),
-# the factory drivers back, then the cold path with its preflight.
+# still out is rc 27, nothing unloaded and the stack left asleep for the app's next wake, see
+# rebind_postponed; a failed stop is rc 26 and the boot is marked), the factory drivers back,
+# then the cold path with its preflight.
 #
 # Refused, with no receipt and nothing changed (REBIND_SKIPPED_RC), when there is no stack of
 # this boot to restart, or while the crash guard is engaged: the autoload stopped for good,
@@ -4363,14 +4364,20 @@ boot_stop_failed() {
 # A load nobody is watching: the boot autoload, or the restart the app asked for.
 unattended_load() { boot_autoload || [ "${BOOT_REBIND:-}" = 1 ]; }
 
-# The restart's stop found frames still out. Nothing was unloaded, but the daemon was stopped
-# and the sleeping mark taken: the mark goes back as it was, the guard goes, and the receipt
-# says what is true. The link comes back with the next wake (the app's normal one).
+# The restart's stop found frames still out. Nothing was unloaded or deleted, but the daemon is
+# stopped and wonder0 has left its IBSS (wonder_down_checked leaves before the frames' verdict):
+# the link is down, as after a sleep, and it is left as a sleep leaves it. The sleeping mark, so
+# the guard does not revive a daemon onto a link outside the IBSS (its tunnel would read as a
+# link that is up, and nothing would rebuild it). No receipt: the one there is this boot's and
+# not a failure -- the wakes that asked for the restart ran under it -- so the app's next wake
+# goes ahead and rebuilds the link the checked way (link_up: the feed refused on the up vif,
+# wonder_down_checked, a fresh vif). Not this boot's one restart either: rebind-done is written
+# only after a stop that went through, so a later one may still be asked for.
 rebind_postponed() {
-    [ "${_bt_was_sleeping:-0}" = 1 ] && date +%s > "$STATE/stack-sleeping"
+    date +%s > "$STATE/stack-sleeping"
     stop_guard || true
     rm -f "$STATE/boot-running"
-    boot_receipt "$DRIVER_BUSY_RC" driver-busy 'restart postponed: frames still with the firmware; nothing was unloaded; the daemon is stopped until the next wake'
+    say 'REBIND_POSTPONED frames still with the firmware; nothing was unloaded; the stack sleeps until the next wake'
 }
 
 # The same exit when the frames were still out: nothing was taken down and nothing is
@@ -4415,8 +4422,6 @@ cmd_boot() {
     # the guard at the end would fix the *next* boot and leave every cold one --
     # the exact case this is for -- as slow as it was. It goes here so the
     # caller is schedulable for the whole call, not once it is over.
-    _bt_was_sleeping=0
-    [ -e "$STATE/stack-sleeping" ] && _bt_was_sleeping=1
     rm -f "$STATE/stack-sleeping"
     start_guard || true
     # 建链/换驱动期间置位 boot-running，防止后台 guard 在 wonder0 尚未重建完成时抢先拉起僵尸 awdld。
@@ -5178,6 +5183,18 @@ wake_failure_reason() {
     printf '%s%s' "${2:-unknown}" "${_wr_st:+; $_wr_st}"
 }
 
+# A wake whose link_up met frames still with the firmware where it rebuilds the vif (the feed's
+# retry takes wonder0 down the checked way): nothing was taken down, and nothing is broken that a
+# restart of the stack could mend -- a later wake tries again. Answered as that (DRIVER_BUSY_RC,
+# WAKE_BUSY), never as a link_up failure, so two of them are not "the same failure twice" to the
+# app and ask for no restart. The stack is as asleep as before the wake: the mark goes back, so
+# no guard revives a daemon onto a vif outside its IBSS. $1 = entry, $2 = when the wake began.
+wake_busy() {
+    date +%s > "$STATE/stack-sleeping"
+    say "WAKE_BUSY $LINK_UP_ERR"
+    note_wake_failure "$2" "$1" "$LINK_UP_ERR"
+}
+
 # Lightweight interface-only resume invoked by `awdld` before it re-opens AF_PACKET/TUN.
 cmd_wake_iface() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
@@ -5200,6 +5217,10 @@ cmd_wake_iface() {
             # Marked like a failed stop (start_failure_retained): not a wake failure.
             say "WAKE_IFACE_REFUSED $LINK_UP_ERR"
             return "$DRIVER_STOP_RC"
+        fi
+        if [ "$_wk_rc" = "$DRIVER_BUSY_RC" ]; then
+            wake_busy wake-iface "$_wk_u0"
+            return "$DRIVER_BUSY_RC"
         fi
         _wk_why=$(wake_failure_reason "$_wk_u0" "$LINK_UP_ERR")
         say "WAKE_IFACE_FAILED link_up ($_wk_why)"
@@ -5291,6 +5312,10 @@ cmd_wake() {
             # rebind -- the unload would wait on what the driver holds.
             say "WAKE_REFUSED $LINK_UP_ERR"
             return "$DRIVER_STOP_RC"
+        fi
+        if [ "$_wk_rc" = "$DRIVER_BUSY_RC" ]; then
+            wake_busy wake "$_wk_u0"
+            return "$DRIVER_BUSY_RC"
         fi
         case "$LINK_UP_ERR" in
             *'Operation not supported'*|*'Invalid argument'*)

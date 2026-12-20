@@ -315,7 +315,8 @@ public final class DriverSetup {
      * link down the checked way before loading the drivers again (see {@code rebind_allowed} in
      * {@code awdl-stack.sh}). {@link #AUTOLOAD_SKIPPED_RC} means the script refused, with nothing
      * changed: no stack of this boot, or the crash guard; {@link #DRIVER_BUSY_RC} and
-     * {@link #DRIVER_STOP_RC} mean the stop did not go through, and nothing was loaded.
+     * {@link #DRIVER_STOP_RC} mean the stop did not go through, and nothing was loaded. After 27
+     * the stack is left asleep under its receipt, for the app's next wake to rebuild the link.
      */
     public static Result rebind(Context context, String name, String reason) {
         return boot(context, name, "BOOT_REBIND=1 REBIND_REASON=" + quote(reason) + " ");

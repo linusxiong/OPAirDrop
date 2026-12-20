@@ -10,7 +10,9 @@ package com.oshare.airdrop.net;
  *   <li>a wake refused for the stack lock (rc 23) is not the link's failure: not counted;</li>
  *   <li>two counted failures in a row that look the same (and nothing that forbids it) ask for
  *       the one restart of the run; it is counted when it answers, not before;</li>
- *   <li>a restart refused for the stack lock does not use up the run's one restart;</li>
+ *   <li>a restart refused for the stack lock, or postponed because its stop found frames still
+ *       out (rc 27: the stack is left asleep, nothing unloaded), does not use up the run's one
+ *       restart;</li>
  *   <li>the run ends -- and a restart in flight can no longer change it -- whenever the link is
  *       known up by any route, or a person clears it ({@link #clear}): {@link #generation} moves,
  *       so a restart that answers afterwards finds the run it belonged to gone.</li>
@@ -67,7 +69,10 @@ final class WakeRun {
             return true;
         }
         restartOutcome = outcome;
-        if (code == DriverSetup.STACK_BUSY_RC) {
+        if (code == DriverSetup.STACK_BUSY_RC || code == DriverSetup.DRIVER_BUSY_RC) {
+            // Not made: the lock was held, or the stop found frames still out and was not tried
+            // (the stack sleeps, nothing unloaded, the boot's one restart not used). A later
+            // failure the same way may ask again.
             restartTried = false;
         }
         if (firstBeforeRestart == null && firstBefore != null && !firstBefore.isEmpty()) {

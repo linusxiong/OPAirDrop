@@ -1883,22 +1883,108 @@ public class AwdlStackScriptTest {
         assertFalse(new File(fake, "hold").exists());
     }
 
-    /** A restart whose stop finds frames out: nothing unloaded, the sleeping mark back, and it says so. */
+    /**
+     * The pieces of a phone whose link_up can run for real over {@link #liveLink}: our wonder's
+     * wiphy, an {@code iw} that adds wonder0 (down) and gives it carrier at the IBSS join, and a
+     * {@code wonder-ven} that refuses to feed a vif that is up, as the driver does. Returns the
+     * stubs for the daemon and what lies outside the link.
+     */
+    private String wakeablePhone() throws Exception {
+        write(new File(dir(dir(dir(root, "sysmodule"), "wonder"), "parameters"), "virtual_name"), "wonder0\n", false);
+        dir(dir(root, "ieee80211"), "wonder");
+        String net = "'" + root + "/net'";
+        String log = "'" + fake + "/net'";
+        write(new File(root, "bin/iw"), "#!/bin/sh\necho \"iw $*\" >> " + log + "\n"
+                + "case \"$1 $3\" in 'dev del') rm -rf " + net + "/\"$2\" ;; esac\n"
+                + "case \"$1 $3 $4\" in\n"
+                + "  'phy interface add') mkdir -p " + net + "/\"$5\"; echo 0x1002 > " + net + "/\"$5\"/flags ;;\n"
+                + "  'dev ibss join') echo 1 > " + net + "/\"$2\"/carrier ;;\n"
+                + "esac\nexit 0\n", true);
+        write(new File(base, "wonder-ven"), "#!/bin/sh\necho \"wonder-ven $*\" >> " + log + "\n"
+                + "if [ \"$2\" = feed ]; then case \"$(cat " + net + "/wonder0/flags 2>/dev/null)\" in *[13579bBdDfF]) exit 1 ;; esac; fi\n"
+                + "exit 0\n", true);
+        return "stop_daemon() { :; }; ctl_daemon() { return 1; }; start_daemon() { DAEMON_PID=4242; DAEMON_TUN=up; };"
+                + " ensure_tun_route() { :; }; listening() { return 1; }; apply_tuning() { :; }; tap_country() { return 1; };"
+                + " app_uid() { :; }; ";
+    }
+
+    /**
+     * A restart whose stop finds frames out: nothing unloaded, the stack left asleep (no guard may
+     * revive a daemon onto a vif that left its IBSS), the receipt -- this boot's, not a failure --
+     * left as it is, so the app may wake; and not the boot's one restart. Then the frames come
+     * back and the app's ordinary wake rebuilds the link the checked way.
+     */
     @Test
-    public void aPostponedRestartPutsBackWhatItChangedAndSaysSo() throws Exception {
+    public void aPostponedRestartLeavesTheStackAsleepAndTheNextWakeBringsTheLinkBack() throws Exception {
         String env = liveLink(true, DMESG_STOP_OK, 7, 0) + rebindColdPath(0);
         File state = dir(base, "state");
         write(new File(state, "stack-boot"), "boot-0\n", false);
-        write(new File(state, "stack-sleeping"), "1\n", false);
-        String out = sh(env + "BOOT_REBIND=1; cmd_boot boot Air; echo \"rc=$?\"");
+        String up = "stack up boot=boot iface=wonder0 freq=5745 ll=none wifi=0 daemon=4242 tun=up\n";
+        write(new File(root, "app/stack-state"), up, false);
+        String out = sh(env + "BOOT_REBIND=1; REBIND_REASON='wake failed twice: x'; cmd_boot boot Air; echo \"rc=$?\"");
         assertTrue(out, out.endsWith("rc=27"));
+        assertTrue(out, out.contains("REBIND_POSTPONED frames still with the firmware; nothing was unloaded;"
+                + " the stack sleeps until the next wake"));
         assertTrue(new File(state, "stack-sleeping").exists());
         assertFalse(new File(state, "rebind-done").exists());
         assertFalse(new File(state, "autoload-loading").exists());
-        String receipt = read(new File(state, "stack-state"));
-        assertTrue(receipt, receipt.contains("rc=27 stage=driver-busy detail=restart postponed: frames still with the"
-                + " firmware; nothing was unloaded; the daemon is stopped until the next wake"));
-        assertFalse(receipt, receipt.contains("nothing changed"));
+        assertEquals(up, read(new File(root, "app/stack-state")));
+        assertFalse(new File(state, "stack-state").exists());
+        assertFalse(netLog(), netLog().contains("ip link set wonder0 down") || netLog().contains("rmmod"));
+        // What the app reads from it: a stack of this boot it may wake (AwdlPower.driverReadyThisBoot),
+        // and the restart's outcome quoting the script.
+        com.oshare.airdrop.StackState.State receipt = com.oshare.airdrop.StackState.parse(up, "boot");
+        assertTrue(receipt.present() && !receipt.stale() && !receipt.failed());
+        assertTrue(AwdlPower.Policy.restartOutcome(27, false, java.util.Arrays.asList(out.split("\n")))
+                .endsWith("the next wake rebuilds the link: REBIND_POSTPONED frames still with the firmware;"
+                        + " nothing was unloaded; the stack sleeps until the next wake"));
+        // The frames come back; the app's wake (the su path: the daemon was stopped).
+        write(new File(root, "sysmodule/qca_cld3_peach_v2/parameters/opairshare_bridge_pending"), "0\n", false);
+        new File(fake, "net").delete();
+        out = sh(liveLinkEnv() + wakeablePhone() + "cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("STACK_AWAKE pid=4242 tun=up"));
+        assertTrue(out, out.contains("feed refused; recreating the interface and retrying once") && out.contains("verdict=ok"));
+        String calls = netLog();
+        int down = calls.indexOf("ip link set wonder0 down");
+        int del = calls.indexOf("iw dev wonder0 del");
+        int add = calls.indexOf("iw phy wonder interface add wonder0 type ibss");
+        int join = calls.indexOf("iw dev wonder0 ibss join awdl0 5745");
+        assertTrue(calls, down >= 0 && down < del && del < add && add < join);
+        assertFalse(new File(state, "stack-sleeping").exists());
+        assertTrue(read(new File(root, "app/stack-state")), read(new File(root, "app/stack-state"))
+                .startsWith("stack up boot=boot iface=wonder0 freq=5745"));
+    }
+
+    /** liveLink's lines for a second shell over the same fixture files. */
+    private String liveLinkEnv() {
+        return "export SYS_MODULE='" + root + "/sysmodule'; app_dir() { echo '" + root + "/app'; }; ";
+    }
+
+    /**
+     * Frames still out where a wake rebuilds the vif: the wake answers 27 (WAKE_BUSY), not a
+     * link_up failure, so two of them in a row are never "the same failure twice" and ask for no
+     * restart -- through either entry -- and the stack is left asleep as it was.
+     */
+    @Test
+    public void framesStillOutAtAWakeAreNotAFailureToRestartFor() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 7, 0) + wakeablePhone();
+        WakeRun run = new WakeRun();
+        String[] entries = {"cmd_wake wake Air", "cmd_wake_iface"};
+        for (int i = 0; i < entries.length; i++) {
+            write(new File(dir(base, "state"), "stack-sleeping"), "1\n", false);
+            String out = sh(env + "cmd_boot() { echo REBOUND; }; " + entries[i] + "; echo \"rc=$?\"");
+            assertTrue(entries[i] + ": " + out, out.endsWith("rc=27"));
+            assertTrue(out, out.contains("WAKE_BUSY frames still with the firmware; try again later"));
+            assertFalse(out, out.contains("WAKE_FAILED") || out.contains("WAKE_IFACE_FAILED") || out.contains("REBOUND"));
+            assertTrue(new File(base, "state/stack-sleeping").exists());
+            String signature = AwdlPower.Policy.wakeFailureSignature(java.util.Arrays.asList(out.split("\n")));
+            assertEquals(out, null, signature);
+            assertEquals(WakeRun.Verdict.COUNTED, run.onFailure(signature, 27, i, false, false, false));
+        }
+        assertFalse(run.restartTried);
+        assertFalse(netLog(), netLog().contains("ip link set wonder0 down") || netLog().contains(" del"));
+        // The first one keeps its kernel lines for the report, as any failed wake.
+        assertTrue(read(new File(root, "app/wake-fail-first")).contains("reason=frames still with the firmware"));
     }
 
     private void pciWcn7851() throws IOException {

@@ -1500,7 +1500,8 @@ public final class AwdlPower {
                 for (int i = lines.size() - 1; i >= 0 && why.isEmpty(); i--) {
                     String line = lines.get(i);
                     if (line != null && (line.startsWith("REBIND_SKIPPED ") || line.startsWith("BOOT_RESULT ")
-                            || line.startsWith("DRIVER_STOP_FAILED") || line.startsWith("DRIVER_BUSY "))) {
+                            || line.startsWith("REBIND_POSTPONED ") || line.startsWith("DRIVER_STOP_FAILED")
+                            || line.startsWith("DRIVER_BUSY "))) {
                         why = line;
                     }
                 }
@@ -1511,7 +1512,8 @@ public final class AwdlPower {
                     what = "refused by the script";
                     break;
                 case DriverSetup.DRIVER_BUSY_RC:
-                    what = "postponed, the stop found frames still out; nothing unloaded, the link comes back with the next wake";
+                    what = "postponed, the stop found frames still out; nothing unloaded, the stack sleeps and the next"
+                            + " wake rebuilds the link";
                     break;
                 case DriverSetup.DRIVER_STOP_RC:
                     what = "the driver could not stop; nothing unloaded";
