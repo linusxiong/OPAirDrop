@@ -1369,6 +1369,46 @@ boot_reason() {
     [ -n "$_br" ] || _br=$(getprop ro.boot.bootreason 2>/dev/null)
     printf '%s' "$_br"
 }
+# A reboot someone asked for, by the framework's own record, when the boot reason does not say.
+#
+# ColorOS reports a bare `reboot` for a kernel panic and for a reboot from the power menu alike
+# (the 15T, 2026-12-16), so on these phones every reboot inside the window used to read as
+# `unknown` and count a strike -- the person who restarts the phone right after a load (or right
+# after the app's restart of the stack, which arms the same marker) cost the next boot its
+# autoload and, the second time, stopped it for good. The framework keeps its own record:
+# ShutdownThread writes a file into /data/system/shutdown-checkpoints for every shutdown or
+# reboot it carries out, one `Shutdown request from <origin> for reason <reason> at ...` line per
+# request. A kernel panic or a watchdog reset never runs it, so it writes nothing.
+#
+# So the arm keeps the names of the files there (autoload-loading.ckpt), and a marker of another
+# boot is judged against them: a file that is new since the arm, whose every request names a
+# reason someone asks for (userrequested, shell, recovery, bootloader, an OTA: crash_evidence),
+# turns an `unknown` boot reason into `user`. Nothing else moves -- a reason the boot names stays
+# as it was; no new file, a request without a reason, or one like RescueParty, stays `unknown`;
+# without the directory or the list (an older arm) nothing changes -- so a crash loop is caught
+# as before. A user reboot still skips that one boot, as it always has; it only adds no strike.
+SHUTDOWN_CKPT_DIR=$DATA_DIR/system/shutdown-checkpoints
+CRASH_CKPT_FILE=autoload-loading.ckpt
+
+# The reasons in the shutdown checkpoints written since the arm whose list is $1, one per line;
+# 0 when there is at least one and every one of them is a reason someone asks for.
+shutdown_asked_since_arm() {
+    [ -r "$1" ] && [ -d "$SHUTDOWN_CKPT_DIR" ] || return 1
+    _sa_seen=0
+    for _sa_f in "$SHUTDOWN_CKPT_DIR"/*; do
+        [ -f "$_sa_f" ] || continue
+        grep -qxF "${_sa_f##*/}" "$1" 2>/dev/null && continue
+        _sa_r=$(sed -n 's/^Shutdown request from [^ ]* for reason \([^ ]*\) at .*/\1/p' "$_sa_f" 2>/dev/null)
+        [ -n "$_sa_r" ] || return 1
+        for _sa_x in $_sa_r; do
+            [ "$(crash_evidence "reboot,$_sa_x")" = user ] || return 1
+            echo "$_sa_x"
+            _sa_seen=1
+        done
+    done
+    [ "$_sa_seen" = 1 ]
+}
+
 # panic, user or unknown, for a boot reason.
 crash_evidence() {
     case "$1" in
@@ -1400,13 +1440,19 @@ crash_guard_check() {
     _cg_n=$(cat "$_cg_dir/autoload-strikes" 2>/dev/null)
     case "$_cg_n" in ''|*[!0-9]*) _cg_n=0 ;; esac
     _cg_ev=$(crash_evidence "$_cg_reason")
+    _cg_how=$_cg_ev
+    if [ "$_cg_ev" = unknown ] && _cg_ask=$(shutdown_asked_since_arm "$_cg_dir/$CRASH_CKPT_FILE"); then
+        _cg_ev=user
+        _cg_how="user, by the shutdown checkpoint: $(echo $_cg_ask)"
+    fi
+    rm -f "$_cg_dir/$CRASH_CKPT_FILE"
     case "$_cg_ev" in
         panic) _cg_n=$CRASH_STRIKES_MAX ;;
         user) ;;
         *) _cg_n=$((_cg_n + 1)) ;;
     esac
     echo "$_cg_n" > "$_cg_dir/autoload-strikes"
-    _cg_what="the driver was loaded at boot and the phone went down within ${CRASH_HOLD_S}s (boot reason ${_cg_reason:-unknown}: $_cg_ev"
+    _cg_what="the driver was loaded at boot and the phone went down within ${CRASH_HOLD_S}s (boot reason ${_cg_reason:-unknown}: $_cg_how"
     if [ "$_cg_n" -ge "$CRASH_STRIKES_MAX" ]; then
         _cg_line="$_cg_what; $_cg_n in a row)"
         printf '%s\n' "$_cg_line" > "$_cg_dir/autoload-stopped"
@@ -1420,12 +1466,21 @@ crash_guard_check() {
     return 25
 }
 crash_guard_arm() {
-    boot_id > "$(crash_dir)/autoload-loading" 2>/dev/null
+    _ca_dir=$(crash_dir)
+    # The shutdowns the framework has recorded so far (see shutdown_asked_since_arm); before the
+    # marker, so that a marker always has its list. No directory yet: none so far. One that cannot
+    # be listed: no list, and so no evidence later.
+    if [ -d "$SHUTDOWN_CKPT_DIR" ]; then
+        ls "$SHUTDOWN_CKPT_DIR" > "$_ca_dir/$CRASH_CKPT_FILE" 2>/dev/null || rm -f "$_ca_dir/$CRASH_CKPT_FILE"
+    else
+        : > "$_ca_dir/$CRASH_CKPT_FILE" 2>/dev/null
+    fi
+    boot_id > "$_ca_dir/autoload-loading" 2>/dev/null
     sync
     say "CRASH_GUARD armed for ${CRASH_HOLD_S}s"
 }
 crash_guard_disarm() {
-    rm -f "$(crash_dir)/autoload-loading"
+    rm -f "$(crash_dir)/autoload-loading" "$(crash_dir)/$CRASH_CKPT_FILE"
     sync
 }
 # The phone stayed up for the window after this boot's load: the load is good, the count
@@ -1439,7 +1494,7 @@ cmd_crash_hold() {
     sleep "$CRASH_HOLD_S"
     _ch_dir=$(crash_dir)
     [ "$(cat "$_ch_dir/autoload-loading" 2>/dev/null)" = "${2:-}" ] || return 0
-    rm -f "$_ch_dir/autoload-loading" "$_ch_dir/autoload-strikes"
+    rm -f "$_ch_dir/autoload-loading" "$_ch_dir/autoload-strikes" "$_ch_dir/$CRASH_CKPT_FILE"
     sync
 }
 

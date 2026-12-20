@@ -2303,6 +2303,84 @@ public class AwdlStackScriptTest {
         assertEquals("rc=0", guard("boot-z", ""));
     }
 
+    /** A file of /data/system/shutdown-checkpoints, as ShutdownThread writes one. */
+    private void checkpoint(String name, String... reasons) throws IOException {
+        File ck = dir(dir(dir(root, "data"), "system"), "shutdown-checkpoints");
+        StringBuilder text = new StringBuilder();
+        for (String r : reasons) {
+            text.append("Shutdown request from BINDER").append(r.isEmpty() ? "" : " for reason " + r)
+                    .append(" at 2026-12-19 15:17:30.000 UTC (epoch=1766157450000)\n")
+                    .append("com.android.server.power.PowerManagerService$BinderService.reboot\n");
+        }
+        write(new File(ck, name), text.toString(), false);
+    }
+
+    /**
+     * ColorOS says a bare `reboot` for a panic and for the power menu alike. A reboot the framework
+     * recorded as asked for -- a shutdown checkpoint new since the load, every request in it a
+     * reason someone asks for -- adds no strike (that boot is still skipped, as for any user
+     * reboot), however often. Anything less is judged as before.
+     */
+    @Test
+    public void aRebootTheFrameworkRecordsAsAskedForAddsNoStrike() throws Exception {
+        checkpoint("checkpoints-1000", "userrequested");
+        String[] ids = {"a", "c", "e"};
+        for (int i = 0; i < ids.length; i++) {
+            assertEquals("rc=0", guard("boot-" + ids[i], ""));
+            load("boot-" + ids[i]);
+            checkpoint("checkpoints-" + (2000 + i), "userrequested");
+            String next = guard("boot-" + ids[i] + "2", "reboot");
+            assertTrue(next, next.startsWith("rc=25 not this boot")
+                    && next.contains("(boot reason reboot: user, by the shutdown checkpoint: userrequested; 0 of 2)"));
+        }
+        assertFalse(stopped());
+        assertFalse(new File(base, "state/autoload-loading.ckpt").exists());
+    }
+
+    /** No new checkpoint, one without a reason, one RescueParty wrote, or a panic named: a strike, as before. */
+    @Test
+    public void aCheckpointThatDoesNotSayAPersonAskedChangesNothing() throws Exception {
+        // Only the one from before the load.
+        checkpoint("checkpoints-1000", "userrequested");
+        load("boot-a");
+        assertTrue(guard("boot-b", "reboot").contains("(boot reason reboot: unknown; 1 of 2)"));
+        tearDown();
+        setUp();
+        String[][] cases = {{""}, {"RescueParty"}, {"userrequested", "RescueParty"}};
+        for (String[] reasons : cases) {
+            load("boot-a");
+            checkpoint("checkpoints-2000", reasons);
+            String b = guard("boot-b", "reboot");
+            assertTrue(java.util.Arrays.toString(reasons) + ": " + b, b.contains("(boot reason reboot: unknown; 1 of 2)"));
+            tearDown();
+            setUp();
+        }
+        // The boot reason names a panic: stopped at once, whatever the framework wrote.
+        load("boot-a");
+        checkpoint("checkpoints-2000", "userrequested");
+        assertTrue(guard("boot-b", "kernel_panic").startsWith("rc=25 autoload stopped"));
+        tearDown();
+        setUp();
+        // No directory at all (another ROM): as before.
+        load("boot-a");
+        assertTrue(guard("boot-b", "reboot").contains("1 of 2"));
+    }
+
+    /** The app's restart arms the same marker, and a person's reboot inside its window is judged the same way. */
+    @Test
+    public void aRebootAfterTheRestartIsJudgedAsAfterTheAutoload() throws Exception {
+        checkpoint("checkpoints-1000", "userrequested");
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0) + rebindColdPath(0);
+        write(new File(dir(base, "state"), "stack-boot"), "boot-0\n", false);
+        String out = sh(env + "BOOT_REBIND=1; REBIND_REASON='wake failed twice: x'; cmd_boot boot Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("LOADING armed=boot-0"));
+        assertEquals("checkpoints-1000", read(new File(base, "state/autoload-loading.ckpt")).trim());
+        checkpoint("checkpoints-2000", "userrequested");
+        String next = guard("boot-1", "reboot");
+        assertTrue(next, next.contains("user, by the shutdown checkpoint: userrequested; 0 of 2"));
+        assertFalse(stopped());
+    }
+
     /** The job after unlock runs `boot` itself when service.sh deferred: it must not load what service.sh skipped. */
     @Test
     public void aSkippedBootStaysSkippedForTheJobAfterUnlock() throws Exception {

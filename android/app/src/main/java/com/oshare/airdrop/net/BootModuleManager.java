@@ -438,7 +438,7 @@ public final class BootModuleManager {
 
     /** 崩溃守卫的记账文件（{@code awdl-stack.sh} 的 "Crash guard"），模块与解锁后兜底两条路各一份。 */
     private static final String[] CRASH_GUARD_FILES = {
-            "autoload-stopped", "autoload-strikes", "autoload-loading", "autoload-skip"};
+            "autoload-stopped", "autoload-strikes", "autoload-loading", "autoload-loading.ckpt", "autoload-skip"};
 
     /** 清掉崩溃守卫的记账：只在人重新打开开机自动加载时。必须在后台线程调用。 */
     static void clearCrashGuard(Context app) {
