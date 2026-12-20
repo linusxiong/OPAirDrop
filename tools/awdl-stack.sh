@@ -2346,6 +2346,8 @@ load_stack() {
         WIDE_CHAN_PARAM=1
         HT_PARAM=0
     fi
+    # The 6 GHz band, when the person chose it and this qca has the parameter (see band_choice).
+    band_insmod_args
     # shellcheck disable=SC2086  # word splitting is the point: one insmod argument per word
     insmod_safe "$BASE/$KO_QCA" \
         passthru_ht=$HT_PARAM passthru_chan_11ac=$WIDE_CHAN_PARAM \
@@ -2361,8 +2363,9 @@ load_stack() {
         passthru_sta_coexist=${STA_COEXIST:-5} passthru_sta_regular_rx=1 passthru_sta_action_rx=${PASSTHRU_STA_ACTION_RX:-0} \
         passthru_coex_modem_mode=${COEX_MODEM_MODE:-2} \
         passthru_pas_discovery_actions=1 \
-        $TUNE_INSMOD $PACK_QCA_PARAMS \
+        $TUNE_INSMOD $PACK_QCA_PARAMS $BAND_INSMOD \
         || return 12
+    band_after_load
     # A pack without mac80211 (canoe) keeps the factory one. Not every factory mac80211 has a
     # rate control algorithm wonder can use: generation-5 builds up to 16.0.5 have none
     # (report A: `Failed to select rate control algorithm`, see wonder_probe_reason). The fixed
@@ -2878,6 +2881,111 @@ cmd_country() {
             return 2
             ;;
     esac
+}
+
+# ---------------------------------------------------------------------------
+# The 6 GHz band: the app's opt-in setting (SixGhz.java)
+#
+# OPLUS's Wi-Fi ini says `BandCapability=3` (2.4 + 5 GHz, "disable WIFI 6G capability"), so no
+# driver registers the 6 GHz band and no country code can bring it up. Our qca can be told
+# otherwise when it loads: `passthru_band_capability=<bitmap>` (1 = 2.4, 2 = 5, 4 = 6 GHz; 0 =
+# follow the ini; read-only after load). Measured on the 15T with 7: `iw phy` listed Band 4 with
+# 58 usable channels under US, the framework joined its network as MLO 5180 + 6455, and AirDrop on
+# 5745 kept working through sleep and wake with both links up.
+#
+# The choice is the person's and off by default -- nothing is passed then, and the ini decides
+# exactly as before. The app writes it as `files/wifi-band-6ghz` (`on` / `off`). A run that can
+# read the app's files takes it from there and mirrors it into its own state and the boot module's
+# (BOOT_MODULE_PAYLOAD/state), which is where the boot autoload, before the first unlock, finds it;
+# the module's deploy copies it there too (BootModuleManager.moduleSyncScript). It is passed only
+# to a qca that has the parameter -- an older module refuses to load on an unknown one -- which is
+# read from the file itself (its .modinfo names `parmtype=passthru_band_capability:`) and
+# remembered per file hash. What the loaded driver then took is read back (the parameter, and its
+# `OPAIRSHAREBAND: ... final band_capability=N (6 GHz on|off)` line) into the driver diagnostics
+# and `files/band-state`, next to the country status that counts the usable 6 GHz channels.
+BAND_FILE=wifi-band-6ghz
+BAND_PARAM=passthru_band_capability
+BAND_ALL=7
+BAND_STATE_FILE=band-state
+BAND_CACHE=qca-band-param
+
+# `on` or `off`. The app's file when the app's files can be read (no file: off), mirrored into this
+# run's state and the boot module's; else (before the first unlock) the last mirrored copy here.
+band_choice() {
+    if [ -d "$(app_dir)" ]; then
+        _bc=$(head -n 1 "$(app_dir)/$BAND_FILE" 2>/dev/null | tr -d ' \t\r')
+        [ "$_bc" = on ] || _bc=off
+        for _bm in "$STATE" "$BOOT_MODULE_PAYLOAD/state"; do
+            # Only a payload that exists: the module is not created here.
+            [ -d "${_bm%/state}" ] || continue
+            [ "$(cat "$_bm/$BAND_FILE" 2>/dev/null)" = "$_bc" ] && continue
+            mkdir -p "$_bm" 2>/dev/null && printf '%s\n' "$_bc" > "$_bm/$BAND_FILE" 2>/dev/null
+        done
+    else
+        _bc=$(head -n 1 "$STATE/$BAND_FILE" 2>/dev/null | tr -d ' \t\r')
+        [ "$_bc" = on ] || _bc=off
+    fi
+    echo "$_bc"
+}
+
+# 0 when this pack's qca ($1, default KO_QCA) has the parameter, read without loading it.
+qca_has_band_param() {
+    _qb_ko=$BASE/${1:-$KO_QCA}
+    [ -f "$_qb_ko" ] || return 1
+    _qb_sha=$(sha256sum "$_qb_ko" 2>/dev/null | awk '{print $1}')
+    _qb_hit=
+    [ -n "$_qb_sha" ] && _qb_hit=$(awk -v h="$_qb_sha" '$1 == h { print $2; exit }' "$STATE/$BAND_CACHE" 2>/dev/null)
+    if [ -z "$_qb_hit" ]; then
+        _qb_n=$(grep -ac "parmtype=$BAND_PARAM:" "$_qb_ko" 2>/dev/null)
+        case "$_qb_n" in ''|0|*[!0-9]*) _qb_hit=no ;; *) _qb_hit=yes ;; esac
+        [ -n "$_qb_sha" ] && printf '%s %s\n' "$_qb_sha" "$_qb_hit" >> "$STATE/$BAND_CACHE" 2>/dev/null
+    fi
+    [ "$_qb_hit" = yes ]
+}
+
+# Decides what the qca's insmod gets (BAND_INSMOD: the argument, or nothing) and says it in one
+# line. BAND_CHOICE, BAND_PASSED (the bitmap or `none`) and BAND_WHY (off | no-param | on) stay
+# for the line after the load; BAND_T0 is the kernel log's stamp before it.
+band_insmod_args() {
+    BAND_INSMOD=
+    BAND_PASSED=none
+    BAND_T0=$(dmesg_now)
+    BAND_CHOICE=$(band_choice)
+    if [ "$BAND_CHOICE" != on ]; then
+        BAND_WHY=off
+        _ba_words='the 6 GHz band is off: nothing passed, the Wi-Fi ini decides'
+    elif ! qca_has_band_param; then
+        BAND_WHY=no-param
+        _ba_words="the 6 GHz band is on, but this pack's qca ($KO_QCA) has no $BAND_PARAM; nothing passed"
+    else
+        BAND_WHY=on
+        BAND_PASSED=$BAND_ALL
+        BAND_INSMOD="$BAND_PARAM=$BAND_ALL"
+        _ba_words='the 6 GHz band is on: 2.4 + 5 + 6 GHz'
+    fi
+    say "BAND_CAPABILITY passed=$BAND_PASSED why=$BAND_WHY ($_ba_words)"
+}
+
+# What the loaded qca says it took: its parameter (absent on an older module) and the driver's own
+# line of this load. One word list, for the driver diagnostics and band-state.
+band_loaded_words() {
+    _bl_p=$(qca_param "$BAND_PARAM")
+    _bl_l=$(kernel_lines_since "${BAND_T0:-0}" 'OPAIRSHAREBAND:.*final' 50 | tail -n 1)
+    [ -n "${BAND_T0:-}" ] || _bl_l=$(dmesg 2>/dev/null | grep 'OPAIRSHAREBAND:.*final' | tail -n 1)
+    _bl_f=$(printf '%s\n' "$_bl_l" | sed -n 's/.*final band_capability=\([0-9][0-9]*\).*/\1/p')
+    case "$_bl_l" in
+        *'(6 GHz on)'*) _bl_6=on ;;
+        *'(6 GHz off)'*) _bl_6=off ;;
+        *) _bl_6='?' ;;
+    esac
+    printf 'param=%s final=%s six_ghz=%s' "${_bl_p:-absent}" "${_bl_f:-?}" "$_bl_6"
+}
+
+# After the qca's insmod: the line, and `files/band-state` for the app's 6 GHz status.
+band_after_load() {
+    _bal=$(band_loaded_words)
+    say "BAND_CAPABILITY_LOADED $_bal"
+    publish_app_file "$BAND_STATE_FILE" "band choice=${BAND_CHOICE:-off} passed=${BAND_PASSED:-none} why=${BAND_WHY:-off} $_bal boot=$(boot_short)"
 }
 
 # `iw dev <if> info` in, one `<MHz> <width MHz>` line per link out (no width: just the MHz).
@@ -3575,6 +3683,7 @@ dump_driver_diag() {
     mods="$(awk '$1 ~ /qca|wlan|mac80211|wonder|cnss/ {printf "%s(%s),",$1,$3}' /proc/modules 2>/dev/null | sed 's/,$//')"
     [ -n "$mods" ] && say "DIAG_LSMOD $mods"
     say "DIAG_WONDER $(wonder_rate_control_line)"
+    say "DIAG_BAND choice=$(band_choice) $(band_loaded_words)"
     dmesg 2>/dev/null \
         | grep -iE 'qca_cld3|module|symbol|vermagic|passthru|wonder|cnss|disagrees|unknown parameter|invalid' \
         | tail -n 12 \
@@ -3638,6 +3747,7 @@ dump_radio_snapshot() {
     modem="$(cat /sys/module/qca_cld3_peach_v2/parameters/passthru_coex_modem_mode 2>/dev/null || echo -)"
     fwtype="$(cat /sys/module/qca_cld3_peach_v2/parameters/passthru_fwtype 2>/dev/null || echo -)"
     say "DIAG_RADIO ifaces=[${summary:-none}] coex=$coex modem=$modem fwtype=$fwtype"
+    say "DIAG_BAND choice=$(band_choice) $(band_loaded_words)"
     COUNTRY_STEP=diag
     country_status | sed 's/^COUNTRY /DIAG_COUNTRY /'
     # 只抠排查要用的值。WifiInfo 是一整行，按行 grep 会把 SSID、BSSID、MAC、IP 和 AP MLD
@@ -3749,6 +3859,9 @@ cmd_start() {
 cmd_stop() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
     say 'STACK_SCRIPT_BEGIN'
+    # The 6 GHz choice follows into the boot module's state even when what follows is refused:
+    # the next boot's autoload loads with what the person chose last.
+    band_choice >/dev/null
     # After a failed stop: a driver that can finish it gets one more try, because a person
     # asked; old drivers, and a try that fails again, keep the refusal until the restart.
     if stop_failed_this_boot && ! recover_failed_stop && stop_failure_refuses stop; then
@@ -4526,6 +4639,7 @@ boot_busy() {
 cmd_boot() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
     say 'STACK_SCRIPT_BEGIN'
+    band_choice >/dev/null
     BOOT_NAME=${2:-}
     mkdir -p "$STATE"
     if [ -n "$BOOT_NAME" ]; then

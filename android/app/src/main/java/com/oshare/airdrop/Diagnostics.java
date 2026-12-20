@@ -331,6 +331,7 @@ public final class Diagnostics {
         // Wi-Fi 规格（不输出 SSID / BSSID / MAC / IP）
         sb.append("Wi-Fi 规格: ").append(describeWifi(app)).append('\n');
         sb.append("Wi-Fi 国家码: ").append(describeCountry(app, forReport)).append('\n');
+        sb.append("6 GHz 频段: ").append(describeSixGhz(app, forReport)).append('\n');
         sb.append("蜂窝/网络: ").append(describeNetwork(app)).append('\n');
         return sb.toString();
     }
@@ -398,6 +399,21 @@ public final class Diagnostics {
             return com.oshare.airdrop.net.WifiCountry.diagnosticsLine(
                     com.oshare.airdrop.net.WifiCountry.chosen(app),
                     com.oshare.airdrop.net.WifiCountry.readCurrent(app), forReport);
+        } catch (Throwable t) {
+            return "err(" + t.getClass().getSimpleName() + ")";
+        }
+    }
+
+    /**
+     * The 6 GHz band setting (net.SixGhz): on/off and the usable 6 GHz channels; the exported
+     * bundle also what the last load passed and why, and the country it is counted under.
+     */
+    private static String describeSixGhz(Context app, boolean forReport) {
+        try {
+            return com.oshare.airdrop.net.SixGhz.diagnosticsLine(
+                    com.oshare.airdrop.net.SixGhz.enabled(app),
+                    com.oshare.airdrop.net.WifiCountry.readCurrent(app),
+                    com.oshare.airdrop.net.SixGhz.readLoaded(app), forReport);
         } catch (Throwable t) {
             return "err(" + t.getClass().getSimpleName() + ")";
         }

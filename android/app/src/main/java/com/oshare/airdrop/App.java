@@ -59,6 +59,8 @@ public final class App extends Application {
         // The Wi-Fi country code the person chose (WifiCountry): the framework forgets it at a
         // reboot, so the first start after one puts it back. Nothing when it follows the system.
         com.oshare.airdrop.net.WifiCountry.reapplySoon(this, "app start");
+        // The file the script reads for the 6 GHz band, in step with the setting.
+        com.oshare.airdrop.AppExecutors.io().execute(() -> com.oshare.airdrop.net.SixGhz.publish(this));
         com.oshare.airdrop.net.WifiCountry.install(this);
         // 不传页面：这里没有页面，也不该碰任何一个页面正在用的观察者。
         ReceiveService.follow(this);

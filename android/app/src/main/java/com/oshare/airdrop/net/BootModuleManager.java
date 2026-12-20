@@ -846,6 +846,14 @@ public final class BootModuleManager {
                 + "if [ -f \"$SRC/state/manual-install\" ]; then\n"
                 + "  mkdir -p \"$PAY/state\" && cp -f \"$SRC/state/manual-install\" \"$PAY/state/manual-install\" || true\n"
                 + "fi\n"
+                // 6 GHz 频段的选择（SixGhz 写在 App 的 files 里，即 $SRC 的上一层）：开机自动加载在首次
+                // 解锁前读不到 App 的文件，读的是这一份。没有文件就是关。
+                + "if [ -f \"$SRC/../" + SixGhz.CHOICE_FILE + "\" ]; then\n"
+                + "  mkdir -p \"$PAY/state\" && cp -f \"$SRC/../" + SixGhz.CHOICE_FILE + "\" \"$PAY/state/"
+                + SixGhz.CHOICE_FILE + "\" || true\n"
+                + "else\n"
+                + "  rm -f \"$PAY/state/" + SixGhz.CHOICE_FILE + "\"\n"
+                + "fi\n"
                 + "echo MODULE_OK\n";
     }
 

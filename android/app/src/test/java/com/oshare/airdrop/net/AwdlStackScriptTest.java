@@ -2376,6 +2376,141 @@ public class AwdlStackScriptTest {
         assertEquals("rc=0", guard("boot-z", ""));
     }
 
+    // ------------------------------------------------------------------ the 6 GHz band
+
+    /**
+     * A phone for load_stack's qca insmod: this pack's qca (legacy names), with or without the
+     * parameter in its .modinfo; a kernel log; and an insmod that, for a qca that has the
+     * parameter, sets it and prints the driver's OPAIRSHAREBAND line as the fixed driver does.
+     * Every other kernel call is a stub. Returns the stubs.
+     */
+    private String bandPhone(boolean qcaHasParam) throws Exception {
+        write(new File(base, "qca_cld3_peach_v2.ko"), "\u007fELF\u0000\u0000parm=passthru_ht:x\u0000parmtype=passthru_ht:int\u0000"
+                + (qcaHasParam ? "parm=passthru_band_capability:bitmap\u0000parmtype=passthru_band_capability:int\u0000" : "")
+                + "vermagic=6.12.69\u0000", false);
+        File params = dir(dir(dir(root, "sysmodule"), "qca_cld3_peach_v2"), "parameters");
+        new File(params, "passthru_band_capability").delete();
+        write(new File(root, "dmesg"), "[  100.000000][T1] boot\n", false);
+        write(new File(dir(root, "bin"), "dmesg"), "#!/bin/sh\ncat '" + root + "/dmesg'\n", true);
+        if (qcaHasParam) {
+            write(new File(root, "has-param"), "", false);
+        } else {
+            new File(root, "has-param").delete();
+        }
+        dir(root, "app");
+        String r = root.getPath();
+        return "export SYS_MODULE='" + r + "/sysmodule'; app_dir() { echo '" + r + "/app'; }; app_uid() { :; };"
+                + " rmmod() { :; }; stop_hal() { :; }; defrag_memory() { :; }; load_wonder() { return 0; };"
+                + " wonder_rate_control_line() { echo rate_control=driver; }; provider_needed() { return 1; };"
+                + " replaces_factory_wonder() { return 1; };"
+                + " insmod_safe() { echo \"insmod $*\" >> '" + fake + "/ld'; case \"$1\" in *qca_cld3*) ;; *) return 0 ;; esac;"
+                + "  [ -f '" + r + "/has-param' ] || return 0; v=0; case \"$*\" in *passthru_band_capability=7*) v=7 ;; esac;"
+                + "  echo $v > '" + params + "/passthru_band_capability';"
+                + "  if [ $v = 7 ]; then f=7; o=on; else f=3; o=off; fi;"
+                + "  t=$((500 + $(wc -l < '" + r + "/dmesg')));"
+                + "  echo \"[  $t.000000][T1] OPAIRSHAREBAND: ini=3 param=$v final band_capability=$f (6 GHz $o)\" >> '" + r + "/dmesg';"
+                + "  return 0; }; ";
+    }
+
+    /** The qca insmod's arguments, the last one. */
+    private String qcaInsmod() throws IOException {
+        String last = "";
+        for (String line : read(new File(fake, "ld")).split("\n")) {
+            if (line.contains("qca_cld3_peach_v2.ko")) {
+                last = line;
+            }
+        }
+        return last;
+    }
+
+    /**
+     * The person's choice reaches the qca's insmod only when it is on and this pack's qca has the
+     * parameter; the load says so in one line, reads back what the driver took, and publishes it
+     * (band-state) for the app's status. Off -- no file, as for anyone who never touched it --
+     * passes nothing, as before.
+     */
+    @Test
+    public void theSixGhzBandIsPassedOnlyWhenChosenAndTheQcaHasIt() throws Exception {
+        String env = bandPhone(true);
+        String out = sh(env + "load_stack; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        assertTrue(out, out.contains("BAND_CAPABILITY passed=none why=off (the 6 GHz band is off: nothing passed, the Wi-Fi ini decides)"));
+        assertFalse(qcaInsmod(), qcaInsmod().contains("passthru_band_capability"));
+        assertTrue(out, out.contains("BAND_CAPABILITY_LOADED param=0 final=3 six_ghz=off"));
+        assertEquals("band choice=off passed=none why=off param=0 final=3 six_ghz=off boot=boot",
+                read(new File(root, "app/band-state")).trim());
+        // On: passed, taken, said; the choice mirrored into the script's own state.
+        write(new File(root, "app/" + SixGhz.CHOICE_FILE), "on\n", false);
+        out = sh(env + "load_stack; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("BAND_CAPABILITY passed=7 why=on (the 6 GHz band is on: 2.4 + 5 + 6 GHz)"));
+        assertTrue(qcaInsmod(), qcaInsmod().endsWith(" passthru_band_capability=7"));
+        assertTrue(out, out.contains("BAND_CAPABILITY_LOADED param=7 final=7 six_ghz=on"));
+        String state = read(new File(root, "app/band-state")).trim();
+        assertEquals("band choice=on passed=7 why=on param=7 final=7 six_ghz=on boot=boot", state);
+        SixGhz.Loaded loaded = SixGhz.Loaded.parse(state);
+        assertEquals("7", loaded.passed);
+        assertEquals("on", read(new File(base, "state/" + SixGhz.CHOICE_FILE)).trim());
+        // Read from the file once per hash: one line for this module after two loads.
+        String cache = read(new File(base, "state/qca-band-param"));
+        assertEquals(cache, 1, cache.trim().split("\n").length);
+        assertTrue(cache, cache.trim().endsWith(" yes"));
+        // A remembered answer is the answer: the file is not read again for that hash.
+        write(new File(base, "state/qca-band-param"), cache.trim().replace(" yes", " no") + "\n", false);
+        out = sh(env + "load_stack");
+        assertTrue(out, out.contains("passed=none why=no-param"));
+        new File(base, "state/qca-band-param").delete();
+        // An older qca without it: never given an unknown parameter, and the status says why.
+        env = bandPhone(false);
+        out = sh(env + "load_stack; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("BAND_CAPABILITY passed=none why=no-param (the 6 GHz band is on,"
+                + " but this pack's qca (qca_cld3_peach_v2.ko) has no passthru_band_capability; nothing passed)"));
+        assertFalse(qcaInsmod(), qcaInsmod().contains("passthru_band_capability"));
+        assertTrue(out, out.contains("BAND_CAPABILITY_LOADED param=absent final=? six_ghz=?"));
+        loaded = SixGhz.Loaded.parse(read(new File(root, "app/band-state")));
+        assertEquals(SixGhz.Shape.NO_OPTION, SixGhz.shape(true, null, loaded));
+        // The driver diagnostics carry the same words.
+        assertTrue(sh(env + "dump_driver_diag").contains("DIAG_BAND choice=on param=absent final=? six_ghz=?"));
+    }
+
+    /**
+     * The boot autoload runs before the first unlock, when the app's files cannot be read: it
+     * loads with the copy a person's run mirrored into the boot module's state -- on, then off.
+     */
+    @Test
+    public void theBootAutoloadLoadsWithTheChoiceThePersonMadeBeforeTheUnlock() throws Exception {
+        String env = bandPhone(true);
+        File payload = dir(root, "payload");
+        dir(payload, "state");
+        for (String choice : new String[] {"on", "off"}) {
+            // A person's run (the app's files readable) mirrors the choice into the module's state.
+            write(new File(root, "app/" + SixGhz.CHOICE_FILE), choice + "\n", false);
+            assertEquals(choice, sh(env + "BOOT_MODULE_PAYLOAD='" + payload + "'; band_choice"));
+            assertEquals(choice, read(new File(payload, "state/" + SixGhz.CHOICE_FILE)).trim());
+            // The module's own boot, as service.sh runs it: its payload is this run's BASE, so its
+            // state is STATE; the app's files are still locked.
+            write(new File(dir(base, "state"), SixGhz.CHOICE_FILE), read(new File(payload, "state/" + SixGhz.CHOICE_FILE)), false);
+            new File(fake, "ld").delete();
+            String out = sh(env + "BOOT_MODULE_PAYLOAD='" + base + "'; app_dir() { echo '" + root + "/locked/files'; };"
+                    + " start_guard() { :; }; stop_guard() { :; }; freezer_off() { :; }; freezer_restore() { :; }; stop_daemon() { :; };"
+                    + " check_conflicting_modules() { return 0; }; our_wonder_loaded() { return 1; }; loaded() { return 1; };"
+                    + " preflight_check() { return 0; }; wifi_state() { echo 1; }; wifi_stack_set() { :; }; wifi_wait() { return 0; };"
+                    + " svc() { :; }; link_up() { return 0; }; resume_hal() { :; }; choose_radio() { :; };"
+                    + " start_daemon() { DAEMON_PID=1; DAEMON_TUN=up; }; publish_ko_fp() { :; }; dump_radio_snapshot() { :; };"
+                    + " record_install() { :; }; crash_guard_hold() { :; };"
+                    + " cmd_boot boot Air; echo \"rc=$?\"");
+            assertTrue(choice + ": " + out, out.endsWith("rc=0") && out.contains("CRASH_GUARD armed"));
+            if ("on".equals(choice)) {
+                assertTrue(out, out.contains("BAND_CAPABILITY passed=7 why=on"));
+                assertTrue(qcaInsmod(), qcaInsmod().endsWith(" passthru_band_capability=7"));
+            } else {
+                assertTrue(out, out.contains("BAND_CAPABILITY passed=none why=off"));
+                assertFalse(qcaInsmod(), qcaInsmod().contains("passthru_band_capability"));
+            }
+            new File(base, "state/autoload-loading").delete();
+            new File(base, "state/stack-boot").delete();
+        }
+    }
+
     /** A file of /data/system/shutdown-checkpoints, as ShutdownThread writes one. */
     private void checkpoint(String name, String... reasons) throws IOException {
         File ck = dir(dir(dir(root, "data"), "system"), "shutdown-checkpoints");
