@@ -321,6 +321,7 @@ public final class Diagnostics {
 
         // Wi-Fi 规格（不输出 SSID / BSSID / MAC / IP）
         sb.append("Wi-Fi 规格: ").append(describeWifi(app)).append('\n');
+        sb.append("Wi-Fi 国家码: ").append(describeCountry(app)).append('\n');
         sb.append("蜂窝/网络: ").append(describeNetwork(app)).append('\n');
         return sb.toString();
     }
@@ -374,6 +375,27 @@ public final class Diagnostics {
             } catch (Throwable ignored) {
             }
             return "ON | " + std + " | " + band + " " + freq + "MHz | " + linkMbps + "Mbps" + mlo;
+        } catch (Throwable t) {
+            return "err(" + t.getClass().getSimpleName() + ")";
+        }
+    }
+
+    /**
+     * The country-code setting (net.WifiCountry): what the person chose, and the last status
+     * the script read back (effective code, its source, 6 GHz channels the driver enables).
+     */
+    private static String describeCountry(Context app) {
+        try {
+            String want = com.oshare.airdrop.net.WifiCountry.chosen(app);
+            com.oshare.airdrop.net.WifiCountry.Status st = com.oshare.airdrop.net.WifiCountry.read(app);
+            String setting = want.isEmpty() ? "follow-system" : want;
+            if (st == null) {
+                return "setting=" + setting + " status=none";
+            }
+            return "setting=" + setting + " effective=" + st.effective + " framework=" + st.framework
+                    + " driver=" + st.driver + " source=" + st.source + " six_ghz=" + st.sixGhz + "/"
+                    + st.sixGhzListed + " (no-IR " + st.sixGhzNoIr + ") awdl_5745=" + st.awdl5745
+                    + " step=" + st.step + " boot=" + st.boot;
         } catch (Throwable t) {
             return "err(" + t.getClass().getSimpleName() + ")";
         }

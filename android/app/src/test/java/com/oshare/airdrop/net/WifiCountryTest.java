@@ -1,0 +1,111 @@
+package com.oshare.airdrop.net;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import com.oshare.airdrop.L10n;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+/** The country-code setting's pure parts: the code, the gate, the script's status line and its words. */
+public class WifiCountryTest {
+
+    @Before
+    public void english() {
+        L10n.setOverride(L10n.Lang.EN);
+    }
+
+    @After
+    public void back() {
+        L10n.setOverride(L10n.Lang.ZH_CN);
+    }
+
+    @Test
+    public void aCodeIsTwoLettersUpperCased() {
+        assertEquals("US", WifiCountry.normalize("US"));
+        assertEquals("US", WifiCountry.normalize(" us "));
+        assertEquals("DE", WifiCountry.normalize("de"));
+        for (String bad : new String[] {"", "U", "USA", "U1", "00", "1A", "Ü S", "u-s", null}) {
+            assertNull(String.valueOf(bad), WifiCountry.normalize(bad));
+        }
+    }
+
+    @Test
+    public void nothingIsChangedDuringATransferOrAStackOperation() {
+        assertNull(WifiCountry.refusal(false, false));
+        assertTrue(WifiCountry.refusal(true, false).contains("transfer"));
+        assertTrue(WifiCountry.refusal(false, true).contains("driver"));
+        assertTrue(WifiCountry.refusal(true, true).contains("transfer"));
+    }
+
+    private static WifiCountry.Status st(String fields) {
+        return WifiCountry.Status.parse("country " + fields + " boot=4f1c at=1766150216");
+    }
+
+    @Test
+    public void theScriptsLineIsRead() {
+        WifiCountry.Status s = st("effective=US framework=US driver=US source=ours ours=US six_ghz=59"
+                + " six_ghz_noir=59 six_ghz_listed=59 awdl_5745=ok step=applied");
+        assertEquals("US", s.effective);
+        assertEquals("ours", s.source);
+        assertEquals(59, s.sixGhz);
+        assertEquals(59, s.sixGhzNoIr);
+        assertEquals("ok", s.awdl5745);
+        assertEquals("applied", s.step);
+        assertTrue(s.holds("US", "4f1c"));
+        assertFalse(s.holds("US", "9999"));
+        assertFalse(s.holds("DE", "4f1c"));
+        assertNull(WifiCountry.Status.parse("COUNTRY_SET step=framework"));
+        assertNull(WifiCountry.Status.parse(null));
+        assertNull(WifiCountry.Status.parse("stack up boot=4f1c"));
+        // Fields it does not know, or missing ones, do not break it.
+        s = WifiCountry.Status.parse("country effective=CN newfield=1");
+        assertEquals(0, s.sixGhz);
+        assertEquals("system", s.source);
+    }
+
+    @Test
+    public void theWordsSayWhat6GhzReallyIs() {
+        assertEquals("Country US (set by this app); 59 6 GHz channels usable",
+                st("effective=US framework=US driver=US source=ours ours=US six_ghz=59 six_ghz_noir=59"
+                        + " six_ghz_listed=59 awdl_5745=ok step=applied").sentence("US"));
+        // The code took, the driver gives no 6 GHz at all: said, not passed off as success.
+        assertEquals("Country is US, but the driver exposes no 6 GHz channel (limited by firmware or board data)",
+                st("effective=US framework=US driver=US source=ours ours=US six_ghz=0 six_ghz_noir=0"
+                        + " six_ghz_listed=0 awdl_5745=ok step=applied").sentence("US"));
+        assertEquals("Country is US, but the driver keeps all 59 6 GHz channels disabled (limited by firmware or board data)",
+                st("effective=US framework=US driver=US source=ours ours=US six_ghz=0 six_ghz_noir=0"
+                        + " six_ghz_listed=59 awdl_5745=ok step=applied").sentence("US"));
+        assertEquals("The system has US; the driver still has CN (takes effect once Wi-Fi is on)",
+                st("effective=CN framework=US driver=CN source=ours ours=US six_ghz=0 six_ghz_noir=0"
+                        + " six_ghz_listed=59 awdl_5745=ok step=framework-only").sentence("US"));
+        assertTrue(st("effective=CN framework=CN driver=CN source=system ours=- six_ghz=0 six_ghz_noir=0"
+                + " six_ghz_listed=59 awdl_5745=ok step=framework-refused").sentence("US")
+                .startsWith("The system refused to change the country code"));
+        assertTrue(st("effective=CN framework=CN driver=CN source=system ours=- six_ghz=0 six_ghz_noir=0"
+                + " six_ghz_listed=59 awdl_5745=ok step=refused-awdl-channel").sentence("JP")
+                .startsWith("AirDrop's channel 149 (5745 MHz) is not allowed"));
+        // Following the system: what the system has.
+        assertEquals("Country CN (system); no 6 GHz channel",
+                st("effective=CN framework=CN driver=CN source=system ours=- six_ghz=0 six_ghz_noir=0"
+                        + " six_ghz_listed=59 awdl_5745=ok step=cleared").sentence(""));
+        assertEquals("Country US (system); 24 6 GHz channels usable",
+                st("effective=US framework=US driver=US source=system ours=- six_ghz=24 six_ghz_noir=24"
+                        + " six_ghz_listed=59 awdl_5745=ok step=status").sentence(""));
+    }
+
+    @Test
+    public void everyLanguageHasTheWords() {
+        WifiCountry.Status none = st("effective=US framework=US driver=US source=ours ours=US six_ghz=0"
+                + " six_ghz_noir=0 six_ghz_listed=0 awdl_5745=ok step=applied");
+        for (L10n.Lang lang : new L10n.Lang[] {L10n.Lang.ZH_CN, L10n.Lang.ZH_HANT, L10n.Lang.JA, L10n.Lang.KO}) {
+            L10n.setOverride(lang);
+            String s = none.sentence("US");
+            assertTrue(lang + ": " + s, s.contains("US") && s.contains("6") && !s.startsWith("Country is"));
+        }
+    }
+}

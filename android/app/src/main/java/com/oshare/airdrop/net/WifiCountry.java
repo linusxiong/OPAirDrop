@@ -1,0 +1,370 @@
+package com.oshare.airdrop.net;
+
+import com.oshare.airdrop.L10n;
+import com.oshare.airdrop.Log;
+import com.oshare.airdrop.StackState;
+import com.oshare.airdrop.receive.Listener;
+import com.oshare.airdrop.send.SendSession;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * 「Wi-Fi 国家码」：可选地把整部手机的 Wi-Fi 国家码改成另一个国家的（例如 US），好让国行机型
+ * 在海外用上 6 GHz。默认「跟随系统」，什么都不动。
+ *
+ * <p>改的是 Wi-Fi 框架自己的覆盖（{@code cmd wifi force-country-code}，见 {@code awdl-stack.sh}
+ * 的 {@code country}），不发驱动私有命令；它只活到下次重启，所以每次开机后、每次换装或恢复驱动
+ * 之后都再设一遍（幂等）。脚本把读回的结果写进 {@code files/country-state}：框架和驱动各自的
+ * 国家码、驱动放开了几个 6 GHz 信道、5745 MHz（隔空投送的信道）在这个国家码下能不能用。
+ * 选回「跟随系统」时清掉一次，之后再也不碰。
+ *
+ * <p>传输中、驱动栈正在装/卸/睡/醒时不改（{@link #refusal}）。
+ */
+public final class WifiCountry {
+
+    private static final String TAG = "OPAirDrop";
+    private static final String PREFERENCES = "opairdrop";
+    /** 用户选的国家码；空串 = 跟随系统。 */
+    static final String KEY_CODE = "wifi.country";
+    /** 第一次开启时的确认已经看过并同意。 */
+    static final String KEY_CONFIRMED = "wifi.country.confirmed";
+    /** 「跟随系统」后还欠一次清除（上次是我们设的）。 */
+    static final String KEY_CLEAR_OWED = "wifi.country.clear_owed";
+    static final String STATE_FILE = "country-state";
+    /** 界面上给的预设。 */
+    public static final String PRESET = "US";
+
+    private static final AtomicBoolean APPLYING = new AtomicBoolean(false);
+
+    private WifiCountry() {}
+
+    // ------------------------------------------------------------------ pure
+
+    /** 两个字母 A–Z，转成大写；别的（含 {@code 00}、三个字母、数字）为 null。 */
+    public static String normalize(String input) {
+        if (input == null) {
+            return null;
+        }
+        String code = input.trim().toUpperCase(Locale.ROOT);
+        return code.matches("[A-Z]{2}") ? code : null;
+    }
+
+    /** 现在不能改的原因；能改时为 null。 */
+    static String refusal(boolean transferBusy, boolean stackBusy) {
+        if (transferBusy) {
+            return L10n.tr("正在传文件，传完再改", "正在傳檔案，傳完再改", "A transfer is running; try again after it",
+                    "転送中です。完了後に変更してください", "전송 중입니다. 완료 후 변경하세요");
+        }
+        if (stackBusy) {
+            return L10n.tr("驱动正在装卸或休眠唤醒，稍后再试", "驅動正在安裝/卸載或休眠喚醒，稍後再試",
+                    "The driver is being installed, removed, put to sleep or woken; try again shortly",
+                    "ドライバの導入・削除・スリープ・起動中です。少し待ってから再試行してください",
+                    "드라이버 설치·제거·절전·깨우기 중입니다. 잠시 후 다시 시도하세요");
+        }
+        return null;
+    }
+
+    /** One {@code country ...} line of the script, parsed. */
+    public static final class Status {
+        public final String effective;
+        public final String framework;
+        public final String driver;
+        /** {@code ours} when this boot's code is the one the app set, else {@code system}. */
+        public final String source;
+        public final String ours;
+        /** 6 GHz channels (5955–7115 MHz) the driver lists, has enabled, and of those no-IR. */
+        public final int sixGhzListed;
+        public final int sixGhz;
+        public final int sixGhzNoIr;
+        /** 5745 MHz under this code: {@code ok}, {@code noir}, {@code disabled} or {@code ?}. */
+        public final String awdl5745;
+        public final String step;
+        public final String boot;
+
+        private Status(java.util.Map<String, String> f) {
+            effective = f.getOrDefault("effective", "?");
+            framework = f.getOrDefault("framework", "?");
+            driver = f.getOrDefault("driver", "?");
+            source = f.getOrDefault("source", "system");
+            ours = f.getOrDefault("ours", "-");
+            sixGhzListed = number(f.get("six_ghz_listed"));
+            sixGhz = number(f.get("six_ghz"));
+            sixGhzNoIr = number(f.get("six_ghz_noir"));
+            awdl5745 = f.getOrDefault("awdl_5745", "?");
+            step = f.getOrDefault("step", "");
+            boot = f.getOrDefault("boot", "");
+        }
+
+        /** Null for anything that is not such a line. */
+        public static Status parse(String line) {
+            if (line == null) {
+                return null;
+            }
+            String l = line.trim();
+            if (!l.startsWith("country ")) {
+                return null;
+            }
+            java.util.Map<String, String> f = new java.util.HashMap<>();
+            for (String word : l.substring(8).split("\\s+")) {
+                int eq = word.indexOf('=');
+                if (eq > 0) {
+                    f.put(word.substring(0, eq), word.substring(eq + 1));
+                }
+            }
+            return f.containsKey("effective") ? new Status(f) : null;
+        }
+
+        /** This boot's, and the code the app wants is in effect at the framework. */
+        boolean holds(String want, String currentBoot) {
+            return want != null && want.equals(ours) && want.equals(framework)
+                    && !boot.isEmpty() && boot.equalsIgnoreCase(currentBoot);
+        }
+
+        /**
+         * One sentence for the page and the diagnostics: what the code is, where it came from,
+         * and what 6 GHz is like under it -- and plainly when the driver gives no 6 GHz channel.
+         * {@code want} is the app's choice, empty for "follow the system".
+         */
+        public String sentence(String want) {
+            switch (step) {
+                case "framework-refused":
+                case "clear-refused":
+                    return L10n.tr(
+                            "系统拒绝修改国家码（Wi-Fi 框架不接受 force-country-code）",
+                            "系統拒絕修改國家碼（Wi-Fi 框架不接受 force-country-code）",
+                            "The system refused to change the country code (Wi-Fi framework rejected force-country-code)",
+                            "システムが国コードの変更を拒否しました（Wi-Fi フレームワークが force-country-code を拒否）",
+                            "시스템이 국가 코드 변경을 거부했습니다(Wi-Fi 프레임워크가 force-country-code 거부)");
+                case "refused-awdl-channel":
+                    return L10n.tr(
+                            "该国家码下隔空投送使用的 149 信道（5745 MHz）不可用，已撤销",
+                            "該國家碼下 AirDrop 使用的 149 頻道（5745 MHz）不可用，已撤銷",
+                            "AirDrop's channel 149 (5745 MHz) is not allowed under that code; undone",
+                            "その国コードでは AirDrop のチャンネル 149（5745 MHz）が使えないため取り消しました",
+                            "해당 국가 코드에서는 AirDrop 채널 149(5745 MHz)를 쓸 수 없어 취소했습니다");
+                default:
+                    break;
+            }
+            boolean mine = "ours".equals(source);
+            String who = mine
+                    ? L10n.tr("本应用设置", "本應用程式設定", "set by this app", "このアプリで設定", "이 앱에서 설정")
+                    : L10n.tr("系统", "系統", "system", "システム", "시스템");
+            boolean wanted = want != null && !want.isEmpty();
+            if (wanted && !want.equals(driver)) {
+                if (want.equals(framework)) {
+                    return L10n.fmt(
+                            "系统已改为 %s，驱动仍是 %s（打开 Wi-Fi 后生效）",
+                            "系統已改為 %s，驅動仍是 %s（開啟 Wi-Fi 後生效）",
+                            "The system has %s; the driver still has %s (takes effect once Wi-Fi is on)",
+                            "システムは %s ですが、ドライバはまだ %s です（Wi-Fi をオンにすると有効）",
+                            "시스템은 %s, 드라이버는 아직 %s입니다(Wi-Fi를 켜면 적용)",
+                            want, driver);
+                }
+                return L10n.fmt(
+                        "国家码还不是 %s（现在是 %s，%s）",
+                        "國家碼還不是 %s（目前是 %s，%s）",
+                        "The country code is not %s yet (it is %s, %s)",
+                        "国コードはまだ %s ではありません（現在 %s・%s）",
+                        "국가 코드가 아직 %s가 아닙니다(현재 %s, %s)",
+                        want, effective, who);
+            }
+            String code = effective;
+            if (sixGhz > 0) {
+                return L10n.fmt(
+                        "国家码 %s（%s），6 GHz 可用 %d 个信道",
+                        "國家碼 %s（%s），6 GHz 可用 %d 個頻道",
+                        "Country %s (%s); %d 6 GHz channels usable",
+                        "国コード %s（%s）・6 GHz チャンネル %d 個が使用可能",
+                        "국가 코드 %s(%s), 6GHz 채널 %d개 사용 가능",
+                        code, who, sixGhz);
+            }
+            if (!wanted) {
+                return L10n.fmt(
+                        "国家码 %s（%s），6 GHz 不可用",
+                        "國家碼 %s（%s），6 GHz 不可用",
+                        "Country %s (%s); no 6 GHz channel",
+                        "国コード %s（%s）・6 GHz は使用不可",
+                        "국가 코드 %s(%s), 6GHz 사용 불가",
+                        code, who);
+            }
+            if (sixGhzListed == 0) {
+                return L10n.fmt(
+                        "国家码已是 %s，但驱动没有提供任何 6 GHz 信道（受固件或板级数据限制）",
+                        "國家碼已是 %s，但驅動沒有提供任何 6 GHz 頻道（受韌體或板級資料限制）",
+                        "Country is %s, but the driver exposes no 6 GHz channel (limited by firmware or board data)",
+                        "国コードは %s ですが、ドライバに 6 GHz チャンネルがありません（ファームウェアまたはボードデータの制限）",
+                        "국가 코드는 %s이지만 드라이버에 6GHz 채널이 없습니다(펌웨어 또는 보드 데이터 제한)",
+                        code);
+            }
+            return L10n.fmt(
+                    "国家码已是 %s，但驱动把 %d 个 6 GHz 信道全部禁用（受固件或板级数据限制）",
+                    "國家碼已是 %s，但驅動把 %d 個 6 GHz 頻道全部停用（受韌體或板級資料限制）",
+                    "Country is %s, but the driver keeps all %d 6 GHz channels disabled (limited by firmware or board data)",
+                    "国コードは %s ですが、ドライバが 6 GHz の %d チャンネルをすべて無効にしています（ファームウェアまたはボードデータの制限）",
+                    "국가 코드는 %s이지만 드라이버가 6GHz 채널 %d개를 모두 비활성화했습니다(펌웨어 또는 보드 데이터 제한)",
+                    code, sixGhzListed);
+        }
+    }
+
+    private static int number(String word) {
+        if (word == null) {
+            return 0;
+        }
+        try {
+            return Math.max(0, Integer.parseInt(word));
+        } catch (NumberFormatException notANumber) {
+            return 0;
+        }
+    }
+
+    // ------------------------------------------------------------------ settings
+
+    private static SharedPreferences prefs(Context context) {
+        return context.getApplicationContext().getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
+    }
+
+    /** The code the person chose; empty for "follow the system". */
+    public static String chosen(Context context) {
+        String c = normalize(prefs(context).getString(KEY_CODE, ""));
+        return c == null ? "" : c;
+    }
+
+    public static boolean confirmed(Context context) {
+        return prefs(context).getBoolean(KEY_CONFIRMED, false);
+    }
+
+    public static void setConfirmed(Context context) {
+        prefs(context).edit().putBoolean(KEY_CONFIRMED, true).apply();
+    }
+
+    /** The last line the script published, or null. */
+    public static Status read(Context context) {
+        File f = new File(context.getFilesDir(), STATE_FILE);
+        if (!f.isFile()) {
+            return null;
+        }
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[1024];
+            int n = in.read(buf);
+            return n <= 0 ? null : Status.parse(new String(buf, 0, n, StandardCharsets.UTF_8));
+        } catch (IOException unreadable) {
+            return null;
+        }
+    }
+
+    /** The outcome of one apply: the script's code, and the status it published. */
+    public static final class Outcome {
+        public final int code;
+        /** Why nothing was run (busy, a transfer), or empty. */
+        public final String refused;
+        public final Status status;
+
+        Outcome(int code, String refused, Status status) {
+            this.code = code;
+            this.refused = refused == null ? "" : refused;
+            this.status = status;
+        }
+    }
+
+    /**
+     * Stores {@code code} (empty = follow the system) and applies it now. Blocking (su): never on
+     * the main thread. A choice refused for a busy moment stays stored and is applied later by
+     * {@link #reapplySoon}.
+     */
+    public static Outcome choose(Context context, String code) {
+        Context app = context.getApplicationContext();
+        String c = code == null || code.isEmpty() ? "" : normalize(code);
+        if (c == null) {
+            return new Outcome(2, L10n.tr("国家码是两个英文字母，例如 US", "國家碼是兩個英文字母，例如 US",
+                    "A country code is two letters, e.g. US", "国コードは 2 文字の英字です（例: US）",
+                    "국가 코드는 영문자 두 개입니다(예: US)"), read(app));
+        }
+        String before = chosen(app);
+        SharedPreferences.Editor edit = prefs(app).edit().putString(KEY_CODE, c);
+        if (c.isEmpty() && !before.isEmpty()) {
+            edit.putBoolean(KEY_CLEAR_OWED, true);
+        }
+        edit.apply();
+        return apply(app, c);
+    }
+
+    /** Runs {@code country set <c>} or (empty) {@code country clear} if nothing forbids it now. */
+    static Outcome apply(Context app, String c) {
+        String no = refusal(SendSession.busy() || Listener.transferring(), DriverSetup.busy());
+        if (no != null) {
+            return new Outcome(-1, no, read(app));
+        }
+        if (!APPLYING.compareAndSet(false, true)) {
+            return new Outcome(-1, refusal(false, true), read(app));
+        }
+        try {
+            DriverSetup.Result r = DriverSetup.country(app, c.isEmpty() ? "clear" : "set " + c);
+            if (c.isEmpty() && r.code() == 0) {
+                prefs(app).edit().putBoolean(KEY_CLEAR_OWED, false).apply();
+            }
+            Log.i(TAG, "country| " + (c.isEmpty() ? "clear" : "set " + c) + " rc=" + r.code());
+            String no2 = r.code() == DriverSetup.STACK_BUSY_RC ? refusal(false, true) : null;
+            return new Outcome(r.code(), no2, read(app));
+        } finally {
+            APPLYING.set(false);
+        }
+    }
+
+    /**
+     * After a boot, an app start, and every driver swap, restore or restart: put the chosen code
+     * back if this boot does not have it yet (the framework forgets it at a reboot). "Follow the
+     * system" does nothing, except the one clear it may still owe. In the background, waiting up
+     * to a minute for a transfer or a stack operation to finish.
+     */
+    public static void reapplySoon(Context context, String why) {
+        reapplySoon(context, why, false);
+    }
+
+    /**
+     * {@code force}: set it again even when the last status says this boot has it -- after a
+     * driver swap, restore or restart, which that status predates. Setting it again is harmless:
+     * the framework takes the same code and pushes it to the driver once more.
+     */
+    public static void reapplySoon(Context context, String why, boolean force) {
+        Context app = context.getApplicationContext();
+        String want = chosen(app);
+        boolean clearOwed = want.isEmpty() && prefs(app).getBoolean(KEY_CLEAR_OWED, false);
+        if (want.isEmpty() && !clearOwed) {
+            return;
+        }
+        com.oshare.airdrop.AppExecutors.io().execute(() -> {
+            try {
+                for (int i = 0; i < 30; i++) {
+                    if (refusal(SendSession.busy() || Listener.transferring(), DriverSetup.busy()) == null) {
+                        break;
+                    }
+                    Thread.sleep(2_000L);
+                }
+                String now = chosen(app);
+                if (!now.isEmpty()) {
+                    Status s = read(app);
+                    if (!force && s != null && s.holds(now, StackState.currentBoot())) {
+                        return;
+                    }
+                } else if (!prefs(app).getBoolean(KEY_CLEAR_OWED, false)) {
+                    return;
+                }
+                Log.i(TAG, "country| re-applying " + (now.isEmpty() ? "clear" : now) + " (" + why + ")");
+                apply(app, now);
+            } catch (InterruptedException stop) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable failed) {
+                Log.w(TAG, "country| re-apply failed: " + failed);
+            }
+        });
+    }
+}

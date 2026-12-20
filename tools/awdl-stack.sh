@@ -1913,6 +1913,8 @@ wonder_down_checked() {
             note_busy
             return "$DRIVER_BUSY_RC"
         fi
+        # The stop sets the driver's country to the tap's cached one: make that the current one.
+        tap_country_refresh
         _wd_t0=$(dmesg_now)
         _wd_re=$STOP_FAIL_RE
         _wd_d0=$(uptime_cs)
@@ -2440,11 +2442,14 @@ phy_channels() {
         }'
 }
 
-# Sets TAP_CC (the country for `wonder-ven feed`, or empty) and TAP_CC_WHY (why empty).
+# Sets TAP_CC (the country for `wonder-ven feed`, or empty) and TAP_CC_WHY (why empty). A
+# country set with `country set` in this boot comes first: the framework may not have pushed
+# it to the driver yet (Wi-Fi off, or the HAL stopped on the cold path), and a tap that cached
+# the driver's old one would put that back at its stop.
 tap_country() {
     TAP_CC=
     TAP_CC_WHY=
-    _tc=$(driver_country)
+    _tc=$(our_country) || _tc=$(driver_country)
     if [ -z "$_tc" ]; then
         TAP_CC_WHY="the driver names no country"
         return 1
@@ -2455,6 +2460,169 @@ tap_country() {
     fi
     TAP_CC=$_tc
     return 0
+}
+
+# Before the tap stops: its stop sets the driver to the country it cached at its start, which
+# may no longer be the phone's (a `country set` since, or the framework's country pushed after
+# a cold start). `wonder-ven reg` only updates that cache. Nothing without wonder-ven or wonder0.
+tap_country_refresh() {
+    [ -x "$BASE/wonder-ven" ] && [ -e "$PCI/$AWDL_IF" ] || return 0
+    tap_country || return 0
+    "$BASE/wonder-ven" "$AWDL_IF" reg "$TAP_CC" >/dev/null 2>&1 \
+        && say "tap_country=$TAP_CC kept for the stop"
+}
+
+# ---------------------------------------------------------------------------
+# `country set <CC>` / `country clear` / `country status`: the phone's Wi-Fi country code
+#
+# For the app's opt-in setting (WifiCountry.java): a China model has CN, under which no 6 GHz
+# channel exists, and a person abroad may choose another code. Only the framework's own way is
+# used: `cmd wifi force-country-code enabled <CC>` (`disabled` to clear), the same override
+# the framework's shell offers; it lasts until the framework restarts (a reboot), so the app
+# applies it again after each boot. No driver-private command is sent. What happened is read
+# back -- the framework (`cmd wifi get-country-code`), the driver (`iw reg get`), and the
+# 6 GHz channels the driver enables (`iw phy`, 5955-7115 MHz, not disabled) -- and published
+# to the app as `files/country-state`, one line.
+#
+# A code under which AirDrop's channel (5745 MHz) is disabled is undone at once and refused
+# (rc 31). The framework refusing is rc 30, with its words. Never while a stack start, stop,
+# sleep or wake runs (the stack lock); the app does not ask during a transfer.
+COUNTRY_FILE=country-forced
+COUNTRY_SETTLE_TRIES=${COUNTRY_SETTLE_TRIES:-10}
+
+country_valid() {
+    case "$1" in
+        [A-Z][A-Z]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# The code this boot's `country set` asked for, from any of our state directories.
+our_country() {
+    for _ocd in $(stop_marker_dirs); do
+        [ -r "$_ocd/$COUNTRY_FILE" ] || continue
+        read -r _ocb _occ < "$_ocd/$COUNTRY_FILE" 2>/dev/null || continue
+        if [ "$_ocb" = "$(boot_id)" ] && country_valid "$_occ"; then
+            echo "$_occ"
+            return 0
+        fi
+    done
+    return 1
+}
+
+framework_country() {
+    cmd wifi get-country-code 2>/dev/null \
+        | sed -n 's/.*=[[:space:]]*\([A-Za-z0-9][A-Za-z0-9]\)[[:space:]]*$/\1/p' | head -n 1 | tr 'a-z' 'A-Z'
+}
+
+# The framework's answer to force-country-code is a refusal when it says so in words.
+country_refused() {
+    case "$1" in
+        *Invalid*|*invalid*|*Unknown*|*unknown*|*Exception*|*rror*|*denied*|*not\ allowed*|*permission*) return 0 ;;
+    esac
+    return 1
+}
+
+# Prints and publishes the `country ...` line. COUNTRY_STEP says what was just done.
+country_status() {
+    _cs_fw=$(framework_country)
+    _cs_drv=$(driver_country)
+    _cs_ours=$(our_country) || _cs_ours=
+    _cs_ch=$(phy_channels)
+    # listed, usable (not disabled), of those no-IR (a client may join, not start)
+    _cs_6=$(printf '%s\n' "$_cs_ch" | awk '$1 >= 5955 && $1 <= 7115 { n++; if ($2 != "disabled") u++; if ($2 == "noir") r++ }
+        END { printf "%d %d %d", n, u, r }')
+    _cs_5745=$(printf '%s\n' "$_cs_ch" | awk '$1 == 5745 { print $2; exit }')
+    _cs_src=system
+    [ -n "$_cs_ours" ] && _cs_src=ours
+    # shellcheck disable=SC2086  # three numbers
+    set -- $_cs_6
+    COUNTRY_LINE="country effective=${_cs_drv:-${_cs_fw:-?}} framework=${_cs_fw:-?} driver=${_cs_drv:-?} source=$_cs_src ours=${_cs_ours:--} six_ghz=${2:-0} six_ghz_noir=${3:-0} six_ghz_listed=${1:-0} awdl_5745=${_cs_5745:-?} step=${COUNTRY_STEP:-status} boot=$(boot_short) at=$(date +%s)"
+    say "COUNTRY $COUNTRY_LINE"
+    publish_app_file country-state "$COUNTRY_LINE"
+}
+
+# Waits (half seconds) for the driver to report $1; 0 when it does.
+country_settle() {
+    _cst=0
+    while [ "$_cst" -lt "$COUNTRY_SETTLE_TRIES" ]; do
+        [ "$(driver_country)" = "$1" ] && return 0
+        sleep 0.5
+        _cst=$((_cst + 1))
+    done
+    return 1
+}
+
+cmd_country() {
+    [ "$(id -u)" = 0 ] || die 'must run as root'
+    mkdir -p "$STATE"
+    case "${2:-status}" in
+        status)
+            COUNTRY_STEP=status
+            country_status
+            return 0
+            ;;
+        set)
+            _cc_want=$(printf '%s' "${3:-}" | tr 'a-z' 'A-Z')
+            if ! country_valid "$_cc_want"; then
+                say "COUNTRY_REFUSED '${3:-}' is not a country code (two letters, A-Z)"
+                return 2
+            fi
+            _cc_out=$(cmd wifi force-country-code enabled "$_cc_want" 2>&1)
+            _cc_rc=$?
+            if [ "$_cc_rc" != 0 ] || country_refused "$_cc_out"; then
+                COUNTRY_STEP=framework-refused
+                say "COUNTRY_SET_FAILED step=framework rc=$_cc_rc: $(printf '%s' "${_cc_out:-no output}" | head -n 1 | cut -c1-200)"
+                country_status
+                return 30
+            fi
+            printf '%s %s\n' "$(boot_id)" "$_cc_want" > "$STATE/$COUNTRY_FILE" 2>/dev/null
+            say "COUNTRY_SET step=framework cmd wifi force-country-code enabled $_cc_want: ok"
+            if country_settle "$_cc_want"; then
+                if [ "$(phy_channels | awk '$1 == 5745 { print $2; exit }')" = disabled ]; then
+                    cmd wifi force-country-code disabled >/dev/null 2>&1
+                    for _ccd in $(stop_marker_dirs); do rm -f "$_ccd/$COUNTRY_FILE"; done
+                    COUNTRY_STEP=refused-awdl-channel
+                    say "COUNTRY_REFUSED $_cc_want disables 5745 MHz (channel 149), the only channel AirDrop runs on; undone"
+                    country_status
+                    return 31
+                fi
+                COUNTRY_STEP=applied
+            else
+                # The framework took it; the driver follows when Wi-Fi is on (or the
+                # framework is not pushing it at all -- the status line says which).
+                COUNTRY_STEP=framework-only
+                say "COUNTRY_PENDING the framework has $_cc_want; the driver still says $(driver_country || true)"
+            fi
+            tap_country_refresh
+            country_status
+            return 0
+            ;;
+        clear)
+            _cc_out=$(cmd wifi force-country-code disabled 2>&1)
+            _cc_rc=$?
+            for _ccd in $(stop_marker_dirs); do rm -f "$_ccd/$COUNTRY_FILE"; done
+            if [ "$_cc_rc" != 0 ] || country_refused "$_cc_out"; then
+                COUNTRY_STEP=clear-refused
+                say "COUNTRY_CLEAR_FAILED step=framework rc=$_cc_rc: $(printf '%s' "${_cc_out:-no output}" | head -n 1 | cut -c1-200)"
+                country_status
+                return 30
+            fi
+            say 'COUNTRY_CLEARED step=framework cmd wifi force-country-code disabled: ok'
+            # Give the framework a moment to push the system's own code, then make the tap's
+            # stop restore that one rather than ours.
+            _fw_now=$(framework_country)
+            [ -n "$_fw_now" ] && country_settle "$_fw_now" || true
+            tap_country_refresh
+            COUNTRY_STEP=cleared
+            country_status
+            return 0
+            ;;
+        *)
+            say 'usage: awdl-stack.sh country set <CC>|clear|status'
+            return 2
+            ;;
+    esac
 }
 
 # One frequency per line in, the link that matters out -- the app's StaBand.pickLink and the
@@ -3196,6 +3364,8 @@ dump_radio_snapshot() {
     modem="$(cat /sys/module/qca_cld3_peach_v2/parameters/passthru_coex_modem_mode 2>/dev/null || echo -)"
     fwtype="$(cat /sys/module/qca_cld3_peach_v2/parameters/passthru_fwtype 2>/dev/null || echo -)"
     say "DIAG_RADIO ifaces=[${summary:-none}] coex=$coex modem=$modem fwtype=$fwtype"
+    COUNTRY_STEP=diag
+    country_status | sed 's/^COUNTRY /DIAG_COUNTRY /'
     # 只抠排查要用的值。WifiInfo 是一整行，按行 grep 会把 SSID、BSSID、MAC、IP 和 AP MLD
     # 地址一起带进日志（实测一行 2229 字符），所以逐个取值；信道带宽已经在上面的 DIAG_RADIO 里。
     _ws=$(cmd wifi status 2>/dev/null)
@@ -5128,11 +5298,13 @@ case "${1:-status}" in
     exclusive) cmd_exclusive ;;
     status) cmd_status ;;
     survey) cmd_survey ;;
+    # Reading needs no lock; changing waits for no start, stop, sleep or wake.
+    country) case "${2:-status}" in status) cmd_country "$@" ;; *) locked 3 cmd_country "$@" ;; esac ;;
     crash-hold) cmd_crash_hold "$@" ;;
     guard) cmd_guard ;;
     watch) cmd_watch ;;
     *)
-        echo 'Usage: awdl-stack.sh start|boot|stop|sleep|wake|link|heal-5g|share|exclusive|status|survey|guard|watch'
+        echo 'Usage: awdl-stack.sh start|boot|stop|sleep|wake|link|heal-5g|share|exclusive|status|survey|country|guard|watch'
         exit 2
         ;;
 esac

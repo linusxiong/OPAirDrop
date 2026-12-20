@@ -11,6 +11,7 @@ import com.oshare.airdrop.net.BootDriver;
 import com.oshare.airdrop.net.BootModuleManager;
 import com.oshare.airdrop.net.DriverSetup;
 import com.oshare.airdrop.net.RadioSession;
+import com.oshare.airdrop.net.WifiCountry;
 import com.oshare.airdrop.receive.Listener;
 import com.oshare.airdrop.receive.LiveCard;
 import com.oshare.airdrop.Log;
@@ -111,6 +112,9 @@ public final class FeaturePage {
     private TextView bleWakeValue;
     private TextView idleYieldValue;
     private TextView liveAutoCloseValue;
+    private TextView countryValue;
+    private TextView countrySub;
+    private boolean countryBusy;
 
     /** 卸载在跑。和安装互斥：两个都动内核模块，一起来只会把回执写乱。 */
     private boolean uninstallBusy;
@@ -715,6 +719,28 @@ public final class FeaturePage {
                         liveAutoCloseValue.setText(onOff(opt));
                     }
                 }));
+
+        card.addView(chrome.divider(), chrome.insetDivider());
+
+        // 3b. Wi-Fi 国家码：默认跟随系统；选了别的国家码才动整部手机的 Wi-Fi（WifiCountry）。
+        LinearLayout ccTrailing = chrome.row();
+        ccTrailing.setGravity(Gravity.CENTER_VERTICAL);
+        countryValue = chrome.text(countryValueText(), 14, false, S.textDim);
+        ccTrailing.addView(countryValue);
+        LinearLayout.LayoutParams ccLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ccLp.leftMargin = chrome.dp(4);
+        ccLp.gravity = Gravity.CENTER_VERTICAL;
+        ccTrailing.addView(chrome.rightChevron(), ccLp);
+        TextView[] ccSub = new TextView[1];
+        LinearLayout ccRow = chrome.featureRow(
+                IconView.NO_ICON,
+                L10n.tr("Wi-Fi 国家码", "Wi-Fi 國家碼", "Wi-Fi country code", "Wi-Fi 国コード", "Wi-Fi 국가 코드"),
+                countryLine(),
+                ccTrailing, ccSub);
+        countrySub = ccSub[0];
+        chrome.addRow(card, ccRow, chrome.rowHeight());
+        chrome.setRowAction(ccRow, true, null, () -> askCountry(ccRow));
 
         card.addView(chrome.divider(), chrome.insetDivider());
 
@@ -1373,6 +1399,193 @@ public final class FeaturePage {
         }
         onSaved.run();
         chrome.say(L10n.tr("已保存", "已儲存", "Saved", "保存しました", "저장됨"));
+    }
+
+    // ------------------------------------------------------------------ Wi-Fi 国家码
+
+    private static String followSystem() {
+        return L10n.tr("跟随系统", "跟隨系統", "Follow system", "システムに従う", "시스템 따름");
+    }
+
+    private String countryValueText() {
+        String c = WifiCountry.chosen(host);
+        return c.isEmpty() ? followSystem() : c;
+    }
+
+    /** 那一行的副标题：上次读回的结果（国家码、来源、6 GHz），还没读过时说默认是什么。 */
+    private String countryLine() {
+        WifiCountry.Status st = WifiCountry.read(host);
+        if (st != null) {
+            return st.sentence(WifiCountry.chosen(host));
+        }
+        return WifiCountry.chosen(host).isEmpty()
+                ? L10n.tr("默认不改动系统的国家码", "預設不改動系統的國家碼", "By default the system's code is left alone",
+                        "既定ではシステムの国コードを変更しません", "기본값은 시스템 국가 코드를 그대로 둡니다")
+                : L10n.tr("还没应用", "尚未套用", "Not applied yet", "まだ適用されていません", "아직 적용되지 않음");
+    }
+
+    private void refreshCountryRow() {
+        if (countryValue != null) {
+            countryValue.setText(countryValueText());
+        }
+        if (countrySub != null) {
+            countrySub.setText(countryLine());
+        }
+    }
+
+    /** 输入框：两个字母（US 一键填入），或「跟随系统」。 */
+    private void askCountry(View rowView) {
+        if (countryBusy || host.isFinishing() || host.isDestroyed()) {
+            return;
+        }
+        EditText field = chrome.darkInput(L10n.tr("两个字母，例如 US", "兩個字母，例如 US", "Two letters, e.g. US",
+                "2 文字（例: US）", "영문자 두 개(예: US)"));
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
+        field.setFilters(new android.text.InputFilter[] {
+                new android.text.InputFilter.AllCaps(), new android.text.InputFilter.LengthFilter(2)});
+        field.setText(WifiCountry.chosen(host));
+        field.setSelection(field.getText().length());
+        field.setTextColor(GlassDialog.titleColor(S));
+        field.setHintTextColor(GlassDialog.subColor(S));
+        field.setBackground(GlassDialog.innerBoxBgWhite(chrome, S, 14));
+
+        LinearLayout content = chrome.column();
+        content.setPadding(chrome.dp(22), chrome.dp(20), chrome.dp(22), chrome.dp(18));
+        content.addView(chrome.text(L10n.tr("Wi-Fi 国家码", "Wi-Fi 國家碼", "Wi-Fi country code", "Wi-Fi 国コード",
+                "Wi-Fi 국가 코드"), 17, true, GlassDialog.titleColor(S)));
+        TextView now = chrome.text(countryLine(), 13.5f, false, GlassDialog.subColor(S));
+        content.addView(now, chrome.margins(8, 0));
+        content.addView(field, chrome.margins(14, 0));
+
+        final Dialog[] ref = new Dialog[1];
+        int btnH = chrome.dp(GlassDialog.DIALOG_BUTTON_HEIGHT_DP);
+        LinearLayout presets = chrome.row();
+        TextView follow = chrome.ghostButton(followSystem(), view -> {
+            if (ref[0] != null) {
+                ref[0].dismiss();
+            }
+            applyCountry("");
+        });
+        TextView us = chrome.ghostButton(WifiCountry.PRESET, view -> {
+            field.setText(WifiCountry.PRESET);
+            field.setSelection(field.getText().length());
+        });
+        GlassDialog.styleDialogSecondary(chrome, S, follow);
+        GlassDialog.styleDialogSecondary(chrome, S, us);
+        LinearLayout.LayoutParams followLp = chrome.mm(0, btnH, 1f);
+        followLp.rightMargin = chrome.dp(GlassDialog.DIALOG_BUTTON_GAP_DP);
+        presets.addView(follow, followLp);
+        presets.addView(us, chrome.mm(0, btnH, 1f));
+        content.addView(presets, chrome.margins(14, 0));
+
+        LinearLayout actions = chrome.row();
+        TextView cancel = chrome.ghostButton(L10n.tr("取消", "取消", "Cancel", "キャンセル", "취소"), view -> {
+            if (ref[0] != null) {
+                ref[0].dismiss();
+            }
+        });
+        TextView save = chrome.mainButton(L10n.tr("应用", "套用", "Apply", "適用", "적용"), view -> {
+            String code = WifiCountry.normalize(field.getText().toString());
+            if (code == null) {
+                chrome.say(L10n.tr("国家码是两个英文字母，例如 US", "國家碼是兩個英文字母，例如 US",
+                        "A country code is two letters, e.g. US", "国コードは 2 文字の英字です（例: US）",
+                        "국가 코드는 영문자 두 개입니다(예: US)"));
+                return;
+            }
+            if (ref[0] != null) {
+                ref[0].dismiss();
+            }
+            if (WifiCountry.confirmed(host)) {
+                applyCountry(code);
+            } else {
+                confirmCountry(code);
+            }
+        });
+        GlassDialog.styleDialogSecondary(chrome, S, cancel);
+        GlassDialog.styleDialogPrimary(chrome, S, save);
+        LinearLayout.LayoutParams cancelLp = chrome.mm(0, btnH, 1f);
+        cancelLp.rightMargin = chrome.dp(GlassDialog.DIALOG_BUTTON_GAP_DP);
+        actions.addView(cancel, cancelLp);
+        actions.addView(save, chrome.mm(0, btnH, 1f));
+        content.addView(actions, chrome.margins(12, 0));
+
+        Dialog dialog = GlassDialog.create(host, chrome, content, false, 0.86f,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        GlassDialog.bindRowHighlight(dialog, rowView, chrome, S, null);
+        ref[0] = dialog;
+        chrome.trackDialog(dialog);
+        dialog.show();
+    }
+
+    /** 第一次改：说清楚改的是什么、谁负责、怎么撤销，同意了才改。 */
+    private void confirmCountry(String code) {
+        LinearLayout content = chrome.column();
+        content.setPadding(chrome.dp(22), chrome.dp(22), chrome.dp(22), chrome.dp(18));
+        content.addView(chrome.text(L10n.fmt("把 Wi-Fi 国家码改为 %s？", "將 Wi-Fi 國家碼改為 %s？",
+                "Change the Wi-Fi country code to %s?", "Wi-Fi 国コードを %s に変更しますか？",
+                "Wi-Fi 국가 코드를 %s(으)로 바꿀까요?", code), 17.5f, true, GlassDialog.titleColor(S)));
+        TextView body = chrome.text(L10n.tr(
+                "这会改变本机所有 Wi-Fi 可用的信道和发射功率，不只是隔空投送。是否符合所在地的无线电规定，由你自己负责。随时选「跟随系统」即可撤销。",
+                "這會改變本機所有 Wi-Fi 可用的頻道和發射功率，不只是 AirDrop。是否符合所在地的無線電規定，由你自行負責。隨時選「跟隨系統」即可撤銷。",
+                "This changes the channels and transmit power allowed for all Wi-Fi on this phone, not only AirDrop. You are responsible for following your local radio rules. Choose \u201cFollow system\u201d at any time to undo it.",
+                "AirDrop だけでなく、この端末のすべての Wi-Fi で使えるチャンネルと送信出力が変わります。現地の電波法規に従う責任はご自身にあります。「システムに従う」を選べばいつでも元に戻せます。",
+                "AirDrop뿐 아니라 이 기기의 모든 Wi-Fi에서 쓸 수 있는 채널과 송신 출력이 바뀝니다. 현지 전파 규정을 지킬 책임은 사용자에게 있습니다. 언제든 '시스템 따름'을 선택하면 되돌릴 수 있습니다."),
+                13.5f, false, GlassDialog.subColor(S));
+        body.setLineSpacing(chrome.dp(3), 1f);
+        content.addView(body, chrome.margins(12, 0));
+
+        final Dialog[] ref = new Dialog[1];
+        int btnH = chrome.dp(GlassDialog.DIALOG_BUTTON_HEIGHT_DP);
+        LinearLayout actions = chrome.row();
+        TextView cancel = chrome.ghostButton(L10n.tr("取消", "取消", "Cancel", "キャンセル", "취소"), view -> {
+            if (ref[0] != null) {
+                ref[0].dismiss();
+            }
+        });
+        TextView go = chrome.mainButton(L10n.tr("改为 " + code, "改為 " + code, "Change to " + code,
+                code + " に変更", code + "(으)로 변경"), view -> {
+            if (ref[0] != null) {
+                ref[0].dismiss();
+            }
+            WifiCountry.setConfirmed(host);
+            applyCountry(code);
+        });
+        GlassDialog.styleDialogSecondary(chrome, S, cancel);
+        GlassDialog.styleDialogPrimary(chrome, S, go);
+        LinearLayout.LayoutParams cancelLp = chrome.mm(0, btnH, 1f);
+        cancelLp.rightMargin = chrome.dp(GlassDialog.DIALOG_BUTTON_GAP_DP);
+        actions.addView(cancel, cancelLp);
+        actions.addView(go, chrome.mm(0, btnH, 1f));
+        content.addView(actions, chrome.margins(18, 0));
+
+        Dialog dialog = GlassDialog.create(host, chrome, content, false, 0.86f,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        ref[0] = dialog;
+        chrome.trackDialog(dialog);
+        dialog.show();
+    }
+
+    /** 存下选择并应用（root，在后台），然后就地刷新那一行并说结果。 */
+    private void applyCountry(String code) {
+        if (countryBusy) {
+            return;
+        }
+        countryBusy = true;
+        if (countrySub != null) {
+            countrySub.setText(L10n.tr("正在应用…", "正在套用…", "Applying…", "適用中…", "적용 중…"));
+        }
+        com.oshare.airdrop.AppExecutors.io().execute(() -> {
+            WifiCountry.Outcome o = WifiCountry.choose(host, code);
+            host.runOnUiThread(() -> {
+                countryBusy = false;
+                refreshCountryRow();
+                if (!o.refused.isEmpty()) {
+                    chrome.say(o.refused);
+                } else if (o.status != null) {
+                    chrome.say(o.status.sentence(code));
+                }
+            });
+        });
     }
 
     /** 现开一份设置表：这一页的 screen 可能已经旧了，拿旧快照保存会覆盖别处的改动。 */

@@ -345,6 +345,10 @@ public final class DriverSetup {
                 AwdlPower.evaluate(context);
             }
             if (answered) {
+                // A swap, restore or restart may have reset the driver's country.
+                WifiCountry.reapplySoon(context, "driver boot rc=" + result.code(), true);
+            }
+            if (answered) {
                 rememberFit(context, result);
                 RootInfo.probe(context, null);
                 // 装不上（且不是没 root、机型不支持这类环境原因）才上报；判据在 CrashReporter 里。
@@ -400,7 +404,12 @@ public final class DriverSetup {
     public static Result run(String arguments, Context context) {
         String runtimeDir = dir(context).getAbsolutePath();
         String logPrefix = arguments.startsWith("stop") ? "uninstall" : "driver";
-        return exec(command(runtimeDir, runtimeDir, arguments), context, logPrefix);
+        Result result = exec(command(runtimeDir, runtimeDir, arguments), context, logPrefix);
+        if (arguments.startsWith("stop")) {
+            // The factory driver is back: it starts with its own country.
+            WifiCountry.reapplySoon(context, "driver stop rc=" + result.code(), true);
+        }
+        return result;
     }
 
     /** Alias for {@link #running()} used by {@link AwdlPower} to avoid overlapping boot. */
@@ -433,6 +442,14 @@ public final class DriverSetup {
             }
         }
         return begun ? out.toString() : null;
+    }
+
+    /**
+     * {@code awdl-stack.sh country <arguments>} as root: {@code set <CC>}, {@code clear} or
+     * {@code status} (see {@link WifiCountry}). The script publishes {@code files/country-state}.
+     */
+    public static Result country(Context context, String arguments) {
+        return runRuntime("country " + arguments, context, "country");
     }
 
     /** Conservative 5G scan-blindness check & self-healing reload (no-op when 5G is healthy). */
