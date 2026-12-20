@@ -4463,9 +4463,14 @@ cmd_boot() {
             case $? in
                 0) ;;
                 "$DRIVER_BUSY_RC")
-                    # The old stack stays as it was; the update waits for a later try.
-                    rm -f "$STATE/boot-running"
-                    stack_kept_running
+                    if [ "${BOOT_REBIND:-}" = 1 ]; then
+                        # The app's restart of a broken link: left asleep, as any postponed one.
+                        rebind_postponed
+                    else
+                        # The old stack stays as it was; the update waits for a later try.
+                        rm -f "$STATE/boot-running"
+                        stack_kept_running
+                    fi
                     return "$DRIVER_BUSY_RC"
                     ;;
                 *)
@@ -4473,6 +4478,9 @@ cmd_boot() {
                     return "$DRIVER_STOP_RC"
                     ;;
             esac
+            # The stop went through: a restart the app asked for is this boot's one, whether it
+            # rebuilds the stack it had or, as here, the update's.
+            [ "${BOOT_REBIND:-}" = 1 ] && mark rebind-done
             echo 0 > "$STATE/wifi-before"
             restore_drivers || true
             rm -f "$STATE/stack-boot" "$STATE/stack-sleeping"
@@ -5197,6 +5205,18 @@ wake_busy() {
     note_wake_failure "$2" "$1" "$LINK_UP_ERR"
 }
 
+# A wake that only a reload of the drivers can answer (no wonder wiphy under a loaded driver, or
+# an `up` refused the way only a rebind mends): the restart the app asks for (BOOT_REBIND), under
+# its rules -- refused with nothing changed without a stack of this boot, after this boot's one
+# restart, or under the crash guard (rebind_allowed); the guard armed around the load, as nobody
+# watches this one either; rebind-done once its stop went through. It used to run a plain `boot`:
+# a full swap at every wake that met it, uncounted and unguarded. $1 = why.
+wake_rebind() {
+    BOOT_REBIND=1
+    REBIND_REASON="wake: $1"
+    cmd_boot boot "$BOOT_NAME"
+}
+
 # Lightweight interface-only resume invoked by `awdld` before it re-opens AF_PACKET/TUN.
 cmd_wake_iface() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
@@ -5284,7 +5304,7 @@ cmd_wake() {
     if ! find_wonder_phy >/dev/null 2>&1; then
         if loaded opairshare_wonder_provider || our_wonder_loaded; then
             say 'WAKE_REBIND wonder phy absent while driver loaded; delegating to cmd_boot'
-            cmd_boot boot "$BOOT_NAME"
+            wake_rebind 'wonder phy absent while the driver is loaded'
             return $?
         fi
         say 'WAKE_SKIPPED driver not loaded'
@@ -5325,7 +5345,7 @@ cmd_wake() {
         case "$LINK_UP_ERR" in
             *'Operation not supported'*|*'Invalid argument'*)
                 say "WAKE_REBIND link_up refused ($LINK_UP_ERR); delegating to cmd_boot"
-                cmd_boot boot "$BOOT_NAME"
+                wake_rebind "link_up refused ($LINK_UP_ERR)"
                 return $?
                 ;;
         esac

@@ -486,7 +486,23 @@ public final class DriverSetup {
             return fast;
         }
         // cmd_wake 可能转进整套 cmd_boot（换驱动、开关 Wi-Fi），这一段必须在日志里看得见。
-        return runRuntime("wake", context, "wake-su");
+        Result r = runRuntime("wake", context, "wake-su");
+        if (wakeRebound(r.lines())) {
+            // The wake became the stack's restart (wake_rebind): the swap may have reset the
+            // driver's country, as after any boot, restore or restart.
+            WifiCountry.reapplySoon(context, "wake rebind rc=" + r.code(), true);
+        }
+        return r;
+    }
+
+    /** Whether a wake's lines say it went on to the stack's restart (the script's REBIND_REQUESTED). */
+    static boolean wakeRebound(List<String> lines) {
+        for (String line : lines) {
+            if (line.startsWith("REBIND_REQUESTED ")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

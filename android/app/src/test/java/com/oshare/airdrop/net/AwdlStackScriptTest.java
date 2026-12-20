@@ -1919,6 +1919,88 @@ public class AwdlStackScriptTest {
     }
 
     /**
+     * The app's restart over a stack whose modules this APK has replaced (DRIVER_UPDATE_DETECTED):
+     * the swap is the update's, the restart still this boot's one -- armed, held, rebind-done.
+     */
+    @Test
+    public void aRestartThatSwapsInAnUpdatedDriverIsStillTheBootsOne() throws Exception {
+        String boot = "BOOT_REBIND=1; REBIND_REASON='wake failed twice: x'; cmd_boot boot Air; echo \"rc=$?\"";
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0) + rebindColdPath(0)
+                + "ko_fingerprint() { echo new:new; }; adopt_pack_by_fp() { return 1; }; ";
+        File state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "stack-ko-sha"), "old:old\n", false);
+        String out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=0"));
+        assertTrue(out, out.contains("DRIVER_UPDATE_DETECTED loaded=old:old target=new:new"));
+        assertTrue(out, out.contains("LOADING armed=boot-0"));
+        assertEquals("held", read(new File(fake, "hold")).trim());
+        assertEquals("boot-0", read(new File(state, "rebind-done")).trim());
+        // A second one in this boot is refused before anything is touched.
+        write(new File(state, "stack-ko-sha"), "old:old\n", false);
+        new File(fake, "net").delete();
+        out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=25") && out.contains("REBIND_SKIPPED a restart was already made in this boot"));
+        assertEquals("", netLog());
+        // Frames still out there: postponed and left asleep, not kept running over a vif outside its IBSS.
+        tearDown();
+        setUp();
+        env = liveLink(true, DMESG_STOP_OK, 7, 0) + rebindColdPath(0)
+                + "ko_fingerprint() { echo new:new; }; adopt_pack_by_fp() { return 1; }; ";
+        state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "stack-ko-sha"), "old:old\n", false);
+        out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=27") && out.contains("REBIND_POSTPONED"));
+        assertTrue(new File(state, "stack-sleeping").exists());
+        assertFalse(new File(state, "rebind-done").exists());
+    }
+
+    /**
+     * A wake that only a reload can answer goes to the stack's restart, under its rules: armed
+     * around the load, this boot's one, and refused after it -- both ways a wake gets there.
+     */
+    @Test
+    public void aWakeThatCanOnlyRebindIsTheBootsOneRestartUnderTheCrashGuard() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0) + rebindColdPath(0)
+                + "find_wonder_phy() { echo wonder; }; ctl_daemon() { return 1; };"
+                + " n_lu=0; link_up() { n_lu=$((n_lu + 1)); if [ \"$n_lu\" = 1 ]; then"
+                + " LINK_UP_ERR='RTNETLINK answers: Operation not supported on transport endpoint'; return 1; fi; return 0; }; ";
+        File state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "stack-sleeping"), "1\n", false);
+        String out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        assertTrue(out, out.contains("WAKE_REBIND link_up refused (RTNETLINK answers: Operation not supported"));
+        assertTrue(out, out.contains("REBIND_REQUESTED wake: link_up refused (RTNETLINK answers: Operation not supported"));
+        assertTrue(out, out.contains("LOADING armed=boot-0"));
+        assertEquals("held", read(new File(fake, "hold")).trim());
+        assertEquals("boot-0", read(new File(state, "rebind-done")).trim());
+        assertTrue(DriverSetup.wakeRebound(java.util.Arrays.asList(out.split("\n"))));
+        // The next wake that meets it, either way: refused with nothing changed, and the app counts it.
+        new File(fake, "net").delete();
+        out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=25") && out.contains("REBIND_SKIPPED a restart was already made in this boot"));
+        assertEquals("", netLog());
+        out = sh(env + "find_wonder_phy() { return 1; }; our_wonder_loaded() { return 0; }; cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.contains("WAKE_REBIND wonder phy absent while driver loaded"));
+        assertTrue(out, out.endsWith("rc=25") && out.contains("REBIND_SKIPPED a restart was already made in this boot"));
+        assertFalse(DriverSetup.wakeRebound(java.util.Arrays.asList(out.split("\n"))));
+        assertEquals("", netLog());
+        // Under the crash guard (this boot's autoload still in its window): refused too.
+        tearDown();
+        setUp();
+        env = liveLink(true, DMESG_STOP_OK, 0, 0) + rebindColdPath(0)
+                + "find_wonder_phy() { return 1; }; our_wonder_loaded() { return 0; }; ctl_daemon() { return 1; }; ";
+        state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "autoload-loading"), "boot-0\n", false);
+        out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=25") && out.contains("REBIND_SKIPPED crash guard: inside the 240s window"));
+        assertEquals("", netLog());
+    }
+
+    /**
      * The pieces of a phone whose link_up can run for real over {@link #liveLink}: our wonder's
      * wiphy, an {@code iw} that adds wonder0 (down) and gives it carrier at the IBSS join, and a
      * {@code wonder-ven} that refuses to feed a vif that is up, as the driver does. Returns the
