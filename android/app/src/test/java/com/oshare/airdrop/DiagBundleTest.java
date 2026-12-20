@@ -377,6 +377,27 @@ public class DiagBundleTest {
     }
 
     /**
+     * Two qcacld lines name the network with no key (seen in the device phase 4 logs): the SSID,
+     * spaces and all, is redacted like any other; what follows it stays.
+     */
+    @Test
+    public void theNetworkNameInQcacldsConnectLinesIsRedacted() {
+        String connecting = "[39349.950555] [schedu][0xaff54e6a84][20:52:43.054689] peach_v2: [19308:I:CMN_MLME] vdev 1"
+                + " cm_id 0xc010001: Connecting to My Home Wi-Fi 5G 12:34:56:**:**:a6 rssi -49 freq 5180 phymode 39 akm 0x400";
+        String out = DiagSanitizer.sanitizeText(connecting);
+        assertTrue(out, out.contains("Connecting to <REDACTED> 12:34:56:**:**:** rssi -49 freq 5180"));
+        assertFalse(out, out.contains("Home") || out.contains(":a6"));
+        String req = "peach_v2: [2890:I:OSIF] connect req for wlan0(vdevid-1) freq 5180 SSID My Home Wi-Fi auth type 0"
+                + " WPA ver 2 n_akm 1";
+        out = DiagSanitizer.sanitizeText(req);
+        assertTrue(out, out.contains("freq 5180 SSID <REDACTED> auth type 0 WPA ver 2"));
+        assertFalse(out, out.contains("Home"));
+        assertTrue(com.oshare.airdrop.crash.Scrub.text(connecting).contains("Connecting to <REDACTED> "));
+        // Our own lines that say "connecting to" without a BSSID after are left alone.
+        assertEquals("awdld: connecting to peer over awdltun0", DiagSanitizer.sanitizeText("awdld: connecting to peer over awdltun0"));
+    }
+
+    /**
      * Runs {@code script} in the test shell with {@code bin} first on the PATH, from a UTF-8 file:
      * as an argument it would be encoded in this JVM's locale (C under Gradle), which has no
      * Chinese -- Android's JVM, which hands it to {@code su -c}, encodes arguments in UTF-8.

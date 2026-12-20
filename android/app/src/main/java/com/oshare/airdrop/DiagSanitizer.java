@@ -71,6 +71,15 @@ public final class DiagSanitizer {
     private static final Pattern CONNECTED_TO_PATTERN = Pattern.compile(
             "(?i)(\\bconnected to\\s+)(\"[^\"]*\")");
 
+    /**
+     * qcacld names the network with no key in two lines the bundle carries: {@code Connecting to
+     * <ssid> <bssid> rssi ...} (CMN_MLME, the BSSID full or half masked) and {@code connect req for
+     * ... SSID <ssid> auth type ...} (OSIF). An SSID may hold spaces, so it runs to what follows it.
+     */
+    private static final Pattern QCA_SSID_PATTERN = Pattern.compile(
+            "(\\bConnecting to )(.+?)(?= (?:[0-9A-Fa-f]{2}|\\*\\*)(?::(?:[0-9A-Fa-f]{2}|\\*\\*)){5} rssi\\b)"
+                    + "|(\\bSSID )(.+?)(?= auth type\\b)");
+
     private static final Pattern EMAIL_PATTERN = Pattern.compile(
             "(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}(?![A-Za-z0-9.-])");
 
@@ -125,13 +134,15 @@ public final class DiagSanitizer {
 
             boolean needKv = (hasEq || colonCount > 0) && hasKvSecretKeyword(raw, lineStart, lineEnd);
             boolean needConnectedTo = quoteCount >= 2 && containsIgnoreCase(raw, lineStart, lineEnd, "connected to");
+            boolean needQcaSsid = containsIgnoreCase(raw, lineStart, lineEnd, "connecting to ")
+                    || containsIgnoreCase(raw, lineStart, lineEnd, " auth type");
             boolean needConfigKey = quoteCount >= 2;
             boolean needEmail = hasAt && dotCount > 0;
             boolean needMac = colonCount >= 5;
             boolean needIpv6 = hasDoubleColon || colonCount >= 4;
             boolean needIpv4 = dotCount >= 3 && digitCount >= 4;
 
-            if (needKv || needConnectedTo || needConfigKey
+            if (needKv || needConnectedTo || needQcaSsid || needConfigKey
                     || needEmail || needMac || needIpv6 || needIpv4) {
                 String origLine = raw.substring(lineStart, lineEnd);
                 String s = origLine;
@@ -140,6 +151,9 @@ public final class DiagSanitizer {
                 }
                 if (needConnectedTo) {
                     s = maskConnectedTo(s);
+                }
+                if (needQcaSsid) {
+                    s = maskQcaSsid(s);
                 }
                 if (needConfigKey) {
                     s = maskConfigKeys(s);
@@ -310,6 +324,23 @@ public final class DiagSanitizer {
         do {
             sb.append(input, last, m.start());
             sb.append(m.group(1)).append(m.group(2)).append("<REDACTED>");
+            last = m.end();
+        } while (m.find());
+        sb.append(input, last, input.length());
+        return sb.toString();
+    }
+
+    private static String maskQcaSsid(String input) {
+        Matcher m = QCA_SSID_PATTERN.matcher(input);
+        if (!m.find()) {
+            return input;
+        }
+        StringBuilder sb = new StringBuilder(input.length());
+        int last = 0;
+        do {
+            int g = m.group(1) != null ? 1 : 3;
+            sb.append(input, last, m.start());
+            sb.append(m.group(g)).append("<REDACTED>");
             last = m.end();
         } while (m.find());
         sb.append(input, last, input.length());
