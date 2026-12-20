@@ -2494,6 +2494,62 @@ public class AwdlStackScriptTest {
         assertEquals("start_daemon\n", life());
     }
 
+    /**
+     * The guard's boot (wonder0 missing while listening): it rebuilds the link of the loaded
+     * drivers as before, but a reload only under the app's restart's rules -- this boot's one,
+     * not under the crash guard, armed around the load -- and never an update.
+     */
+    @Test
+    public void theGuardsBootReloadsOnlyUnderTheUnattendedRules() throws Exception {
+        // revive_link runs the boot with GUARD_BOOT=1.
+        File bin = new File(root, "bin");
+        write(new File(bin, "sh"), "#!/bin/sh\necho \"GUARD_BOOT=$GUARD_BOOT $*\" >> '" + fake + "/guardboot'\n", true);
+        File state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "boot-name"), "Air", false);
+        new File(root, "net/wonder0").delete();
+        sh("revive_n=0; revive_link");
+        assertTrue(read(new File(fake, "guardboot")).trim().matches("GUARD_BOOT=1 \\S+ boot Air"));
+        new File(bin, "sh").delete();
+        // A link_up refusal that only a rebind mends, under the guard's boot.
+        String refuse = "n_lu=0; link_up() { n_lu=$((n_lu + 1)); [ $n_lu -ge 2 ] && return 0;"
+                + " LINK_UP_ERR='RTNETLINK answers: Operation not supported'; return 1; }; ";
+        String boot = "GUARD_BOOT=1; cmd_boot boot Air; echo \"rc=$?\"";
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0) + rebindColdPath(0) + refuse;
+        write(new File(state, "rebind-done"), "boot-0\n", false);
+        String out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=25") && out.contains("REBIND_SKIPPED a restart was already made in this boot"
+                + " (the guard's boot: link_up failed (RTNETLINK answers: Operation not supported); the link is left as it is)"));
+        assertEquals("", netLog());
+        new File(state, "rebind-done").delete();
+        write(new File(state, "autoload-loading"), "boot-0\n", false);
+        out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=25") && out.contains("REBIND_SKIPPED crash guard: inside the"));
+        assertEquals("", netLog());
+        new File(state, "autoload-loading").delete();
+        // Allowed: the reload is this boot's one, and the load is armed and held.
+        out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=0") && out.contains("REBIND_REQUESTED by the guard"));
+        assertTrue(out, out.contains("LOADING armed=boot-0"));
+        assertEquals("held", read(new File(fake, "hold")).trim());
+        assertEquals("boot-0", read(new File(state, "rebind-done")).trim());
+        tearDown();
+        setUp();
+        // An update on disk: the guard's boot keeps the loaded drivers and only rebuilds the link.
+        state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        write(new File(state, "stack-ko-sha"), "old\n", false);
+        env = liveLink(true, DMESG_STOP_OK, 0, 0) + rebindColdPath(0) + "ko_fingerprint() { echo new; };"
+                + " adopt_pack_by_fp() { return 1; }; ";
+        out = sh(env + boot);
+        assertTrue(out, out.endsWith("rc=0") && out.contains("GUARD_BOOT_KEEPS_DRIVERS loaded=old target=new"));
+        assertFalse(out, out.contains("DRIVER_UPDATE_DETECTED") || out.contains("LOADING"));
+        assertFalse(netLog(), netLog().contains("ip link set wonder0 down"));
+        // Without GUARD_BOOT the same boot is the update it always was.
+        out = sh(env + "cmd_boot boot Air; echo \"rc=$?\"");
+        assertTrue(out, out.contains("DRIVER_UPDATE_DETECTED loaded=old target=new"));
+    }
+
     private void pciWcn7851() throws IOException {
         File wlan = dir(dir(root, "pci"), "0000:01:00.0");
         write(new File(wlan, "vendor"), "0x17cb\n", false);

@@ -4427,9 +4427,12 @@ revive_link() {
     [ -e "$PCI/$AWDL_IF" ] && return 0
     [ "$revive_n" -ge "$DAEMON_REVIVE_MAX" ] && return 0
     revive_n=$((revive_n + 1))
-    say "GUARD_LINK_MISSING $AWDL_IF absent while listening (attempt $revive_n/$DAEMON_REVIVE_MAX); running boot"
+    say "GUARD_LINK_MISSING $AWDL_IF absent while listening (attempt $revive_n/$DAEMON_REVIVE_MAX); running boot under the unattended rules"
     _bname=$(cat "$STATE/boot-name" 2>/dev/null || true)
-    sh "$0" boot "$_bname" || true
+    # GUARD_BOOT: the boot rebuilds the link of the loaded drivers; a reload (the rebind a link_up
+    # refusal asks for) only under the app's restart's rules -- this boot's one, never under the
+    # crash guard, the guard armed around the load -- and never an update (unattended_restart).
+    GUARD_BOOT=1 sh "$0" boot "$_bname" || true
 }
 
 cmd_guard() {
@@ -4710,7 +4713,14 @@ boot_stop_failed() {
 }
 
 # A load nobody is watching: the boot autoload, or the restart the app asked for.
-unattended_load() { boot_autoload || [ "${BOOT_REBIND:-}" = 1 ]; }
+unattended_load() { boot_autoload || unattended_restart; }
+
+# A reload nobody asked for here: the app's restart (BOOT_REBIND=1), or the guard's boot when
+# wonder0 went missing while listening (GUARD_BOOT=1, revive_link). Both take this boot's one
+# restart (rebind-done), both are refused under the crash guard (rebind_allowed), and the guard
+# arms around their load. The guard's is asked only where a reload would begin: rebuilding the
+# link of the loaded drivers needs no rule.
+unattended_restart() { [ "${BOOT_REBIND:-}" = 1 ] || [ "${GUARD_BOOT:-}" = 1 ]; }
 
 # The restart's stop found frames still out. Nothing was unloaded or deleted, but the daemon is
 # stopped (wonder0 joined its IBSS again, or could not -- link_rejoin -- and either way the link
@@ -4818,6 +4828,11 @@ cmd_boot() {
         if [ -n "$_cur_fp" ] && [ "$_cur_fp" != "$_new_fp" ] && adopt_pack_by_fp "$_cur_fp"; then
             _new_fp=$_cur_fp
         fi
+        if [ -n "$_new_fp" ] && [ "$_cur_fp" != "$_new_fp" ] && [ "${GUARD_BOOT:-}" = 1 ]; then
+            # Never from the guard: an update is a person's (the page) or the next boot's.
+            say "GUARD_BOOT_KEEPS_DRIVERS loaded=${_cur_fp:-legacy} target=$_new_fp; the guard only rebuilds the link of the loaded drivers"
+            _new_fp=$_cur_fp
+        fi
         if [ -n "$_new_fp" ] && [ "$_cur_fp" != "$_new_fp" ]; then
             wifi_recover_value
             say "DRIVER_UPDATE_DETECTED loaded=${_cur_fp:-legacy} target=$_new_fp; swapping to new kernel modules (wifi=$RECOVER_WIFI)"
@@ -4894,17 +4909,25 @@ cmd_boot() {
             fi
             case "$_rebind_why" in
                 ?*)
+                    # The app's restart asked before anything changed; the guard's here, where its
+                    # reload would begin. Refused: nothing changed, no receipt.
+                    if [ "${GUARD_BOOT:-}" = 1 ] && ! rebind_allowed; then
+                        say "REBIND_SKIPPED $REBIND_WHY (the guard's boot: $_rebind_why; the link is left as it is)"
+                        rm -f "$STATE/boot-running"
+                        return "$REBIND_SKIPPED_RC"
+                    fi
+                    [ "${GUARD_BOOT:-}" = 1 ] && say "REBIND_REQUESTED by the guard ($_rebind_why)"
                     wifi_recover_value
                     say "$_rebind_why; rebinding full driver stack (wifi=$RECOVER_WIFI)"
                     stop_daemon || true
                     link_teardown "$STOP_DRAIN_TRIES_STOP"
                     case $? in
                         0) ;;
-                        "$DRIVER_BUSY_RC") if [ "${BOOT_REBIND:-}" = 1 ]; then rebind_postponed; else boot_busy; fi; return "$DRIVER_BUSY_RC" ;;
+                        "$DRIVER_BUSY_RC") if unattended_restart; then rebind_postponed; else boot_busy; fi; return "$DRIVER_BUSY_RC" ;;
                         *) boot_stop_failed; return "$DRIVER_STOP_RC" ;;
                     esac
                     # The stop went through: from here on this boot's one restart is used.
-                    [ "${BOOT_REBIND:-}" = 1 ] && mark rebind-done
+                    unattended_restart && mark rebind-done
                     echo 0 > "$STATE/wifi-before"
                     restore_drivers || true
                     rm -f "$STATE/stack-boot" "$STATE/stack-sleeping"
