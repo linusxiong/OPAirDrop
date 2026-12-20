@@ -497,6 +497,28 @@ public class AwdlStackScriptTest {
         }
     }
 
+    /** The wonder wiphy, never the qca one wondertap0 hangs off (upstream b288125). */
+    @Test
+    public void theWonderPhyIsNeverTheTapsQcaPhy() throws Exception {
+        modules = "qca_cld3_peach_v2 9000000 0 - Live 0x0\nwonder 100 0 - Live 0x0\n";
+        File wonderParams = dir(dir(dir(root, "sysmodule"), "wonder"), "parameters");
+        write(new File(wonderParams, "virtual_name"), "wonder0\n", false);
+        String env = "export SYS_MODULE='" + root + "/sysmodule'; ";
+        File ieee = dir(root, "ieee80211");
+        File qcaPhy = dir(ieee, "phy0");
+        write(new File(qcaPhy, "name"), "phy0\n", false);
+        File tap = dir(dir(root, "net"), "wondertap0");
+        Files.createSymbolicLink(new File(tap, "phy80211").toPath(), qcaPhy.toPath());
+        // wonder0 gone, the tap still there, no wonder wiphy: nothing, not phy0.
+        assertEquals("rc=1", sh(env + "find_wonder_phy; echo \"rc=$?\""));
+        File wonderPhy = dir(ieee, "wonder");
+        write(new File(wonderPhy, "name"), "wonder\n", false);
+        assertEquals("wonder\nrc=0", sh(env + "find_wonder_phy; echo \"rc=$?\""));
+        // The factory wonder's wiphy has the same name and is not ours to drive.
+        new File(wonderParams, "virtual_name").delete();
+        assertEquals("rc=1", sh(env + "find_wonder_phy; echo \"rc=$?\""));
+    }
+
     // ------------------------------------------------------------------ the driver's stop, before any delete
 
     /** The kernel log before the stop: a failure of an earlier link, then this link's start. */
@@ -1148,6 +1170,7 @@ public class AwdlStackScriptTest {
         env.put("BOOT_ID_FILE", new File(root, "boot_id").getPath());
         // Never the host's own interfaces.
         env.put("SYS_NET", dir(root, "net").getPath());
+        env.put("SYS_IEEE80211", dir(root, "ieee80211").getPath());
         env.put("PATH", new File(root, "bin").getPath() + File.pathSeparator + env.get("PATH"));
         env.remove("PACK");
         if (!new File(root, "boot_id").isFile()) {

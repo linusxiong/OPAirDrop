@@ -140,7 +140,7 @@ AWDL_IF=wonder0
 # (AWDL_STACK_LIB=1) may point them at fixtures.
 if [ "${AWDL_STACK_LIB:-}" != 1 ]; then
     PROC_MODULES= PROC_KALLSYMS= STOCK_KO_DIRS= MODCHECK_REF_DIRS= SYS_PCI= BOOT_ID_FILE=
-    SYS_MODULE= BOOT_MODULE_PAYLOAD= SYS_NET=
+    SYS_MODULE= BOOT_MODULE_PAYLOAD= SYS_NET= SYS_IEEE80211=
 fi
 PROC_MODULES=${PROC_MODULES:-/proc/modules}
 PROC_KALLSYMS=${PROC_KALLSYMS:-/proc/kallsyms}
@@ -150,6 +150,7 @@ SYS_PCI=${SYS_PCI:-/sys/bus/pci/devices}
 BOOT_ID_FILE=${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
 SYS_MODULE=${SYS_MODULE:-/sys/module}
 SYS_NET=${SYS_NET:-/sys/class/net}
+SYS_IEEE80211=${SYS_IEEE80211:-/sys/class/ieee80211}
 
 # PHY class for the AWDL data frames.
 #
@@ -2210,11 +2211,14 @@ find_wonder_phy() {
     # canoe: the factory wonder also registers a wiphy named `wonder`; that one
     # is not ours to drive.
     stock_wonder_loaded && return 1
-    for anchor in "$AWDL_IF" wondertap0; do
-        link="$PCI/$anchor/phy80211"
-        [ -e "$link" ] && { basename "$(readlink -f "$link")"; return 0; }
-    done
-    for phy in /sys/class/ieee80211/*; do
+    # Ours names its wiphy `wonder`. Never wondertap0's phy80211: wondertap0 is the qca
+    # driver's netdev, so that link leads to the qca wiphy, and `interface add` there would
+    # build wonder0 on the wrong radio (upstream b288125). It was reached whenever wonder0
+    # was gone and wondertap0 was not, e.g. a tap the driver kept after a failed stop.
+    [ -e "$SYS_IEEE80211/wonder" ] && { echo wonder; return 0; }
+    link="$PCI/$AWDL_IF/phy80211"
+    [ -e "$link" ] && { basename "$(readlink -f "$link")"; return 0; }
+    for phy in "$SYS_IEEE80211"/*; do
         [ -e "$phy" ] || continue
         [ "$(cat "$phy/name" 2>/dev/null)" = wonder ] && { basename "$phy"; return 0; }
     done
