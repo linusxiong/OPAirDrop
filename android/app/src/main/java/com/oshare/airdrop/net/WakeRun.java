@@ -35,6 +35,22 @@ final class WakeRun {
         STOP_FAILED
     }
 
+    /** What follows a failed wake, or its restart, once the run has taken its answer ({@link #next}). */
+    enum Next {
+        /**
+         * The run ended while that wake was out -- a person switched receive on or opened the send
+         * page, or the link came up another way. Whatever ended it asked for AirDrop while the wake
+         * held WAKING and could start nothing itself: evaluate now.
+         */
+        EVALUATE,
+        /** Wait the backoff ({@link #backoffMs}), then evaluate. */
+        RETRY,
+        /** Enough in a row: automatic wakes pause until a person asks; report it. */
+        PAUSE,
+        /** A driver that could not stop: nothing until a person asks (and the script lets them). */
+        HOLD
+    }
+
     int failures;
     long retryAt;
     String lastFailure;
@@ -132,6 +148,17 @@ final class WakeRun {
 
     long backoffMs() {
         return AwdlPower.Policy.wakeBackoffMs(failures);
+    }
+
+    /** After a failure was taken ({@link #onFailure} COUNTED, or a restart's {@link #onRestartDone}). */
+    Next next() {
+        if (stopFailed) {
+            return Next.HOLD;
+        }
+        if (failures == 0) {
+            return Next.EVALUATE;
+        }
+        return backoffMs() < 0L ? Next.PAUSE : Next.RETRY;
     }
 
     private void count(String failure, long now) {

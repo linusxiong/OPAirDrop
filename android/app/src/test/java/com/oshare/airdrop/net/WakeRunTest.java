@@ -59,6 +59,35 @@ public class WakeRunTest {
         assertEquals(WakeRun.Verdict.RESTART, fail(run, EALREADY, LINK_FAILED, 5L));
     }
 
+    /**
+     * What AwdlPower does after each answer, across a restart: a person who switches receive on
+     * (or opens the send page) while the restart runs is owed a wake once it fails -- their
+     * evaluate met WAKING and started nothing.
+     */
+    @Test
+    public void aPersonWhoAskedDuringAFailedRestartGetsAWake() {
+        WakeRun run = new WakeRun();
+        assertEquals(WakeRun.Verdict.COUNTED, fail(run, EALREADY, LINK_FAILED, 0L));
+        assertEquals(WakeRun.Next.RETRY, run.next());
+        assertEquals(WakeRun.Verdict.RESTART, fail(run, EALREADY, LINK_FAILED, 30_000L));
+        long gen = run.generation;
+        assertTrue(run.clear());
+        assertFalse(run.onRestartDone(gen, EALREADY, LINK_FAILED, false, "rc=1, link still down", "slip", 40_000L));
+        assertEquals(WakeRun.Next.EVALUATE, run.next());
+        assertTrue(run.wakeAllowed(40_001L));
+        // Without the person: counted, backed off, and paused at the third.
+        run = new WakeRun();
+        fail(run, EALREADY, LINK_FAILED, 0L);
+        fail(run, EALREADY, LINK_FAILED, 1L);
+        run.onRestartDone(run.generation, EALREADY, LINK_FAILED, false, "rc=1", "", 2L);
+        assertEquals(WakeRun.Next.RETRY, run.next());
+        fail(run, EALREADY, LINK_FAILED, 200_000L);
+        assertEquals(WakeRun.Next.PAUSE, run.next());
+        // A driver that could not stop holds, whatever the count.
+        fail(run, null, DriverSetup.DRIVER_STOP_RC, 200_001L);
+        assertEquals(WakeRun.Next.HOLD, run.next());
+    }
+
     @Test
     public void aRestartThatBringsTheLinkUpEndsTheRun() {
         WakeRun run = new WakeRun();

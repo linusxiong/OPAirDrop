@@ -1119,15 +1119,15 @@ public final class AwdlPower {
         long backoff;
         String restart;
         String keptFirst;
-        boolean stopFailed;
+        WakeRun.Next next;
         synchronized (STATE_LOCK) {
             failures = RUN.failures;
             restart = RUN.restartOutcome;
             keptFirst = RUN.firstBeforeRestart;
             backoff = RUN.backoffMs();
-            stopFailed = RUN.stopFailed;
+            next = RUN.next();
         }
-        if (stopFailed) {
+        if (next == WakeRun.Next.HOLD) {
             // The restart met a driver that could not stop: no retry, no "paused" report on top of
             // the script's driver-stop-failed one.
             Log.w(TAG, "power| the restart's stop failed; no automatic wake until the phone restarts");
@@ -1135,10 +1135,15 @@ public final class AwdlPower {
             refreshSurfaces(app);
             return;
         }
-        if (failures == 0) {
+        if (next == WakeRun.Next.EVALUATE) {
+            // The run was cleared while this wake (or its restart) was out: receive switched on,
+            // the send page opened, or the link came up another way. That evaluate ran into WAKING
+            // and could not start a wake; it is owed one now.
+            Log.i(TAG, "power| the run of failures ended while the wake was out; evaluating again");
+            MAIN.post(() -> evaluate(app));
             return;
         }
-        if (backoff < 0L) {
+        if (next == WakeRun.Next.PAUSE) {
             Log.w(TAG, "power| wake failed " + failures + " times in a row; automatic wake paused"
                     + " until receive is switched on, the send page opens or the driver is reinstalled");
             // 到这一步本机对附近设备已经隐身，且不会自己恢复：这是要上报的那种故障。报告收集时内核
