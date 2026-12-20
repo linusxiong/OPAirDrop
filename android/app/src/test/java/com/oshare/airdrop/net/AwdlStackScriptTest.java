@@ -577,6 +577,57 @@ public class AwdlStackScriptTest {
         assertEquals("rc=1", sh("sta_freq; echo \"rc=$?\""));
     }
 
+    /** `iw reg get` on a phone whose framework set US: the global domain and the qca wiphy's. */
+    static final String REG_US = "global\ncountry US: DFS-FCC\n\t(2400 - 2472 @ 40), (N/A, 30), (N/A)\n\n"
+            + "phy#0 (self-managed)\ncountry US: DFS-FCC\n\t(2402 - 2472 @ 40), (6, 30), (N/A)\n"
+            + "\t(5945 - 7125 @ 320), (N/A, 24), (N/A), NO-OUTDOOR, PASSIVE-SCAN\n\n"
+            + "phy#3\ncountry 00: DFS-UNSET\n";
+    /** `iw phy#0 info`: a few channels of each band, 6 GHz enabled under US. */
+    static final String PHY_US = "Wiphy phy0\n\tBand 1:\n\t\tFrequencies:\n"
+            + "\t\t\t* 2412.0 MHz [1] (30.0 dBm)\n\t\t\t* 2484.0 MHz [14] (disabled)\n"
+            + "\tBand 2:\n\t\tFrequencies:\n\t\t\t* 5180.0 MHz [36] (24.0 dBm)\n"
+            + "\t\t\t* 5260.0 MHz [52] (24.0 dBm) (no IR, radar detection)\n"
+            + "\t\t\t* 5745.0 MHz [149] (30.0 dBm)\n"
+            + "\tBand 4:\n\t\tFrequencies:\n\t\t\t* 5955.0 MHz [1] (24.0 dBm) (no IR)\n"
+            + "\t\t\t* 5975.0 MHz [5] (24.0 dBm)\n\t\t\t* 7115.0 MHz [233] (disabled)\n";
+
+    private void fakeIwRegulatory(String reg, String phy) throws IOException {
+        write(new File(root, "reg"), reg, false);
+        write(new File(root, "phy"), phy, false);
+        write(new File(dir(root, "bin"), "iw"), "#!/bin/sh\necho \"iw $*\" >> '" + fake + "/iw'\n"
+                + "case \"$*\" in\n"
+                + "  'dev wlan0 info') printf 'Interface wlan0\\n\\tifindex 30\\n\\ttype managed\\n\\twiphy 0\\n' ;;\n"
+                + "  'reg get') cat '" + root + "/reg' ;;\n"
+                + "  'phy#0 info') cat '" + root + "/phy' ;;\n"
+                + "esac\nexit 0\n", true);
+    }
+
+    /** The tap carries the driver's own country, not wonder-ven's CN. */
+    @Test
+    public void theTapCarriesTheDriversOwnCountry() throws Exception {
+        String ask = "tap_country; echo \"rc=$? cc=$TAP_CC why=$TAP_CC_WHY\"";
+        fakeIwRegulatory(REG_US, PHY_US);
+        assertEquals("rc=0 cc=US why=", sh(ask));
+        String chans = sh("phy_channels");
+        assertTrue(chans, chans.contains("5745 ok") && chans.contains("5260 noir") && chans.contains("2484 disabled")
+                && chans.contains("5955 noir") && chans.contains("5975 ok") && chans.contains("7115 disabled"));
+        // The qca wiphy's country wins over the global one.
+        fakeIwRegulatory(REG_US.replace("phy#0 (self-managed)\ncountry US", "phy#0 (self-managed)\ncountry DE"),
+                PHY_US);
+        assertEquals("rc=0 cc=DE why=", sh(ask));
+        // No country anywhere (world domain only): the old behaviour, said.
+        fakeIwRegulatory("global\ncountry 00: DFS-UNSET\n", PHY_US);
+        assertEquals("rc=1 cc= why=the driver names no country", sh(ask));
+        // A country without channel 149 (JP): the tap keeps the old CN, and says why.
+        fakeIwRegulatory(REG_US.replace("US", "JP"), PHY_US.replace("5745.0 MHz [149] (30.0 dBm)",
+                "5745.0 MHz [149] (disabled)"));
+        assertEquals("rc=1 cc= why=JP disables 5745 MHz, the only channel the tap starts on", sh(ask));
+        // Both feeds carry it.
+        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
+        assertEquals(3, script.split("feed \"\\$freq\" \"\\$AWDL_BSSID\" \\$TAP_CC", -1).length);
+        assertEquals(1, script.split("feed \"\\$freq\" \"\\$AWDL_BSSID\"(;|\\)| \\|\\||$)", -1).length);
+    }
+
     /** A locked phone is not an uninstall (upstream 7fa8093). */
     @Test
     public void theGuardTellsALockedPhoneFromAnUninstall() throws Exception {

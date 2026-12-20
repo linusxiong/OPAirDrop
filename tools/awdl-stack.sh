@@ -2391,6 +2391,72 @@ sta_freq() {
     echo "$mhz"
 }
 
+# ---------------------------------------------------------------------------
+# The country the tap carries
+#
+# wlan_hdd_wondertap_init sets the whole driver's country to the one wonder hands it
+# (hdd_reg_set_country, at the tap's start and again at its stop), and wonder's is what
+# `wonder-ven feed` cached -- which, without a country argument, is wonder-ven's built-in CN.
+# Every report shows it: `Country: CN`, `set regulatory cc:CN curr_cc:CN` at every tap init.
+# So each AirDrop start and stop put a phone abroad on China's rules: no 6 GHz channel at all,
+# 5 GHz as China has it, until the framework set its own country again.
+#
+# The tap now gets the country the driver already has (tap_country), so a start or a stop
+# changes nothing. Two exceptions keep the old behaviour (no country; wonder-ven's CN), each
+# said in the log: the driver names no country, or its country disables 5745 MHz -- the tap
+# only starts on 5745, and a link that worked under the forced CN is not taken away here
+# (Japan has no channel 149; whether the passthru vdev obeys the rule is unverified).
+
+# The qca wiphy as `phy#<index>` (iw takes that form), from wlan0; nothing without wlan0.
+sta_phy() {
+    _sp=$(iw dev wlan0 info 2>/dev/null | sed -n 's/^[[:space:]]*wiphy \([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -n 1)
+    [ -n "$_sp" ] || return 1
+    echo "phy#$_sp"
+}
+
+# The country the driver has now: its wiphy's block in `iw reg get`, else the global one;
+# nothing when neither names a country (`00` is the world domain, not a country).
+driver_country() {
+    _dc=$(sta_phy); _dc=${_dc#phy#}
+    iw reg get 2>/dev/null | awk -v phy="${_dc:-none}" '
+        /^global/ { blk = "global"; next }
+        /^phy#/ { p = $1; sub(/^phy#/, "", p); blk = (p == phy) ? "ours" : "other"; next }
+        /^country [A-Z0-9][A-Z0-9]:/ {
+            cc = substr($2, 1, 2)
+            if (blk == "ours") ours = cc; else if (blk == "global") glob = cc
+        }
+        END { c = ours; if (c == "") c = glob; if (c ~ /^[A-Z][A-Z]$/) print c }'
+}
+
+# Every channel of the qca wiphy as `<MHz> ok|noir|disabled`, from `iw phy#N info`.
+phy_channels() {
+    _pc=$(sta_phy) || return 1
+    iw "$_pc" info 2>/dev/null | awk '
+        /^[[:space:]]*\* [0-9.]+ MHz \[[0-9]+\]/ {
+            f = $2 + 0; s = "ok"
+            if ($0 ~ /disabled/) s = "disabled"
+            else if ($0 ~ /no IR|no-IR|passive scan/) s = "noir"
+            print f, s
+        }'
+}
+
+# Sets TAP_CC (the country for `wonder-ven feed`, or empty) and TAP_CC_WHY (why empty).
+tap_country() {
+    TAP_CC=
+    TAP_CC_WHY=
+    _tc=$(driver_country)
+    if [ -z "$_tc" ]; then
+        TAP_CC_WHY="the driver names no country"
+        return 1
+    fi
+    if [ "$(phy_channels | awk '$1 == 5745 { print $2; exit }')" = disabled ]; then
+        TAP_CC_WHY="$_tc disables 5745 MHz, the only channel the tap starts on"
+        return 1
+    fi
+    TAP_CC=$_tc
+    return 0
+}
+
 # One frequency per line in, the link that matters out -- the app's StaBand.pickLink and the
 # daemon's stainfo::pick: one that time-shares with AWDL on 5745 (5 GHz, not 5745), else one
 # on 5745, else the first.
@@ -2783,7 +2849,16 @@ link_up() {
     # The four vendor caches have to be filled while the link is still down:
     # after `up` the setters take the radio path against a tap that failed to
     # initialise, and wondertap0 never leaves DOWN.
-    if ! "$BASE/wonder-ven" "$AWDL_IF" feed "$freq" "$AWDL_BSSID"; then
+    #
+    # The country is the driver's own (see tap_country): the tap's start and stop set it
+    # driver-wide, so anything else would move the phone's Wi-Fi onto another country's rules.
+    if tap_country; then
+        say "tap_country=$TAP_CC (the driver's own)"
+    else
+        say "tap_country=default ($TAP_CC_WHY; wonder-ven's built-in one, as before)"
+    fi
+    # shellcheck disable=SC2086  # an empty TAP_CC is no argument, and that is the point
+    if ! "$BASE/wonder-ven" "$AWDL_IF" feed "$freq" "$AWDL_BSSID" $TAP_CC; then
         # A vif that was up is down and retuned but may still be holding the
         # radio; a vif that never existed never has this problem. One retry
         # from scratch, because the difference between the two states is not
@@ -2800,7 +2875,8 @@ link_up() {
         iw phy "$phy" interface add "$AWDL_IF" type ibss 2>/dev/null \
             || { LINK_UP_ERR='interface add failed on retry'; say "$LINK_UP_ERR"; return 1; }
         echo 0 > "/proc/sys/net/ipv6/conf/$AWDL_IF/accept_dad" 2>/dev/null
-        "$BASE/wonder-ven" "$AWDL_IF" feed "$freq" "$AWDL_BSSID" || {
+        # shellcheck disable=SC2086
+        "$BASE/wonder-ven" "$AWDL_IF" feed "$freq" "$AWDL_BSSID" $TAP_CC || {
             LINK_UP_ERR='wonder-ven feed failed'
             say 'wonder-ven feed failed; wondertap0 will not come up'
             return 1
