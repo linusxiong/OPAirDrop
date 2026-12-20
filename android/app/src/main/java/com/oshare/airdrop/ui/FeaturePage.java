@@ -1574,11 +1574,11 @@ public final class FeaturePage {
                 "Change the Wi-Fi country code to %s?", "Wi-Fi 国コードを %s に変更しますか？",
                 "Wi-Fi 국가 코드를 %s(으)로 바꿀까요?", code), 17.5f, true, GlassDialog.titleColor(S)));
         TextView body = chrome.text(L10n.tr(
-                "这会改变本机所有 Wi-Fi 可用的信道和发射功率，不只是隔空投送。是否符合所在地的无线电规定，由你自己负责。随时选「跟随系统」即可撤销。",
-                "這會改變本機所有 Wi-Fi 可用的頻道和發射功率，不只是 AirDrop。是否符合所在地的無線電規定，由你自行負責。隨時選「跟隨系統」即可撤銷。",
-                "This changes the channels and transmit power allowed for all Wi-Fi on this phone, not only AirDrop. You are responsible for following your local radio rules. Choose \u201cFollow system\u201d at any time to undo it.",
-                "AirDrop だけでなく、この端末のすべての Wi-Fi で使えるチャンネルと送信出力が変わります。現地の電波法規に従う責任はご自身にあります。「システムに従う」を選べばいつでも元に戻せます。",
-                "AirDrop뿐 아니라 이 기기의 모든 Wi-Fi에서 쓸 수 있는 채널과 송신 출력이 바뀝니다. 현지 전파 규정을 지킬 책임은 사용자에게 있습니다. 언제든 '시스템 따름'을 선택하면 되돌릴 수 있습니다."),
+                "这会改变本机所有 Wi-Fi 可用的信道和发射功率，不只是隔空投送；设置或试一个国家码时 Wi-Fi 可能会短暂断开。是否符合所在地的无线电规定，由你自己负责。随时选「跟随系统」即可撤销。",
+                "這會改變本機所有 Wi-Fi 可用的頻道和發射功率，不只是 AirDrop；設定或試一個國家碼時 Wi-Fi 可能會短暫斷開。是否符合所在地的無線電規定，由你自行負責。隨時選「跟隨系統」即可撤銷。",
+                "This changes the channels and transmit power allowed for all Wi-Fi on this phone, not only AirDrop, and setting or trying a code can briefly interrupt Wi-Fi. You are responsible for following your local radio rules. Choose \u201cFollow system\u201d at any time to undo it.",
+                "AirDrop だけでなく、この端末のすべての Wi-Fi で使えるチャンネルと送信出力が変わります。国コードを設定したり試したりすると、Wi-Fi が一時的に切断されることがあります。現地の電波法規に従う責任はご自身にあります。「システムに従う」を選べばいつでも元に戻せます。",
+                "AirDrop뿐 아니라 이 기기의 모든 Wi-Fi에서 쓸 수 있는 채널과 송신 출력이 바뀝니다. 국가 코드를 설정하거나 시험해 보는 동안 Wi-Fi가 잠시 끊길 수 있습니다. 현지 전파 규정을 지킬 책임은 사용자에게 있습니다. 언제든 '시스템 따름'을 선택하면 되돌릴 수 있습니다."),
                 13.5f, false, GlassDialog.subColor(S));
         body.setLineSpacing(chrome.dp(3), 1f);
         content.addView(body, chrome.margins(12, 0));
