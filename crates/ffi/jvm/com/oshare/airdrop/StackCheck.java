@@ -424,6 +424,26 @@ public final class StackCheck {
                 refused.subtitle());
         check("a refusal's notice blames the mismatch", refused.notice().contains("不匹配"), refused.notice());
 
+        // Report A: wonder_probe's own cause (no rate control algorithm), which no retry fixes.
+        StackState.State rateControl = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=16 stage=driver-swap detail=the driver swap failed at rc=16;"
+                        + " kernel: wonder_probe: mac80211 has no rate control algorithm for it"
+                        + " (Failed to select rate control algorithm, Ret: -2)",
+                "a1b2c3d4");
+        check("the probe's cause is the refusal", rateControl.kernelRefusal().startsWith(
+                "wonder_probe: mac80211 has no rate control algorithm"), rateControl.kernelRefusal());
+        check("the probe's cause is in the sentence",
+                rateControl.subtitle().contains("Failed to select rate control algorithm"), rateControl.subtitle());
+        check("rc=16 with a cause does not guess memory", !rateControl.subtitle().contains("-12")
+                && !rateControl.subtitle().contains("内存"), rateControl.subtitle());
+        // A cause that may pass (memory) is said, but is not a refusal.
+        StackState.State memory = StackState.parse(
+                "stack failed boot=a1b2c3d4 rc=16 stage=driver-swap detail=the driver swap failed at rc=16;"
+                        + " wonder_probe: out of memory (Ret: -12)",
+                "a1b2c3d4");
+        check("a memory cause is no refusal", memory.kernelRefusal().isEmpty(), memory.kernelRefusal());
+        check("rc=16 without a cause keeps the guess", memory.subtitle().contains("-12"), memory.subtitle());
+
         StackState.State abi = StackState.parse(
                 "stack failed boot=a1b2c3d4 rc=21 stage=preflight detail=driver interface mismatch:"
                         + " op15-kmi6a17: qca_cld3_peach_v2.op15-kmi6a17.ko first_missing=cnss_get_wlan_tsf_gpio;"

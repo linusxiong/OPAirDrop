@@ -969,6 +969,58 @@ public class AwdlStackScriptTest {
         assertTrue(bodies.get("restore_drivers").contains("[ \"$_rd_rc\" = 0 ] || return \"$_rd_rc\""));
     }
 
+    // ------------------------------------------------------------------ why wonder registered no wiphy
+
+    /** Report A's probe, the same on all six tries over two boots. */
+    private static final String DMESG_PROBE_RATE_CONTROL =
+            "[   26.100000][T1] wonder wonder: wonder_probe(): probe\n"
+            + "[   26.110000][T1] [wonder][mac80211] Set MAC addrs from wlan0: xx\n"
+            + "[   26.120000][T1] ieee80211 wonder: Failed to select rate control algorithm\n"
+            + "[   26.130000][T1] ieee80211 wonder: Failed to initialize rate control algorithm\n"
+            + "[   26.140000][T1] [wonder][mac80211] Wonder Virtual Soft-MAC Driver loaded failed.\n"
+            + "[   26.150000][T1] [wonder][mac80211] Failed to register mac80211 hardware. Ret: -2\n";
+    private static final String DMESG_PROBE_NOMEM =
+            "[   40.100000][T1] wonder wonder: wonder_probe(): probe\n"
+            + "[   40.120000][T1] [wonder][mac80211] Failed to register mac80211 hardware. Ret: -12\n";
+
+    @Test
+    public void aProbeThatCannotWorkSaysWhyAndIsNotRetried() throws Exception {
+        String ask = "wonder_probe_reason 20.0; echo \"fatal=$WONDER_PROBE_FATAL why=$WONDER_PROBE_WHY\"; "
+                + "module_refusal() { :; }; echo \"detail=$(swap_failure_detail 16 20.0)\"";
+        File bin = dir(root, "bin");
+        write(new File(bin, "dmesg"), "#!/bin/sh\ncat '" + root + "/dmesg'\n", true);
+        write(new File(root, "dmesg"), DMESG_PROBE_RATE_CONTROL, false);
+        String out = sh(ask);
+        assertTrue(out, out.contains("fatal=1 why=wonder_probe: mac80211 has no rate control algorithm for it"
+                + " (Failed to select rate control algorithm, Ret: -2)"));
+        assertTrue(out, out.contains("detail=the driver swap failed at rc=16; kernel: wonder_probe: mac80211 has no"
+                + " rate control algorithm for it (Failed to select rate control algorithm, Ret: -2)"));
+        // Memory may pass on a retry: said, but not as the kernel's refusal.
+        write(new File(root, "dmesg"), DMESG_PROBE_NOMEM, false);
+        out = sh(ask);
+        assertTrue(out, out.contains("fatal=0 why=wonder_probe: out of memory (Ret: -12)"));
+        assertTrue(out, out.contains("detail=the driver swap failed at rc=16; wonder_probe: out of memory (Ret: -12)"));
+        assertFalse(out, out.contains("kernel:"));
+        // Only lines after the probe's stamp count: an earlier probe's cause is not this one's.
+        write(new File(root, "dmesg"), DMESG_PROBE_RATE_CONTROL + DMESG_PROBE_NOMEM, false);
+        out = sh(ask.replace("20.0", "30.0"));
+        assertTrue(out, out.contains("fatal=0 why=wonder_probe: out of memory (Ret: -12)"));
+        // Nothing in the log: nothing claimed, the receipt as before.
+        write(new File(root, "dmesg"), "[    1.0][T1] wlan: other\n", false);
+        out = sh(ask);
+        assertTrue(out, out.contains("fatal=0 why=\n") && out.endsWith("detail=the driver swap failed at rc=16"));
+        // The loop: a cause no retry fixes ends it before the sleep, and every retry line names the cause.
+        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
+        int loop = script.indexOf("        wonder_probe_reason \"$_wp_t0\"\n        if [ \"$WONDER_PROBE_FATAL\" = 1 ]; then\n"
+                + "            say \"WONDER_PROBE_FAILED $WONDER_PROBE_WHY; no retry can fix this, not retrying\"\n"
+                + "            return 16");
+        assertTrue(loop > 0);
+        assertTrue(script.indexOf("defrag_memory\n        sleep \"$delay\"", loop) > loop);
+        assertTrue(script.contains("say \"wonder registered no wiphy (${WONDER_PROBE_WHY:-no reason in the kernel log};"
+                + " mem=$(mem_avail_kb)k max_order=$(mem_max_order)); retry $n in ${delay}s\""));
+        assertTrue(script.contains("boot_receipt \"$rc\" driver-swap \"$(swap_failure_detail \"$rc\" \"$_dm_t0\")\""));
+    }
+
     // ------------------------------------------------------------------ wakes that keep failing
 
     /** The first attempt of report B: the start refused with EBUSY, then EALREADY. */

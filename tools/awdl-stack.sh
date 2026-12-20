@@ -2242,25 +2242,81 @@ load_stack() {
     # buddy order -- that is the number that separates the two causes: a leaking
     # HAL shows up as plenty of order-10 blocks with the insmod still failing,
     # fragmentation shows up as order 6+ empty with MemAvailable in the GB.
+    #
+    # The memory and the HAL are not the only causes, and the kernel says which one it was:
+    # report A (a 15T on 16.0.5.701) failed all six probes, over two boots, with
+    # `Failed to select rate control algorithm` and `Ret: -2` while 3 GB were free -- the
+    # system's mac80211 has no rate control the probe can use, and no retry or defrag changes
+    # that. Each probe's own lines are read (wonder_probe_reason): a cause no retry can fix
+    # ends the loop at once, and every retry line and the receipt say what the cause was.
     defrag_memory
     stop_hal || say 'HAL would not stop; wonder.ko may fail to register'
     n=0
     delay=3
+    WONDER_PROBE_WHY=
+    WONDER_PROBE_FATAL=0
     while :; do
+        _wp_t0=$(dmesg_now)
         insmod_safe "$BASE/$KO_WONDER" physical_name=wondertap0 virtual_name=wonder0 || return 15
         find_wonder_phy >/dev/null && break
         rmmod wonder 2>/dev/null
         n=$((n + 1))
-        if [ "$n" -ge 6 ]; then
-            say 'wonder.ko loaded but registered no wiphy; see dmesg for wonder_probe'
+        wonder_probe_reason "$_wp_t0"
+        if [ "$WONDER_PROBE_FATAL" = 1 ]; then
+            say "WONDER_PROBE_FAILED $WONDER_PROBE_WHY; no retry can fix this, not retrying"
             return 16
         fi
-        say "wonder registered no wiphy (mem=$(mem_avail_kb)k max_order=$(mem_max_order)); retry $n in ${delay}s"
+        if [ "$n" -ge 6 ]; then
+            say "wonder.ko loaded but registered no wiphy (${WONDER_PROBE_WHY:-no reason in the kernel log}); see dmesg for wonder_probe"
+            return 16
+        fi
+        say "wonder registered no wiphy (${WONDER_PROBE_WHY:-no reason in the kernel log}; mem=$(mem_avail_kb)k max_order=$(mem_max_order)); retry $n in ${delay}s"
         defrag_memory
         sleep "$delay"
         delay=$((delay + 2))
     done
     say 'DRIVER_SWAP_DONE'
+}
+
+# Why wonder_probe registered no wiphy, from the kernel's lines after stamp $1. Sets
+# WONDER_PROBE_WHY (a phrase, or empty when the log names nothing) and WONDER_PROBE_FATAL (1
+# when no retry can fix it). The lines are wonder's own (`[wonder][mac80211] ... Ret: <n>`)
+# and mac80211's about the wonder wiphy (`ieee80211 wonder: ...`).
+wonder_probe_reason() {
+    WONDER_PROBE_WHY=
+    WONDER_PROBE_FATAL=0
+    _wp_l=$(kernel_lines_since "${1:-}" 'wonder' 40)
+    _wp_ret=$(printf '%s\n' "$_wp_l" | sed -n 's/.*register mac80211 hardware\. Ret: \(-*[0-9][0-9]*\).*/\1/p' | tail -n 1)
+    case "$_wp_l" in
+        *'Failed to select rate control algorithm'*|*'Failed to initialize rate control algorithm'*)
+            WONDER_PROBE_WHY="wonder_probe: mac80211 has no rate control algorithm for it (Failed to select rate control algorithm${_wp_ret:+, Ret: $_wp_ret})"
+            WONDER_PROBE_FATAL=1
+            return 0 ;;
+    esac
+    case "$_wp_ret" in
+        -12) WONDER_PROBE_WHY='wonder_probe: out of memory (Ret: -12)' ;;
+        -16) WONDER_PROBE_WHY='wonder_probe: device busy (Ret: -16)' ;;
+        '') ;;
+        *) WONDER_PROBE_WHY="wonder_probe: mac80211 registration failed (Ret: $_wp_ret)" ;;
+    esac
+    return 0
+}
+
+# The receipt's detail for a failed driver swap at rc $1: the kernel's refusal of one of our
+# modules (module_refusal after stamp $2), or a wonder_probe cause no retry can fix, as
+# `; kernel: <phrase>` -- the app reads that as "this system cannot take this driver" and the
+# crash report groups by it -- else a probe cause that may pass, as `; <phrase>`.
+swap_failure_detail() {
+    _sf_why=$(module_refusal "${2:-}")
+    _sf_probe=
+    if [ -z "$_sf_why" ] && [ "$1" = 16 ] && [ -n "${WONDER_PROBE_WHY:-}" ]; then
+        if [ "${WONDER_PROBE_FATAL:-0}" = 1 ]; then
+            _sf_why=$WONDER_PROBE_WHY
+        else
+            _sf_probe="; $WONDER_PROBE_WHY"
+        fi
+    fi
+    printf 'the driver swap failed at rc=%s%s%s' "$1" "$_sf_probe" "${_sf_why:+; kernel: $_sf_why}"
 }
 
 find_wonder_phy() {
@@ -4174,7 +4230,7 @@ cmd_boot() {
         wifi_stack_set "$wifi_before"
         freezer_restore || true
         stop_guard || true
-        boot_receipt "$rc" driver-swap "the driver swap failed at rc=$rc${_why:+; kernel: $_why}"
+        boot_receipt "$rc" driver-swap "$(swap_failure_detail "$rc" "$_dm_t0")"
         return "$rc"
     fi
 

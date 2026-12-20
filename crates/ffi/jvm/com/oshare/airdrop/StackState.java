@@ -1162,6 +1162,16 @@ public final class StackState {
                             "（rc=15：insmod wonder.ko に失敗）",
                             "(rc=15: insmod wonder.ko 실패)");
                 case 16:
+                    if (!kernelRefusal().isEmpty()) {
+                        // The script read the probe's own cause (e.g. no rate control algorithm):
+                        // the guess below would contradict it.
+                        return L10n.tr(
+                                "（rc=16：wonder.ko 装上了但没注册出 wiphy）",
+                                "（rc=16：wonder.ko 已載入但未註冊 wiphy）",
+                                " (rc=16: wonder.ko loaded but registered no wiphy)",
+                                "（rc=16：wonder.ko は読み込み済みですが wiphy 未登録）",
+                                "(rc=16: wonder.ko가 로드되었으나 wiphy가 등록되지 않음)");
+                    }
                     return L10n.tr(
                             "（rc=16：wonder.ko 装上了但没注册出 wiphy，多半是 -12：HAL 没停干净或内存不够）",
                             "（rc=16：wonder.ko 已載入但未註冊 wiphy，多半是 -12：HAL 未完全停止或記憶體不足）",

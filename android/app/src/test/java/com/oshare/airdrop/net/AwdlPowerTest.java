@@ -26,6 +26,11 @@ public class AwdlPowerTest {
         org.junit.Assert.assertFalse(AwdlPower.Policy.failedForGood("driver-swap", 16, ""));
         org.junit.Assert.assertFalse(AwdlPower.Policy.failedForGood("driver-swap", 12, ""));
         org.junit.Assert.assertFalse(AwdlPower.Policy.failedForGood("wifi", 4, ""));
+        // Report A: no rate control algorithm for wonder. The script says it as the kernel's
+        // refusal, so the autoload does not try again (and blink Wi-Fi) every 10 minutes.
+        org.junit.Assert.assertTrue(AwdlPower.Policy.failedForGood("driver-swap", 16,
+                "wonder_probe: mac80211 has no rate control algorithm for it"
+                        + " (Failed to select rate control algorithm, Ret: -2)"));
     }
 
     @Test
