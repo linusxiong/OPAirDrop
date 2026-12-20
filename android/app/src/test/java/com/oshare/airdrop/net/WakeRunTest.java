@@ -178,6 +178,34 @@ public class WakeRunTest {
         assertEquals(WakeRun.Verdict.COUNTED, fail(run, EBUSY, LINK_FAILED, 3_600_001L));
     }
 
+    /**
+     * The on-demand wake (device phase 3): a failure counted, the retry 30 s later finds nothing
+     * that wants AirDrop -- the BLE window closed -- and does nothing. The log says that is what
+     * will happen, and when it did; the run is not left half-counted for ever: the count stands
+     * (nothing came up between) until the link is next up, and from there a failure is a first.
+     */
+    @Test
+    public void aRetryThatFindsNothingWantedKeepsTheCountOnlyUntilTheLinkIsUp() {
+        WakeRun run = new WakeRun();
+        assertEquals(WakeRun.Verdict.COUNTED, fail(run, EALREADY, LINK_FAILED, 0L));
+        assertEquals(WakeRun.Next.RETRY, run.next());
+        assertEquals("wake failure #1; in 30s an automatic wake is tried again only if AirDrop is still wanted then;"
+                + " the count clears once the link is up", AwdlPower.Policy.retryLine(run.failures, run.backoffMs()));
+        // The retry is due, nothing wants AirDrop: no wake, and it says so.
+        assertEquals("wake retry due, but nothing wants AirDrop now: no wake; 1 failure stays counted until the link"
+                + " is next up or a person asks", AwdlPower.Policy.retryDueLine(1));
+        assertTrue(AwdlPower.Policy.retryDueLine(2).contains("; 2 failures stay counted"));
+        assertTrue(run.wakeAllowed(30_000L));
+        assertEquals(1, run.failures);
+        // Hours later the link is up (a wake that worked, the tunnel found up, a sleep from an up link).
+        assertTrue(run.clear());
+        assertFalse(run.clear());
+        // The next failure the same way starts a run of its own: no restart off a morning's failure.
+        assertEquals(WakeRun.Verdict.COUNTED, fail(run, EALREADY, LINK_FAILED, 3_600_000L));
+        assertEquals(1, run.failures);
+        assertEquals(3_600_000L + 30_000L, run.retryAt);
+    }
+
     @Test
     public void theSlipBeforeTheRestartIsKeptOnce() {
         WakeRun run = new WakeRun();

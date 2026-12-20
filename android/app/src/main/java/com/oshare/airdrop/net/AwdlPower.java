@@ -1160,8 +1160,7 @@ public final class AwdlPower {
             }
             return;
         }
-        Log.i(TAG, "power| wake failure #" + failures + "; next automatic try in "
-                + (backoff / 1000L) + "s");
+        Log.i(TAG, "power| " + Policy.retryLine(failures, backoff));
         postWakeRetry(app, backoff + 100L);
     }
 
@@ -1174,10 +1173,17 @@ public final class AwdlPower {
             }
             Runnable[] holder = new Runnable[1];
             Runnable retry = () -> {
+                int counted;
                 synchronized (STATE_LOCK) {
                     if (pendingWakeRetry == holder[0]) {
                         pendingWakeRetry = null;
                     }
+                    counted = RUN.failures;
+                }
+                if (counted > 0 && !needAwake(app)) {
+                    // On-demand wake: the BLE window that asked has usually closed by now. Said, so
+                    // that "next automatic try in 30s" is not followed by a silence.
+                    Log.i(TAG, "power| " + Policy.retryDueLine(counted));
                 }
                 evaluate(app);
             };
@@ -1539,6 +1545,25 @@ public final class AwdlPower {
                     : title + ": the Wi-Fi connection's links conflict with AirDrop's channel";
         }
 
+        /**
+         * The log line after a counted failure that waits its backoff. What follows is said as it
+         * is: the retry evaluates again, and wakes only if AirDrop is still wanted then -- with the
+         * on-demand wake the BLE window that asked has usually closed -- and the count stays until
+         * the link is next up (any route: a wake, the tunnel found up, a sleep from an up link) or
+         * a person asks (receive on, the send page, an install).
+         */
+        static String retryLine(int failures, long backoffMs) {
+            return "wake failure #" + failures + "; in " + (backoffMs / 1000L) + "s an automatic wake is tried again"
+                    + " only if AirDrop is still wanted then; the count clears once the link is up";
+        }
+
+        /** The retry came due and nothing wants AirDrop now: no wake, and the count kept. */
+        static String retryDueLine(int failures) {
+            return "wake retry due, but nothing wants AirDrop now: no wake; " + failures
+                    + (failures == 1 ? " failure stays" : " failures stay")
+                    + " counted until the link is next up or a person asks";
+        }
+
         /** One line for the restart's result: the log, and the report when wake is paused anyway. */
         static String restartOutcome(int code, boolean linkUp, java.util.List<String> lines) {
             if (code == 0 && linkUp) {
@@ -1859,12 +1884,20 @@ public final class AwdlPower {
             }
             return;
         }
+        boolean upAlready;
         synchronized (STATE_LOCK) {
-            if (state == State.AWAKE && StackKeeper.link()) {
+            upAlready = state == State.AWAKE && StackKeeper.link();
+            if (upAlready) {
                 HOLD.awakeIfUnknown(SystemClock.elapsedRealtime());
-                return;
+            } else {
+                state = State.WAKING;
             }
-            state = State.WAKING;
+        }
+        if (upAlready) {
+            // The link is up (its tunnel is there): a run of failed wakes before it is over, by
+            // this route too -- the one where nothing needed waking.
+            clearWakeBackoff("link found up");
+            return;
         }
         DriverSetup.Result result = null;
         boolean completed = false;
