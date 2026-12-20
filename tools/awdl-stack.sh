@@ -1887,6 +1887,31 @@ retry_driver_stop() {
     return 1
 }
 
+# A start the driver could not clean up after (kernel/packs/fixes/0010): `up` failed, and the
+# init's own unwind failed too (the aux monitor or the bridge would not stop). The driver then
+# keeps that start's context, adapter and monitor exactly as it keeps a stop that failed: its
+# retained count is non-zero (`opairshare_teardown_state` says reason=init_cleanup), every init,
+# open and delete is refused, and its retry finishes the cleanup instead of running a stop. So
+# it is handled as one: the driver's retry once, and if that does not finish it the boot is
+# marked, nothing is deleted or unloaded, and the caller answers DRIVER_STOP_RC. Not a wake
+# failure, and nothing a restart of the stack could fix -- the unload would wait on what the
+# driver holds. $1 = /proc/uptime in centiseconds when the attempt began (for the kernel lines).
+# 0: retained, and the boot is marked; 1: not retained (or the retry finished it).
+start_failure_retained() {
+    _sf_r=$(qca_param "$STOP_RETAINED_PARAM")
+    case "$_sf_r" in ''|0|N|n) return 1 ;; esac
+    DRIVER_STOP_WHY="$STOP_RETAINED_PARAM=$_sf_r, $(qca_param opairshare_teardown_state | head -n 1 | cut -c1-120)"
+    DRIVER_STOP_LINES=$(kernel_lines_since "$(attempt_stamp "${1:-0}")" \
+        'OPAIRSHAREINIT:|OPAIRSHARETEARDOWN:|OPAIRSHARERXSESSION:|OPAIRSHAREAUXSTOPFAIL' 200 | tail -n 6)
+    say "START_RETAINED the driver kept a failed start ($DRIVER_STOP_WHY)"
+    if driver_can_retry && retry_driver_stop "$STOP_RETRY_TRIES_AUTO"; then
+        say "DRIVER_STOP_RECOVERED the failed start's cleanup was finished by the driver's retry"
+        return 1
+    fi
+    mark_stop_failed "a failed start could not clean up: $DRIVER_STOP_WHY"
+    return 0
+}
+
 # A person's stop after a failed one, on a driver that can finish it: try, and if it finishes,
 # the boot is no longer marked. Old drivers keep the marker until the restart.
 recover_failed_stop() {
@@ -3237,12 +3262,19 @@ link_up() {
     LINK_UP_ERR=
     max_tries=${LINK_UP_MAX_TRIES:-6}
     n=0
+    _lu_u0=$(uptime_cs)
     while :; do
         err=$(ip link set "$AWDL_IF" up 2>&1)
         rc=$?
         [ "$rc" = 0 ] && break
         LINK_UP_ERR=$err
         n=$((n + 1))
+        # The init failed and could not clean up after itself: from here every `up` is refused,
+        # and the driver holds what a stop would have to free (start_failure_retained).
+        if start_failure_retained "$_lu_u0"; then
+            LINK_UP_ERR='the driver kept a failed start; restart needed'
+            return "$DRIVER_STOP_RC"
+        fi
         # canoe: after a few failed tap inits ColorOS sets
         # sys.oplus.wifi.driver.reload=1 and init runs /odm/bin/wlan_ko_insmod.sh,
         # which rmmods ours and insmods the factory qca under us. A later `up`
@@ -3517,8 +3549,10 @@ cmd_start() {
         # on is recoverable and must not touch the drivers.
         say 'stack already swapped this boot'
         freezer_off || true
-        link_up || true
+        link_up
+        _st_lk=$?
         cmd_status
+        [ "$_st_lk" = "$DRIVER_STOP_RC" ] && return "$DRIVER_STOP_RC"
         return 0
     fi
 
@@ -3568,9 +3602,12 @@ cmd_start() {
     # order was kept as it is because that is the one measured: four cold `boot`
     # runs in a row ended `stack up`, and the `HAL_FIRST` comparison never got
     # past `insmod wonder` (see the -12 note on `load_stack`).
-    link_up || say 'link did not come up; the app will report no-vif'
+    link_up
+    _st_lk=$?
+    [ "$_st_lk" = 0 ] || say 'link did not come up; the app will report no-vif'
 
-    # From here the drivers are valid; a failure below is not a driver problem.
+    # From here the drivers are valid; a failure below is not a driver problem. (After a start
+    # the driver kept, they are loaded and stay: Wi-Fi comes back on them; DRIVER_STOP_RC below.)
     resume_hal || true
 
     # Wi-Fi comes back only if asked for. `choose_radio` runs after `link_up`
@@ -3578,6 +3615,8 @@ cmd_start() {
     # but it no longer decides the frequency -- see `pick_freq`.
     choose_radio "$wifi_before"
     cmd_status
+    [ "$_st_lk" = "$DRIVER_STOP_RC" ] && return "$DRIVER_STOP_RC"
+    return 0
 }
 
 cmd_stop() {
@@ -4631,9 +4670,20 @@ cmd_boot() {
 
     # Link first, HAL second; see the note in `cmd_start` for why the order is
     # not what fixes this and the retry inside `link_up` is.
-    link_up || say 'link did not come up; the receipt will say iface=absent'
+    link_up
+    _bt_lk=$?
+    [ "$_bt_lk" = 0 ] || say 'link did not come up; the receipt will say iface=absent'
     resume_hal || true
     choose_radio "$wifi_before"
+    if [ "$_bt_lk" = "$DRIVER_STOP_RC" ]; then
+        # The driver kept a failed start (start_failure_retained): the boot is marked as after a
+        # failed stop. The drivers stay loaded and Wi-Fi is back on them; no daemon, no install
+        # record (the link never came up). The load itself did not crash: the guard holds as
+        # after any load that stayed up.
+        unattended_load && crash_guard_hold
+        boot_stop_failed
+        return "$DRIVER_STOP_RC"
+    fi
     # 冷启动刚重建了全新 wonder0（新 ifindex / 新 MAC），启动前强制清掉任何残留僵尸 awdld。
     stop_daemon || true
     start_daemon "$BOOT_NAME" || say 'the daemon did not start; the receipt says what it said'
@@ -5108,9 +5158,19 @@ attempt_stamp() {
 # What a failed wake says to the app: link_up's error ($2), and the stage the fixed driver
 # names in its last `OPAIRSHAREINIT: ... stage=<x> rc=<n>` line of the attempt that began at
 # /proc/uptime $1, when there is one -- the app's "same way twice" then tells stages apart.
+#
+# One case is named on its own: `OPAIRSHARERXSESSION: start refused ... (quarantined)` (fixes/0005)
+# -- the RX filter of an earlier session whose vdev the firmware never confirmed deleted. Only a
+# reload of the driver forgets it, so it is the one failure the stack's restart is for, and two
+# wakes refused by it look the same to the app.
 wake_failure_reason() {
-    _wr_st=$(kernel_lines_since "$(attempt_stamp "${1:-0}")" 'OPAIRSHAREINIT:' 200 \
+    _wr_l=$(kernel_lines_since "$(attempt_stamp "${1:-0}")" 'OPAIRSHAREINIT:|OPAIRSHARERXSESSION: start refused' 200)
+    _wr_st=$(printf '%s\n' "$_wr_l" \
         | sed -n 's/.*OPAIRSHAREINIT:.*stage=\([^ ]*\) rc=\(-\{0,1\}[0-9][0-9]*\).*/stage=\1 rc=\2/p' | tail -n 1)
+    case "$_wr_l" in
+        *'OPAIRSHARERXSESSION: start refused'*quarantin*)
+            _wr_st="${_wr_st:+$_wr_st; }rx filter quarantined (an earlier session's vdev not confirmed deleted)" ;;
+    esac
     printf '%s%s' "${2:-unknown}" "${_wr_st:+; $_wr_st}"
 }
 
@@ -5127,9 +5187,16 @@ cmd_wake_iface() {
     rm -f "$STATE/stack-sleeping"
     FAST_WAKE=1
     LINK_UP_MAX_TRIES=2
-    if ! link_up; then
+    link_up
+    _wk_rc=$?
+    if [ "$_wk_rc" != 0 ]; then
         FAST_WAKE=
         LINK_UP_MAX_TRIES=
+        if [ "$_wk_rc" = "$DRIVER_STOP_RC" ]; then
+            # Marked like a failed stop (start_failure_retained): not a wake failure.
+            say "WAKE_IFACE_REFUSED $LINK_UP_ERR"
+            return "$DRIVER_STOP_RC"
+        fi
         _wk_why=$(wake_failure_reason "$_wk_u0" "$LINK_UP_ERR")
         say "WAKE_IFACE_FAILED link_up ($_wk_why)"
         note_wake_failure "$_wk_u0" wake-iface "$_wk_why"
@@ -5210,9 +5277,17 @@ cmd_wake() {
     rm -f "$STATE/stack-sleeping"
     FAST_WAKE=1
     LINK_UP_MAX_TRIES=2
-    if ! link_up; then
+    link_up
+    _wk_rc=$?
+    if [ "$_wk_rc" != 0 ]; then
         FAST_WAKE=
         LINK_UP_MAX_TRIES=
+        if [ "$_wk_rc" = "$DRIVER_STOP_RC" ]; then
+            # Marked like a failed stop (start_failure_retained): not a wake failure, and no
+            # rebind -- the unload would wait on what the driver holds.
+            say "WAKE_REFUSED $LINK_UP_ERR"
+            return "$DRIVER_STOP_RC"
+        fi
         case "$LINK_UP_ERR" in
             *'Operation not supported'*|*'Invalid argument'*)
                 say "WAKE_REBIND link_up refused ($LINK_UP_ERR); delegating to cmd_boot"

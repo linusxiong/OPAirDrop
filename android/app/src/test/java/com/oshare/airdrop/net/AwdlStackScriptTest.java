@@ -1615,6 +1615,147 @@ public class AwdlStackScriptTest {
         assertFalse(slip.exists());
     }
 
+    /**
+     * A phone whose first `ip link set wonder0 up` fails with {@code upError} and, like a fixed
+     * driver whose start could not clean up after itself (kernel/packs/fixes/0010), leaves the
+     * driver retained: its count reads 1, its state says init_cleanup, the kernel says so, and
+     * every later `up` is refused (EBUSY) while it stays retained. Each `up` is logged in net.
+     */
+    private String failedStartPhone(String upError) throws Exception {
+        String env = liveLink(false, "", 0, 0);
+        File net = new File(root, "net");
+        File params = new File(root, "sysmodule/qca_cld3_peach_v2/parameters");
+        retryableDriver("0");
+        write(new File(params, "opairshare_teardown_state"), "state=ok reason=none failures=0 last_rc=0 pending=0\n", false);
+        write(new File(root, "dmesg"), DMESG_BEFORE, false);
+        String p = "'" + params + "/";
+        String dm = "'" + root + "/dmesg'";
+        write(new File(root, "bin/ip"), "#!/bin/sh\necho \"ip $*\" >> '" + fake + "/net'\n"
+                + "case \"$*\" in\n"
+                + "  'link set wonder0 up')\n"
+                + "    if [ \"$(cat " + p + "opairshare_wondertap_retained')\" != 0 ]; then\n"
+                + "      echo '[  200.900000][T5] OPAIRSHAREINIT: refused stage=retained rc=-16' >> " + dm + "\n"
+                + "      echo 'RTNETLINK answers: Device or resource busy' >&2; exit 2; fi\n"
+                + "    if [ ! -f '" + root + "/started-once' ]; then touch '" + root + "/started-once'\n"
+                + "      echo '[  200.500000][T5] OPAIRSHAREINIT: failed stage=rx_auto rc=-110; cleanup failed -16, adapter retained' >> " + dm + "\n"
+                + "      echo '[  200.510000][T5] OPAIRSHARETEARDOWN: state=retained rc=-16 pending=0 (a failed start could not clean up)' >> " + dm + "\n"
+                + "      echo 1 > " + p + "opairshare_wondertap_retained'\n"
+                + "      echo 'state=retained reason=init_cleanup failures=1 last_rc=-16 pending=0' > " + p + "opairshare_teardown_state'\n"
+                + "      echo '" + upError + "' >&2; exit 2; fi\n"
+                + "    echo 1 > '" + net + "/wonder0/carrier' ;;\n"
+                + "esac\nexit 0\n", true);
+        write(new File(base, "wonder-ven"), "#!/bin/sh\nexit 0\n", true);
+        return env + "find_wonder_phy() { echo wonder; }; our_qca_loaded() { return 0; }; tap_country() { return 1; };"
+                + " FAST_WAKE=1; LINK_UP_MAX_TRIES=2; ";
+    }
+
+    private int ups() throws IOException {
+        return netLog().split("ip link set wonder0 up", -1).length - 1;
+    }
+
+    /**
+     * A start the driver kept (fixes/0010) is a failed stop, not a failed wake: the driver's retry
+     * once; still kept, the boot is marked, nothing is deleted or unloaded, no second `up`, rc 26,
+     * and the slip carries the start's kernel lines.
+     */
+    @Test
+    public void aStartTheDriverKeptIsHandledAsAFailedStop() throws Exception {
+        String env = failedStartPhone("RTNETLINK answers: Connection timed out");
+        String out = sh(env + retryWrite(false) + "link_up; echo \"rc=$? err=$LINK_UP_ERR\"");
+        assertTrue(out, out.endsWith("rc=26 err=the driver kept a failed start; restart needed"));
+        assertTrue(out, out.contains("START_RETAINED the driver kept a failed start (opairshare_wondertap_retained=1,"
+                + " state=retained reason=init_cleanup"));
+        assertEquals(1, out.split("STOP_RETRY try=", -1).length - 1);
+        assertEquals(1, ups());
+        String calls = netLog();
+        assertFalse(calls, calls.contains(" del") || calls.contains("rmmod") || calls.contains("insmod"));
+        assertTrue(read(new File(base, "state/driver-stop-why")).startsWith("a failed start could not clean up: "
+                + "opairshare_wondertap_retained=1"));
+        assertTrue(out, out.contains("DRIVER_STOP_FAILED a failed start could not clean up"));
+        String slip = slip();
+        assertTrue(slip, slip.contains("cleanup failed -16, adapter retained")
+                && slip.contains("OPAIRSHARETEARDOWN: state=retained rc=-16"));
+        // From now on every entry refuses at once: the marker names this boot.
+        out = sh(env + "link_up; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26") && out.contains("DRIVER_STOP_FAILED_EARLIER bringing the link up refused"));
+        assertEquals(1, ups());
+    }
+
+    /** The driver's retry finishes the failed start's cleanup: no mark, and the next `up` builds the link. */
+    @Test
+    public void aStartTheDriversRetryFinishesGoesOn() throws Exception {
+        String env = failedStartPhone("RTNETLINK answers: Connection timed out");
+        String out = sh(env + retryWrite(true) + "link_up; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        assertTrue(out, out.contains("DRIVER_STOP_RECOVERED the failed start's cleanup was finished by the driver's retry"));
+        assertTrue(out, out.contains("WONDER0_UP"));
+        assertEquals(2, ups());
+        assertTrue(netLog(), netLog().contains("ip link set wonder0 up\nretry opairshare_teardown_retry\n"));
+        assertFalse(new File(base, "state/driver-stop-failed").exists());
+    }
+
+    /**
+     * Both wake entries answer 26 for it, say so, keep no wake slip, and do not rebind -- even when
+     * the `up` error is one that would otherwise ask for it.
+     */
+    @Test
+    public void aWakeWhoseStartTheDriverKeptIsNotAWakeFailure() throws Exception {
+        String env = failedStartPhone("RTNETLINK answers: Operation not supported");
+        String wake = "stop_daemon() { :; }; ctl_daemon() { return 1; }; cmd_boot() { echo REBOUND; }; ";
+        String out = sh(env + wake + retryWrite(false) + "cmd_wake wake Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26"));
+        assertTrue(out, out.contains("WAKE_REFUSED the driver kept a failed start; restart needed"));
+        assertFalse(out, out.contains("WAKE_FAILED") || out.contains("WAKE_REBIND") || out.contains("REBOUND"));
+        assertFalse(new File(root, "app/wake-fail-first").exists());
+        tearDown();
+        setUp();
+        env = failedStartPhone("RTNETLINK answers: Operation not supported");
+        out = sh(env + wake + retryWrite(false) + "cmd_wake_iface; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26") && out.contains("WAKE_IFACE_REFUSED the driver kept a failed start"));
+        assertFalse(out, out.contains("WAKE_IFACE_FAILED"));
+        assertFalse(new File(root, "app/wake-fail-first").exists());
+    }
+
+    /**
+     * The cold path of a boot (and of the app's restart) whose link_up met a start the driver kept:
+     * Wi-Fi comes back on our drivers, rc 26 with the stop receipt, no daemon and no install record;
+     * the guard holds, since the load itself stayed up.
+     */
+    @Test
+    public void aColdBootWhoseStartTheDriverKeptStopsAsAfterAFailedStop() throws Exception {
+        String env = liveLink(true, DMESG_STOP_OK, 0, 0) + rebindColdPath(0)
+                + "link_up() { mark_stop_failed 'a failed start could not clean up: opairshare_wondertap_retained=1';"
+                + " return 26; }; resume_hal() { echo HAL_BACK; }; start_daemon() { echo DAEMON_STARTED; };"
+                + " record_install() { echo RECORDED; }; ";
+        File state = dir(base, "state");
+        write(new File(state, "stack-boot"), "boot-0\n", false);
+        String out = sh(env + "BOOT_REBIND=1; REBIND_REASON='wake failed twice: x'; cmd_boot boot Air; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=26"));
+        assertTrue(out, out.contains("HAL_BACK"));
+        assertFalse(out, out.contains("DAEMON_STARTED") || out.contains("RECORDED"));
+        assertEquals("held", read(new File(fake, "hold")).trim());
+        String receipt = read(new File(root, "app/stack-state")).trim();
+        assertTrue(receipt, receipt.contains(" rc=26 stage=driver-stop detail=a failed start could not clean up: "));
+    }
+
+    /** The one failure the stack's restart is for is named in the wake's reason. */
+    @Test
+    public void aQuarantinedRxFilterIsNamedInTheWakesReason() throws Exception {
+        String env = liveLink(false, "", 0, 0);
+        write(new File(root, "dmesg"), "[  100.000000][T1] wlan: before\n"
+                + "[  200.100000][T5] OPAIRSHARERXSESSION: start refused: vdev=3 of an earlier session not confirmed"
+                + " deleted fault=2 (quarantined)\n"
+                + "[  200.200000][T5] OPAIRSHAREINIT: start failed stage=rx_session rc=-114 vdev=3\n", false);
+        String out = sh(env + "wake_failure_reason \"$(uptime_cs)\" 'RTNETLINK answers: Operation already in progress'");
+        assertEquals("RTNETLINK answers: Operation already in progress; stage=rx_session rc=-114;"
+                + " rx filter quarantined (an earlier session's vdev not confirmed deleted)", out);
+        // A session retired at start is not a quarantine.
+        write(new File(root, "dmesg"), "[  200.100000][T5] OPAIRSHARERXSESSION: retired at start: old vdev=3 was deleted"
+                + " fault=2 generation=4\n[  200.200000][T5] OPAIRSHAREINIT: start failed stage=start rc=-16 vdev=3\n", false);
+        out = sh(env + "wake_failure_reason \"$(uptime_cs)\" 'RTNETLINK answers: Device or resource busy'");
+        assertEquals("RTNETLINK answers: Device or resource busy; stage=start rc=-16", out);
+    }
+
     /** The app's restart: refused, with nothing changed, without a stack of this boot or under the crash guard. */
     @Test
     public void aRestartIsRefusedWithoutAStackOrUnderTheCrashGuard() throws Exception {
