@@ -80,25 +80,35 @@ public class RadioSessionIwTest {
     }
 
     /**
-     * The one rule for "which link counts", as a table: awdld's stainfo test and the script's
-     * AwdlStackScriptTest.theSharedLinkTableIsTheScriptsToo have the same rows. {mhz, width} per
-     * link, then the answer.
+     * The one rule for "which link counts", as a table: {@code tools/testdata/sta-link-pick.txt},
+     * which awdld's stainfo test and AwdlStackScriptTest.theSharedLinkTableIsTheScriptsToo read
+     * too. {mhz, width} per link, then {answer}.
      */
-    static final int[][][] SHARED_LINK_TABLE = {
-            {{2462, 20}, {5220, 160}, {5220}},
-            {{6135, 320}, {5180, 80}, {5180}},
-            {{6135, 320}, {5745, 40}, {5745}},
-            {{6135, 320}, {5745, 160}, {6135}},
-            {{5935, 20}, {2412, 20}, {5935}},
-            {{2412, 20}, {5935, 20}, {2412}},
-            {{5745, 0}, {2412, 20}, {5745}},
-            {{2412, 20}, {5745, 0}, {2412}},
-            {{5885, 20}, {2412, 20}, {5885}},
-    };
+    static int[][][] sharedLinkTable() throws java.io.IOException {
+        java.io.File f = new java.io.File(System.getProperty("user.dir"), "../../tools/testdata/sta-link-pick.txt");
+        java.util.List<int[][]> rows = new java.util.ArrayList<>();
+        for (String line : java.nio.file.Files.readAllLines(f.toPath(), java.nio.charset.StandardCharsets.UTF_8)) {
+            String l = line.trim();
+            if (l.isEmpty() || l.startsWith("#")) {
+                continue;
+            }
+            String[] sides = l.split("->");
+            String[] links = sides[0].trim().split("\\s+");
+            int[][] row = new int[links.length + 1][];
+            for (int i = 0; i < links.length; i++) {
+                String[] mw = links[i].split("/");
+                row[i] = new int[] {Integer.parseInt(mw[0]), Integer.parseInt(mw[1])};
+            }
+            row[links.length] = new int[] {Integer.parseInt(sides[1].trim())};
+            rows.add(row);
+        }
+        assertTrue(f.getPath(), rows.size() >= 9);
+        return rows.toArray(new int[0][][]);
+    }
 
     @Test
-    public void theSharedLinkTable() {
-        for (int[][] row : SHARED_LINK_TABLE) {
+    public void theSharedLinkTable() throws Exception {
+        for (int[][] row : sharedLinkTable()) {
             int n = row.length - 1;
             int[] mhz = new int[n];
             int[] width = new int[n];

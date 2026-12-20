@@ -1,0 +1,17 @@
+# Which of the station's links counts for coexistence with AWDL on 5745 MHz: the one rule of the
+# app (StaBand.pickLink), the daemon (awdld's stainfo::pick) and the script (pick_sta_link).
+# Their tests all read this file: RadioSessionIwTest, AwdlStackScriptTest and awdld's stainfo test.
+#
+# One case per line: each link as <MHz>/<width in MHz> in the order iw prints them (width 0: iw
+# did not say), then `->` and the frequency of the link that counts. A link that time-shares with
+# AWDL (5 GHz, 5000-5924 MHz, not 5745) first; then a 5745 link narrower than 80 MHz; else the
+# first. 6 GHz starts at 5935 MHz (channel 2).
+2462/20 5220/160 -> 5220
+6135/320 5180/80 -> 5180
+6135/320 5745/40 -> 5745
+6135/320 5745/160 -> 6135
+5935/20 2412/20 -> 5935
+2412/20 5935/20 -> 2412
+5745/0 2412/20 -> 5745
+2412/20 5745/0 -> 2412
+5885/20 2412/20 -> 5885

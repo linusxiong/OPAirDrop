@@ -39,7 +39,7 @@ final class StaBand {
      * MLO：STA 同时连着几条链路（报告 B：2462 + 5220），{@code iw} 按链路各给一个频率。该看哪一条：
      * 会分时的那条优先，其次同在 149 却窄于 80 MHz 的（{@link #conflicting5g} 的规则：80 MHz 及更宽、
      * 或频宽不知道，都不算冲突），都没有就第一条。awdld 的 {@code stainfo::pick} 和脚本的
-     * {@code pick_sta_link} 是同一条规则，三边的测试用同一张表。以前一律取第一条，2.4 GHz 或
+     * {@code pick_sta_link} 是同一条规则，三边的测试读同一张表（{@code tools/testdata/sta-link-pick.txt}）。以前一律取第一条，2.4 GHz 或
      * 6 GHz 排在前面时，同时存在的冲突 5 GHz 链路就被看漏了。{@code widthMhz} 可为 null（不知道）。
      * 返回下标；没有频率时为 -1。
      */

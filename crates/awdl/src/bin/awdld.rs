@@ -830,11 +830,11 @@ mod ratectl {
 /// no `channel` line at all (the 15T, 2026-12-14; `iw dev wlan0 link` still has `freq:`), or
 /// one `channel N (F MHz), width: W MHz` line per link under `MLD with links` (report B: 2462
 /// and 5220). The one reported is the one that matters for coexistence, by the rule the app's
-/// `StaBand.pickLink` and the script's `pick_sta_link` use too (the same case table is in all
-/// three tests): a link that time-shares with AWDL on 5745 (5 GHz, 5000-5924 MHz, not 5745)
-/// first; then a 5745 link narrower than 80 MHz (RadioSession's narrow-149 conflict; 80 MHz or
-/// wider, or a width not known, is not a conflict); else the first link. 6 GHz starts at 5935
-/// MHz (channel 2) and never time-shares here.
+/// `StaBand.pickLink` and the script's `pick_sta_link` use too (all three tests read the cases
+/// from tools/testdata/sta-link-pick.txt): a link that time-shares with AWDL on 5745 (5 GHz,
+/// 5000-5924 MHz, not 5745) first; then a 5745 link narrower than 80 MHz (RadioSession's
+/// narrow-149 conflict; 80 MHz or wider, or a width not known, is not a conflict); else the
+/// first link. 6 GHz starts at 5935 MHz (channel 2) and never time-shares here.
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 mod stainfo {
     /// One link: its frequency, and its width in MHz (0 when the output does not say).
@@ -922,21 +922,34 @@ mod stainfo {
             \t - link ID  1 link addr 02:00:00:00:00:02\n\
             \t   channel 44 (5220 MHz), width: 160 MHz, center1: 5250 MHz\n";
 
-        /// The shared table (StaBand / RadioSessionIwTest, AwdlStackScriptTest have the same rows).
+        /// The shared table, the one file the app's RadioSessionIwTest and the script's
+        /// AwdlStackScriptTest read too: `<MHz>/<width> ... -> <MHz>` per case.
+        const SHARED_TABLE: &str = include_str!("../../../../tools/testdata/sta-link-pick.txt");
+
+        fn shared_rows() -> Vec<(Vec<Link>, u16)> {
+            SHARED_TABLE
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(|line| {
+                    let (links, want) = line.split_once("->").expect("a case has `->`");
+                    let links = links
+                        .split_whitespace()
+                        .map(|link| {
+                            let (mhz, width) = link.split_once('/').expect("<MHz>/<width>");
+                            l(mhz.parse().expect("MHz"), width.parse().expect("width"))
+                        })
+                        .collect();
+                    (links, want.trim().parse().expect("the answer"))
+                })
+                .collect()
+        }
+
         #[test]
         fn the_shared_case_table() {
-            let rows: &[(&[Link], u16)] = &[
-                (&[l(2462, 20), l(5220, 160)], 5220),
-                (&[l(6135, 320), l(5180, 80)], 5180),
-                (&[l(6135, 320), l(5745, 40)], 5745),
-                (&[l(6135, 320), l(5745, 160)], 6135),
-                (&[l(5935, 20), l(2412, 20)], 5935),
-                (&[l(2412, 20), l(5935, 20)], 2412),
-                (&[l(5745, 0), l(2412, 20)], 5745),
-                (&[l(2412, 20), l(5745, 0)], 2412),
-                (&[l(5885, 20), l(2412, 20)], 5885),
-            ];
-            for (links, want) in rows {
+            let rows = shared_rows();
+            assert!(rows.len() >= 9, "{} cases", rows.len());
+            for (links, want) in &rows {
                 assert_eq!(pick(links), Some(*want), "{links:?}");
             }
             assert_eq!(pick(&[]), None);

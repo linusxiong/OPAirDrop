@@ -2867,7 +2867,7 @@ sta_links_of_info() {
 }
 
 # `<MHz> [<width MHz>]` per line in, the link that matters out. One rule, the same as the app's
-# StaBand.pickLink and the daemon's stainfo::pick (their tests share this one's case table): a
+# StaBand.pickLink and the daemon's stainfo::pick (all three tests read tools/testdata/sta-link-pick.txt): a
 # link that time-shares with AWDL on 5745 -- 5 GHz, 5000-5924 MHz, not 5745 -- first; then a
 # 5745 link narrower than 80 MHz (80 or wider, or no width given, is no conflict); else the
 # first. 6 GHz starts at 5935 MHz (channel 2).

@@ -948,10 +948,10 @@ public class AwdlStackScriptTest {
         assertEquals("iw dev wonder0 ibss leave\nip link set wonder0 down", calls.substring(leave, down + 24));
     }
 
-    /** The rows of RadioSessionIwTest.SHARED_LINK_TABLE, through the script's own pick. */
+    /** The rows of tools/testdata/sta-link-pick.txt (RadioSessionIwTest.sharedLinkTable), through the script's own pick. */
     @Test
     public void theSharedLinkTableIsTheScriptsToo() throws Exception {
-        for (int[][] row : RadioSessionIwTest.SHARED_LINK_TABLE) {
+        for (int[][] row : RadioSessionIwTest.sharedLinkTable()) {
             StringBuilder lines = new StringBuilder();
             for (int i = 0; i < row.length - 1; i++) {
                 lines.append(row[i][0]);
