@@ -1152,7 +1152,7 @@ public final class AwdlPower {
             // 脚本给第一次留下的那几行，还有这一串里重启栈的结果。
             String now = readSmallFile(new java.io.File(app.getFilesDir(), WAKE_FAIL_FILE), 16 * 1024);
             java.util.List<CrashReporter.Extra> extras = Policy.pausedReportExtras(failure, keptFirst, now, restart);
-            String title = "AWDL wake failed " + failures + " times in a row; automatic wake paused";
+            String title = Policy.pausedTitle(failures, failure);
             if (failure == null) {
                 CrashReporter.severe("awdl-wake-paused", title, extras);
             } else {
@@ -1515,9 +1515,28 @@ public final class AwdlPower {
          */
         static boolean shouldRestart(String failure, String previous, boolean triedThisRun, int code,
                                      boolean transferBusy, boolean stopFailed, boolean crashGuard) {
+            // A start the driver refused for the station's links (the script's `coex-refused`:
+            // a Wi-Fi multi-link connection with 5 GHz and 6 GHz both active) is the STA's state,
+            // which reloading the drivers would not change.
             return failure != null && failure.equals(previous) && !triedThisRun
+                    && !failure.contains("coex-refused")
                     && code != DriverSetup.DRIVER_STOP_RC && code != DriverSetup.DRIVER_BUSY_RC
                     && !transferBusy && !stopFailed && !crashGuard;
+        }
+
+        /**
+         * The paused report's title. A run the driver refused for the station's links says so: that
+         * is the station's state (a multi-link connection with 5 GHz and 6 GHz both active, until
+         * the driver's link handling is in), not a stack that broke.
+         */
+        static String pausedTitle(int failures, String failure) {
+            String title = "AWDL wake failed " + failures + " times in a row; automatic wake paused";
+            if (failure == null || !failure.contains("coex-refused")) {
+                return title;
+            }
+            return failure.contains("multi-link (5 GHz + 6 GHz)")
+                    ? title + ": Wi-Fi multi-link (5 GHz + 6 GHz) conflicts with AirDrop's channel"
+                    : title + ": the Wi-Fi connection's links conflict with AirDrop's channel";
         }
 
         /** One line for the restart's result: the log, and the report when wake is paused anyway. */

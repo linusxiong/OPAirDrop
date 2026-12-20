@@ -1943,6 +1943,80 @@ public class AwdlStackScriptTest {
         assertTrue(receipt, receipt.contains(" rc=26 stage=driver-stop detail=a failed start could not clean up: "));
     }
 
+    /**
+     * The driver refusing a wake for the station's links (a Wi-Fi multi-link connection with 5 GHz
+     * and 6 GHz both active, until fixes/0012): the wake's reason says so by mode and frequency --
+     * never a MAC -- and is marked coex-refused, so two of them ask for no restart; the slip it
+     * keeps is what the 6 GHz row reads to say it on the page.
+     */
+    @Test
+    public void aWakeRefusedForTheStationsLinksIsSaidAndAsksForNoRestart() throws Exception {
+        String env = liveLink(false, "", 0, 0)
+                + "find_wonder_phy() { echo wonder; }; stop_daemon() { :; }; ctl_daemon() { return 1; };"
+                + " link_up() { LINK_UP_ERR='RTNETLINK answers: Operation not permitted'; return 1; }; cmd_boot() { echo REBOUND; }; ";
+        write(new File(root, "dmesg"), "[  100.000000][T1] wlan: before\n"
+                + "[  200.100000][T5] OPAIRSHARECOEXTOPO: refused freq=5745 reason=channels conns=[ sta:5180:02:11:22:33:44:55"
+                + " sta:6455:02:11:22:33:44:66 ] disabled_ml=[ ] dbs=1 sbs=0\n"
+                + "[  200.200000][T5] OPAIRSHAREINIT: start failed stage=concurrency rc=-1 vdev=2\n", false);
+        String said = "stage=concurrency rc=-1; coex-refused: Wi-Fi multi-link (5 GHz + 6 GHz) conflicts with AirDrop's"
+                + " channel (reason=channels conns=sta:5180,sta:6455)";
+        WakeRun run = new WakeRun();
+        for (int i = 0; i < 2; i++) {
+            String out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+            assertTrue(out, out.endsWith("rc=1") && out.contains("WAKE_FAILED link_up (RTNETLINK answers: Operation not"
+                    + " permitted; " + said + ")"));
+            assertFalse(out, out.contains("44:55") || out.contains("REBOUND"));
+            String signature = AwdlPower.Policy.wakeFailureSignature(java.util.Arrays.asList(out.split("\n")));
+            assertEquals(WakeRun.Verdict.COUNTED, run.onFailure(signature, 1, i, false, false, false));
+        }
+        assertFalse(run.restartTried);
+        String slip = read(new File(root, "app/wake-fail-first"));
+        String refusal = SixGhz.wakeRefusal(slip, sh(env + "boot_short"));
+        assertTrue(slip, refusal != null && refusal.endsWith(said));
+        com.oshare.airdrop.L10n.setOverride(com.oshare.airdrop.L10n.Lang.EN);
+        try {
+            assertTrue(SixGhz.sentence(true, null, null, refusal).startsWith(
+                    "On, but Wi-Fi multi-link (5 GHz + 6 GHz) conflicts with AirDrop's channel"));
+        } finally {
+            com.oshare.airdrop.L10n.clearOverride();
+        }
+        // Links that are not 5 + 6 GHz: said more plainly.
+        write(new File(root, "dmesg"), "[  300.100000][T5] OPAIRSHARECOEXTOPO: refused freq=5745 reason=personas"
+                + " conns=[ sta:5180:02:aa:bb:cc:dd:ee p2p-go:2437:02:aa:bb:cc:dd:ef ] disabled_ml=[ 6455 ] dbs= sbs=\n", false);
+        assertEquals("x; coex-refused: the Wi-Fi connection's links conflict with AirDrop's channel (reason=personas"
+                + " conns=sta:5180,p2p-go:2437)", sh(env + "wake_failure_reason \"$(uptime_cs)\" x"));
+    }
+
+    /** The station's 6 GHz link from one `iw dev wlan0 link`, into the country status the app reads. */
+    @Test
+    public void theStationsSixGhzLinkIsReadActiveOrInactive() throws Exception {
+        String env = countryPhone(true);
+        String[][] cases = {
+                {"Connected to 02:00:00:00:00:02 (on wlan0)\n\tSSID: X\n\tLink 0 BSSID 02:00:00:00:00:03\n\t\tfreq: 5180.0\n"
+                        + "\t\tsignal: -48 dBm\n\t\ttx bitrate: 2401.9 MBit/s 160MHz EHT-MCS 11\n"
+                        + "\tLink 1 BSSID 02:00:00:00:00:04\n\t\tfreq: 6455.0\n\t\tsignal: -128 dBm\n\t\ttx bitrate: unknown\n",
+                        "inactive"},
+                {"Connected to 02:00:00:00:00:02 (on wlan0)\n\tLink 0 BSSID x\n\t\tfreq: 6455.0\n\t\tsignal: -52 dBm\n"
+                        + "\t\ttx bitrate: 4803.9 MBit/s 320MHz EHT-MCS 11\n\tLink 1 BSSID y\n\t\tfreq: 5180.0\n\t\tsignal: -48 dBm\n"
+                        + "\t\ttx bitrate: 1200.0 MBit/s\n", "active"},
+                {"Connected to 02:00:00:00:00:02 (on wlan0)\n\tSSID: X\n\tfreq: 6135.0\n\tsignal: -60 dBm\n"
+                        + "\ttx bitrate: 1441.1 MBit/s\n", "active"},
+                {"Connected to 02:00:00:00:00:02 (on wlan0)\n\tfreq: 5180.0\n\tsignal: -50 dBm\n", "none"},
+                {"Not connected.\n", "none"}};
+        File iw = new File(root, "bin/iw");
+        java.nio.file.Files.move(iw.toPath(), new File(root, "bin/iw-real").toPath());
+        write(iw, "#!/bin/sh\nif [ \"$*\" = 'dev wlan0 link' ]; then cat '" + root + "/link'; exit 0; fi\nexec '" + root
+                + "/bin/iw-real' \"$@\"\n", true);
+        for (String[] c : cases) {
+            write(new File(root, "link"), c[0], false);
+            assertEquals(c[0], c[1], sh(env + "sta_six_ghz_link"));
+        }
+        write(new File(root, "link"), cases[0][0], false);
+        sh(env + "COUNTRY_STEP=diag; country_status >/dev/null");
+        WifiCountry.Status st = WifiCountry.Status.parse(countryState());
+        assertEquals("inactive", st.sta6);
+    }
+
     /** The one failure the stack's restart is for is named in the wake's reason. */
     @Test
     public void aQuarantinedRxFilterIsNamedInTheWakesReason() throws Exception {
@@ -2386,7 +2460,7 @@ public class AwdlStackScriptTest {
      */
     private String bandPhone(boolean qcaHasParam) throws Exception {
         write(new File(base, "qca_cld3_peach_v2.ko"), "\u007fELF\u0000\u0000parm=passthru_ht:x\u0000parmtype=passthru_ht:int\u0000"
-                + (qcaHasParam ? "parm=passthru_band_capability:bitmap\u0000parmtype=passthru_band_capability:int\u0000" : "")
+                + (qcaHasParam ? "parm=passthru_band_capability:bitmap\u0000parmtype=passthru_band_capability:uint\u0000" : "")
                 + "vermagic=6.12.69\u0000", false);
         File params = dir(dir(dir(root, "sysmodule"), "qca_cld3_peach_v2"), "parameters");
         new File(params, "passthru_band_capability").delete();
@@ -2408,7 +2482,9 @@ public class AwdlStackScriptTest {
                 + "  echo $v > '" + params + "/passthru_band_capability';"
                 + "  if [ $v = 7 ]; then f=7; o=on; else f=3; o=off; fi;"
                 + "  t=$((500 + $(wc -l < '" + r + "/dmesg')));"
-                + "  echo \"[  $t.000000][T1] OPAIRSHAREBAND: ini=3 param=$v final band_capability=$f (6 GHz $o)\" >> '" + r + "/dmesg';"
+                + "  [ $v = 7 ] && echo \"[  $t.000000][T1] OPAIRSHAREBAND: ini BandCapability=3 overridden by passthru_band_capability=7\" >> '" + r + "/dmesg';"
+                + "  echo \"[  $t.100000][T1] OPAIRSHAREBAND: mlme=$f reg=$f after_dot11mode=$f target=$f six_ghz_service=$([ $v = 7 ] && echo 1 || echo 0)\" >> '" + r + "/dmesg';"
+                + "  echo \"[  $t.200000][T1] OPAIRSHAREBAND: final band_capability=$f (6 GHz $o)\" >> '" + r + "/dmesg';"
                 + "  return 0; }; ";
     }
 
@@ -2470,6 +2546,14 @@ public class AwdlStackScriptTest {
         assertEquals(SixGhz.Shape.NO_OPTION, SixGhz.shape(true, null, loaded));
         // The driver diagnostics carry the same words.
         assertTrue(sh(env + "dump_driver_diag").contains("DIAG_BAND choice=on param=absent final=? six_ghz=?"));
+        // With a qca that took it, the driver's own lines too, after the read-back.
+        env = bandPhone(true);
+        sh(env + "load_stack");
+        String diag = sh(env + "dump_driver_diag");
+        assertTrue(diag, diag.contains("DIAG_BAND choice=on param=7 final=7 six_ghz=on"));
+        assertTrue(diag, diag.contains("DIAG_BAND_LOG [  501.000000][T1] OPAIRSHAREBAND: ini BandCapability=3 overridden by"
+                + " passthru_band_capability=7"));
+        assertTrue(diag, diag.contains("OPAIRSHAREBAND: final band_capability=7 (6 GHz on)"));
     }
 
     /**

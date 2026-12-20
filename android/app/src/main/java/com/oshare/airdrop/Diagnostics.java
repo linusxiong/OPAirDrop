@@ -413,7 +413,8 @@ public final class Diagnostics {
             return com.oshare.airdrop.net.SixGhz.diagnosticsLine(
                     com.oshare.airdrop.net.SixGhz.enabled(app),
                     com.oshare.airdrop.net.WifiCountry.readCurrent(app),
-                    com.oshare.airdrop.net.SixGhz.readLoaded(app), forReport);
+                    com.oshare.airdrop.net.SixGhz.readLoaded(app),
+                    com.oshare.airdrop.net.SixGhz.readWakeRefusal(app), forReport);
         } catch (Throwable t) {
             return "err(" + t.getClass().getSimpleName() + ")";
         }

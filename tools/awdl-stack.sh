@@ -2734,6 +2734,24 @@ country_refused() {
     return 1
 }
 
+# The station's 6 GHz link, from one `iw dev wlan0 link`: `active`; `inactive` -- associated, but
+# the driver keeps it disabled (a multi-link partner while AirDrop's link is up), which iw shows as
+# signal -128 dBm or an unknown bitrate; or `none`. As of the moment it is read.
+sta_six_ghz_link() {
+    iw dev wlan0 link 2>/dev/null | awk '
+        function flush_link() {
+            if (f >= 5935 && f <= 7115) {
+                if (sig == "-128" || br ~ /unknown/) idle = 1; else act = 1
+            }
+            f = 0; sig = ""; br = ""
+        }
+        /^[[:space:]]*Link [0-9]/ { flush_link(); next }
+        /freq:/ { f = $2 + 0 }
+        /signal:/ { sig = $2 }
+        /tx bitrate:/ { br = $0 }
+        END { flush_link(); if (act) print "active"; else if (idle) print "inactive"; else print "none" }'
+}
+
 # Prints and publishes the `country ...` line. COUNTRY_STEP says what was just done.
 country_status() {
     _cs_fw=$(framework_country)
@@ -2748,7 +2766,7 @@ country_status() {
     [ -n "$_cs_ours" ] && _cs_src=ours
     # shellcheck disable=SC2086  # three numbers
     set -- $_cs_6
-    COUNTRY_LINE="country effective=${_cs_drv:-${_cs_fw:-?}} framework=${_cs_fw:-?} driver=${_cs_drv:-?} source=$_cs_src ours=${_cs_ours:--} six_ghz=${2:-0} six_ghz_noir=${3:-0} six_ghz_listed=${1:-0} awdl_5745=${_cs_5745:-?} step=${COUNTRY_STEP:-status} boot=$(boot_short) at=$(date +%s)"
+    COUNTRY_LINE="country effective=${_cs_drv:-${_cs_fw:-?}} framework=${_cs_fw:-?} driver=${_cs_drv:-?} source=$_cs_src ours=${_cs_ours:--} six_ghz=${2:-0} six_ghz_noir=${3:-0} six_ghz_listed=${1:-0} awdl_5745=${_cs_5745:-?} step=${COUNTRY_STEP:-status} boot=$(boot_short) at=$(date +%s) sta6=$(sta_six_ghz_link)"
     say "COUNTRY $COUNTRY_LINE"
     publish_app_file country-state "$COUNTRY_LINE"
 }
@@ -2898,9 +2916,10 @@ cmd_country() {
 # read the app's files takes it from there and mirrors it into its own state and the boot module's
 # (BOOT_MODULE_PAYLOAD/state), which is where the boot autoload, before the first unlock, finds it;
 # the module's deploy copies it there too (BootModuleManager.moduleSyncScript). It is passed only
-# to a qca that has the parameter -- an older module refuses to load on an unknown one -- which is
-# read from the file itself (its .modinfo names `parmtype=passthru_band_capability:`) and
-# remembered per file hash. What the loaded driver then took is read back (the parameter, and its
+# to a qca that has the parameter, which is read from the file itself (its .modinfo names
+# `parmtype=passthru_band_capability:uint`; any type is taken) and remembered per file hash -- not
+# from insmod's answer, since a module logs an unknown parameter and ignores it, and an older one
+# must not be handed one at all. A bitmap without the 5 GHz bit is ignored by the driver; 7 has it. What the loaded driver then took is read back (the parameter, and its
 # `OPAIRSHAREBAND: ... final band_capability=N (6 GHz on|off)` line) into the driver diagnostics
 # and `files/band-state`, next to the country status that counts the usable 6 GHz channels.
 BAND_FILE=wifi-band-6ghz
@@ -2972,13 +2991,23 @@ band_loaded_words() {
     _bl_p=$(qca_param "$BAND_PARAM")
     _bl_l=$(kernel_lines_since "${BAND_T0:-0}" 'OPAIRSHAREBAND:.*final' 50 | tail -n 1)
     [ -n "${BAND_T0:-}" ] || _bl_l=$(dmesg 2>/dev/null | grep 'OPAIRSHAREBAND:.*final' | tail -n 1)
-    _bl_f=$(printf '%s\n' "$_bl_l" | sed -n 's/.*final band_capability=\([0-9][0-9]*\).*/\1/p')
+    _bl_f=$(printf '%s\n' "$_bl_l" | sed -n 's/.*final band_capability=\([^ ]*\).*/\1/p')
     case "$_bl_l" in
         *'(6 GHz on)'*) _bl_6=on ;;
         *'(6 GHz off)'*) _bl_6=off ;;
         *) _bl_6='?' ;;
     esac
     printf 'param=%s final=%s six_ghz=%s' "${_bl_p:-absent}" "${_bl_f:-?}" "$_bl_6"
+}
+
+# The driver diagnostics' band lines: the choice and what the driver took, then its own
+# OPAIRSHAREBAND lines of this boot (the ini's value and the override, an ignored bitmap, the
+# mlme/reg/dot11mode targets, the final word), the last few.
+band_diag() {
+    say "DIAG_BAND choice=$(band_choice) $(band_loaded_words)"
+    dmesg 2>/dev/null | grep 'OPAIRSHAREBAND:' | tail -n 6 | while IFS= read -r _bd_l; do
+        say "DIAG_BAND_LOG $_bd_l"
+    done
 }
 
 # After the qca's insmod: the line, and `files/band-state` for the app's 6 GHz status.
@@ -3683,7 +3712,7 @@ dump_driver_diag() {
     mods="$(awk '$1 ~ /qca|wlan|mac80211|wonder|cnss/ {printf "%s(%s),",$1,$3}' /proc/modules 2>/dev/null | sed 's/,$//')"
     [ -n "$mods" ] && say "DIAG_LSMOD $mods"
     say "DIAG_WONDER $(wonder_rate_control_line)"
-    say "DIAG_BAND choice=$(band_choice) $(band_loaded_words)"
+    band_diag
     dmesg 2>/dev/null \
         | grep -iE 'qca_cld3|module|symbol|vermagic|passthru|wonder|cnss|disagrees|unknown parameter|invalid' \
         | tail -n 12 \
@@ -3747,7 +3776,7 @@ dump_radio_snapshot() {
     modem="$(cat /sys/module/qca_cld3_peach_v2/parameters/passthru_coex_modem_mode 2>/dev/null || echo -)"
     fwtype="$(cat /sys/module/qca_cld3_peach_v2/parameters/passthru_fwtype 2>/dev/null || echo -)"
     say "DIAG_RADIO ifaces=[${summary:-none}] coex=$coex modem=$modem fwtype=$fwtype"
-    say "DIAG_BAND choice=$(band_choice) $(band_loaded_words)"
+    band_diag
     COUNTRY_STEP=diag
     country_status | sed 's/^COUNTRY /DIAG_COUNTRY /'
     # 只抠排查要用的值。WifiInfo 是一整行，按行 grep 会把 SSID、BSSID、MAC、IP 和 AP MLD
@@ -5432,12 +5461,17 @@ attempt_stamp() {
 # reload of the driver forgets it, so it is the one failure the stack's restart is for, and two
 # wakes refused by it look the same to the app.
 wake_failure_reason() {
-    _wr_l=$(kernel_lines_since "$(attempt_stamp "${1:-0}")" 'OPAIRSHAREINIT:|OPAIRSHARERXSESSION: start refused' 200)
+    _wr_l=$(kernel_lines_since "$(attempt_stamp "${1:-0}")" \
+        'OPAIRSHAREINIT:|OPAIRSHARERXSESSION: start refused|OPAIRSHARECOEXTOPO: refused' 200)
     _wr_st=$(printf '%s\n' "$_wr_l" \
         | sed -n 's/.*OPAIRSHAREINIT:.*stage=\([^ ]*\) rc=\(-\{0,1\}[0-9][0-9]*\).*/stage=\1 rc=\2/p' | tail -n 1)
     case "$_wr_l" in
         *'OPAIRSHARERXSESSION: start refused'*quarantin*)
             _wr_st="${_wr_st:+$_wr_st; }rx filter quarantined (an earlier session's vdev not confirmed deleted)" ;;
+    esac
+    case "$_wr_l" in
+        *'OPAIRSHARECOEXTOPO: refused'*)
+            _wr_st="${_wr_st:+$_wr_st; }$(coex_refusal_words "$_wr_l")" ;;
     esac
     printf '%s%s' "${2:-unknown}" "${_wr_st:+; $_wr_st}"
 }
@@ -5464,6 +5498,32 @@ wake_rebind() {
     BOOT_REBIND=1
     REBIND_REASON="wake: $1"
     cmd_boot boot "$BOOT_NAME"
+}
+
+# A start on 5745 the driver refused because of the station's links (`stage=concurrency`, with
+# `OPAIRSHARECOEXTOPO: refused freq=5745 reason=channels|personas conns=[ <mode>:<freq>:<mac> ...]
+# ...`): until the driver's link handling (fixes/0012) is in, a Wi-Fi multi-link connection with a
+# 5 GHz link beside 149 and a 6 GHz link both active refuses the wake. Said as that, by mode and
+# frequency only (never the MAC), and marked `coex-refused`: nothing a restart of the stack could
+# mend, so the app asks for none. $1 = the attempt's kernel lines.
+coex_refusal_words() {
+    printf '%s\n' "$1" | grep 'OPAIRSHARECOEXTOPO: refused' | tail -n 1 | awk '
+        {
+            r = ""; c = ""; five = 0; six = 0
+            if (match($0, /reason=[^ ]*/)) r = substr($0, RSTART + 7, RLENGTH - 7)
+            s = $0; sub(/.*conns=\[/, "", s); sub(/\].*/, "", s)
+            n = split(s, w, " ")
+            for (i = 1; i <= n; i++) {
+                if (split(w[i], p, ":") < 2) continue
+                f = p[2] + 0
+                c = c (c == "" ? "" : ",") p[1] ":" f
+                if (f >= 5000 && f < 5925 && f != 5745) five = 1
+                if (f >= 5935 && f <= 7115) six = 1
+            }
+            if (five && six) what = "Wi-Fi multi-link (5 GHz + 6 GHz) conflicts with AirDrop\047s channel"
+            else what = "the Wi-Fi connection\047s links conflict with AirDrop\047s channel"
+            printf "coex-refused: %s (reason=%s conns=%s)", what, r, c
+        }'
 }
 
 # Lightweight interface-only resume invoked by `awdld` before it re-opens AF_PACKET/TUN.

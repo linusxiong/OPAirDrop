@@ -83,6 +83,33 @@ public class SixGhzTest {
         assertEquals("On: the status is known once the driver is installed", SixGhz.sentence(true, null, null));
     }
 
+    /** The inactive 6 GHz link, and a wake refused for the links: both said; a slip of another boot, or another failure, is not. */
+    @Test
+    public void theLinksStateIsSaidWhenTheScriptSawIt() {
+        SixGhz.Loaded with = loaded("on", "7", "on", "7");
+        WifiCountry.Status idle = WifiCountry.Status.parse("country effective=US framework=US driver=US source=system"
+                + " ours=- six_ghz=58 six_ghz_noir=0 six_ghz_listed=59 awdl_5745=ok step=diag boot=4f1c at=1 sta6=inactive");
+        assertEquals("On: 58 6 GHz channels usable; Wi-Fi's 6 GHz link is connected but unused while AirDrop is awake",
+                SixGhz.sentence(true, idle, with));
+        assertEquals("none", country("US", 58, 59).sta6);
+        String slip = "boot=4f1c\nentry=wake\nreason=RTNETLINK answers: x; stage=concurrency rc=-1; coex-refused: Wi-Fi"
+                + " multi-link (5 GHz + 6 GHz) conflicts with AirDrop's channel (reason=channels conns=sta:5180,sta:6455)\nat=1\n---\n";
+        String refusal = SixGhz.wakeRefusal(slip, "4f1c");
+        assertTrue(refusal, refusal.contains("coex-refused"));
+        assertNull(SixGhz.wakeRefusal(slip, "9999"));
+        assertNull(SixGhz.wakeRefusal("boot=4f1c\nreason=RTNETLINK answers: Operation already in progress\n---\n", "4f1c"));
+        assertTrue(SixGhz.sentence(true, country("US", 58, 59), with, refusal)
+                .startsWith("On, but Wi-Fi multi-link (5 GHz + 6 GHz) conflicts with AirDrop's channel"));
+        // Said with the switch off too: a phone whose ini has 6 GHz joins such a network as well.
+        assertEquals("Off, but Wi-Fi multi-link (5 GHz + 6 GHz) conflicts with AirDrop's channel: AirDrop cannot wake"
+                + " while both links are active", SixGhz.sentence(false, country("US", 0, 0), null, refusal));
+        assertEquals("On, but the Wi-Fi connection's links conflict with AirDrop's channel; AirDrop did not wake",
+                SixGhz.sentence(true, null, null, "x; coex-refused: the Wi-Fi connection's links conflict with AirDrop's"
+                        + " channel (reason=personas conns=sta:5180,p2p-go:2437)"));
+        assertEquals("setting=on shape=link_conflict passed=7 why=on param=7 six_ghz=58/59 country=US sta6=none",
+                SixGhz.diagnosticsLine(true, country("US", 58, 59), with, refusal, false));
+    }
+
     @Test
     public void everyLanguageHasTheWords() {
         for (L10n.Lang lang : new L10n.Lang[] {L10n.Lang.ZH_CN, L10n.Lang.ZH_HANT, L10n.Lang.JA, L10n.Lang.KO}) {
@@ -101,7 +128,7 @@ public class SixGhzTest {
         assertEquals("off six_ghz=0", SixGhz.diagnosticsLine(false, country("US", 0, 0), null, true));
         assertEquals("on six_ghz=?", SixGhz.diagnosticsLine(true, null, null, true));
         String bundle = SixGhz.diagnosticsLine(true, country("US", 58, 59), with, false);
-        assertEquals("setting=on shape=usable passed=7 why=on param=7 six_ghz=58/59 country=US", bundle);
+        assertEquals("setting=on shape=usable passed=7 why=on param=7 six_ghz=58/59 country=US sta6=none", bundle);
         assertNull(SixGhz.Loaded.parse("country effective=US"));
         assertNull(SixGhz.Loaded.parse(null));
     }

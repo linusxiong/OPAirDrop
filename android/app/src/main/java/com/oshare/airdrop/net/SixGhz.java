@@ -149,6 +149,65 @@ public final class SixGhz {
 
     // ------------------------------------------------------------------ the status
 
+    /**
+     * The first failed wake of this boot, when the driver refused it for the station's links: the
+     * reason the script kept in {@code files/wake-fail-first} (note_wake_failure keeps the first
+     * failure of a boot and drops it once a wake works), if it is marked {@code coex-refused}.
+     * Null otherwise -- also when an earlier failure of another kind holds the slip.
+     */
+    public static String readWakeRefusal(Context context) {
+        File f = new File(context.getApplicationContext().getFilesDir(), AwdlPower.WAKE_FAIL_FILE);
+        if (!f.isFile()) {
+            return null;
+        }
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[1024];
+            int n = in.read(buf);
+            return n <= 0 ? null : wakeRefusal(new String(buf, 0, n, StandardCharsets.UTF_8), StackState.currentBoot());
+        } catch (IOException unreadable) {
+            return null;
+        }
+    }
+
+    /** The refusal said to the person: the 5 + 6 GHz multi-link case by name, any other by its links. */
+    static String conflictWords(String refusal) {
+        if (refusal != null && refusal.contains("multi-link (5 GHz + 6 GHz)")) {
+            return L10n.tr(
+                    "Wi-Fi 多链路（5 GHz + 6 GHz）和隔空投送的信道冲突：两条链路都在用时隔空投送唤醒不了",
+                    "Wi-Fi 多鏈路（5 GHz + 6 GHz）與 AirDrop 的頻道衝突：兩條鏈路都在用時 AirDrop 無法喚醒",
+                    "Wi-Fi multi-link (5 GHz + 6 GHz) conflicts with AirDrop's channel: AirDrop cannot wake while both links are active",
+                    "Wi-Fi のマルチリンク（5 GHz + 6 GHz）が AirDrop のチャンネルと競合します。両方のリンクが使用中の間は AirDrop を起動できません",
+                    "Wi-Fi 멀티링크(5GHz + 6GHz)가 AirDrop 채널과 충돌합니다. 두 링크가 모두 활성인 동안에는 AirDrop을 깨울 수 없습니다");
+        }
+        return L10n.tr(
+                "Wi-Fi 连接的链路和隔空投送的信道冲突，隔空投送这次没有唤醒",
+                "Wi-Fi 連線的鏈路與 AirDrop 的頻道衝突，AirDrop 這次沒有喚醒",
+                "the Wi-Fi connection's links conflict with AirDrop's channel; AirDrop did not wake",
+                "Wi-Fi 接続のリンクが AirDrop のチャンネルと競合し、AirDrop は起動しませんでした",
+                "Wi-Fi 연결의 링크가 AirDrop 채널과 충돌하여 AirDrop이 깨어나지 않았습니다");
+    }
+
+    /** The head of a wake-fail-first slip of {@code boot}, if its reason is a coex refusal; else null. */
+    static String wakeRefusal(String slip, String boot) {
+        String slipBoot = null;
+        String reason = null;
+        for (String line : slip.split("\n")) {
+            if (line.startsWith("---")) {
+                break;
+            }
+            if (line.startsWith("boot=")) {
+                slipBoot = line.substring(5).trim();
+            } else if (line.startsWith("reason=")) {
+                reason = line.substring(7).trim();
+            }
+        }
+        if (reason == null || !reason.contains("coex-refused") || boot == null || boot.isEmpty()
+                || !boot.equalsIgnoreCase(slipBoot)) {
+            return null;
+        }
+        return reason;
+    }
+
     /** Which of the page's sentences the setting is in. */
     enum Shape {
         /** Off: nothing passed, the system's Wi-Fi configuration decides. */
@@ -166,10 +225,25 @@ public final class SixGhz {
         /** On, the band is there, and every channel of it is disabled under the current country. */
         ALL_DISABLED,
         /** On; no status of this boot yet (the driver has not loaded since). */
-        UNKNOWN
+        UNKNOWN,
+        /**
+         * On, and AirDrop's last wake was refused for the station's links: a Wi-Fi multi-link
+         * connection with a 5 GHz (not 149) and a 6 GHz link both active (the script's
+         * {@code coex-refused}, until the driver's link handling is in).
+         */
+        LINK_CONFLICT
     }
 
     static Shape shape(boolean on, WifiCountry.Status country, Loaded loaded) {
+        return shape(on, country, loaded, null);
+    }
+
+    /** {@code wakeRefusal}: this boot's failed wake, when the driver refused it for the station's links. */
+    static Shape shape(boolean on, WifiCountry.Status country, Loaded loaded, String wakeRefusal) {
+        if (wakeRefusal != null) {
+            // Said whatever the switch says: a phone whose ini has 6 GHz joins such a network too.
+            return Shape.LINK_CONFLICT;
+        }
         if (!on) {
             return loaded != null && loaded.passed() ? Shape.OFF_NEXT_LOAD : Shape.OFF;
         }
@@ -192,7 +266,15 @@ public final class SixGhz {
 
     /** The row's sentence: what the setting does now, said as it is. */
     public static String sentence(boolean on, WifiCountry.Status country, Loaded loaded) {
-        switch (shape(on, country, loaded)) {
+        return sentence(on, country, loaded, null);
+    }
+
+    public static String sentence(boolean on, WifiCountry.Status country, Loaded loaded, String wakeRefusal) {
+        switch (shape(on, country, loaded, wakeRefusal)) {
+            case LINK_CONFLICT:
+                return (on ? L10n.tr("开，但 ", "開，但 ", "On, but ", "オンですが、", "켜짐이지만 ")
+                        : L10n.tr("关，但 ", "關，但 ", "Off, but ", "オフですが、", "꺼짐이지만 "))
+                        + conflictWords(wakeRefusal);
             case OFF:
                 return L10n.tr(
                         "关：不改动，由系统的 Wi-Fi 配置决定",
@@ -208,6 +290,15 @@ public final class SixGhz {
                         "オフ：次にドライバをインストールしたときに有効になります（現在のドライバは 6 GHz オンで読み込まれています）",
                         "꺼짐: 다음에 드라이버를 설치할 때 적용됩니다(현재 드라이버는 6GHz 켜짐으로 로드됨)");
             case USABLE:
+                if ("inactive".equals(country.sta6)) {
+                    return L10n.fmt(
+                            "开：6 GHz 可用 %d 个信道；Wi-Fi 的 6 GHz 链路已连接，但隔空投送醒着时没有在用",
+                            "開：6 GHz 可用 %d 個頻道；Wi-Fi 的 6 GHz 鏈路已連線，但 AirDrop 醒著時沒有在用",
+                            "On: %d 6 GHz channels usable; Wi-Fi's 6 GHz link is connected but unused while AirDrop is awake",
+                            "オン：6 GHz のチャンネル %d 個が使用可能。Wi-Fi の 6 GHz リンクは接続済みですが、AirDrop の起動中は使われていません",
+                            "켜짐: 6GHz 채널 %d개 사용 가능. Wi-Fi 6GHz 링크는 연결되어 있지만 AirDrop이 깨어 있는 동안에는 사용되지 않습니다",
+                            country.sixGhz);
+                }
                 return L10n.fmt(
                         "开：6 GHz 可用 %d 个信道",
                         "開：6 GHz 可用 %d 個頻道",
@@ -259,13 +350,18 @@ public final class SixGhz {
      * and the channel count; the exported bundle also what was passed and why, and the country.
      */
     public static String diagnosticsLine(boolean on, WifiCountry.Status country, Loaded loaded, boolean forReport) {
+        return diagnosticsLine(on, country, loaded, null, forReport);
+    }
+
+    public static String diagnosticsLine(boolean on, WifiCountry.Status country, Loaded loaded, String wakeRefusal,
+                                         boolean forReport) {
         String count = country == null ? "?" : String.valueOf(country.sixGhz);
         if (forReport) {
             return (on ? "on" : "off") + " six_ghz=" + count;
         }
         StringBuilder sb = new StringBuilder();
         sb.append("setting=").append(on ? "on" : "off").append(" shape=")
-                .append(shape(on, country, loaded).name().toLowerCase(java.util.Locale.ROOT));
+                .append(shape(on, country, loaded, wakeRefusal).name().toLowerCase(java.util.Locale.ROOT));
         if (loaded != null) {
             sb.append(" passed=").append(loaded.passed).append(" why=").append(loaded.why)
                     .append(" param=").append(loaded.param);
@@ -274,7 +370,7 @@ public final class SixGhz {
         }
         if (country != null) {
             sb.append(" six_ghz=").append(country.sixGhz).append('/').append(country.sixGhzListed)
-                    .append(" country=").append(country.effective);
+                    .append(" country=").append(country.effective).append(" sta6=").append(country.sta6);
         } else {
             sb.append(" six_ghz=?");
         }

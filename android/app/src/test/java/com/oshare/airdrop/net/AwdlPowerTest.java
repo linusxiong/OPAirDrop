@@ -174,6 +174,14 @@ public class AwdlPowerTest {
         // The same way twice: once.
         assertTrue(AwdlPower.Policy.shouldRestart(ealready, ealready, false, 1, false, false, false));
         assertFalse(AwdlPower.Policy.shouldRestart(ealready, ealready, true, 1, false, false, false));
+        // A start refused for the station's links: the STA's state, which no reload changes.
+        String coex = "link_up: RTNETLINK answers: Operation not permitted; stage=concurrency rc=-1; coex-refused: Wi-Fi"
+                + " multi-link (5 GHz + 6 GHz) conflicts with AirDrop's channel (reason=channels conns=sta:5180,sta:6455)";
+        assertFalse(AwdlPower.Policy.shouldRestart(coex, coex, false, 1, false, false, false));
+        assertEquals("AWDL wake failed 4 times in a row; automatic wake paused: Wi-Fi multi-link (5 GHz + 6 GHz)"
+                + " conflicts with AirDrop's channel", AwdlPower.Policy.pausedTitle(4, coex));
+        assertEquals("AWDL wake failed 4 times in a row; automatic wake paused",
+                AwdlPower.Policy.pausedTitle(4, "link_up: RTNETLINK answers: Device or resource busy"));
         // Two different failures are not a pattern.
         assertFalse(AwdlPower.Policy.shouldRestart(ealready, ebusy, false, 1, false, false, false));
         assertFalse(AwdlPower.Policy.shouldRestart(null, null, false, 1, false, false, false));

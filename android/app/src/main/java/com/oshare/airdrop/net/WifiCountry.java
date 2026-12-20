@@ -91,6 +91,11 @@ public final class WifiCountry {
         public final String awdl5745;
         public final String step;
         public final String boot;
+        /**
+         * The station's 6 GHz link when the script looked: {@code active}, {@code inactive}
+         * (associated, kept disabled by the driver while AirDrop's link is up) or {@code none}.
+         */
+        public final String sta6;
 
         private Status(java.util.Map<String, String> f) {
             effective = f.getOrDefault("effective", "?");
@@ -104,6 +109,7 @@ public final class WifiCountry {
             awdl5745 = f.getOrDefault("awdl_5745", "?");
             step = f.getOrDefault("step", "");
             boot = f.getOrDefault("boot", "");
+            sta6 = f.getOrDefault("sta6", "none");
         }
 
         /**

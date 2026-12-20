@@ -777,11 +777,11 @@ public final class FeaturePage {
                             "Leave it to the system's Wi-Fi configuration (default)",
                             "変更せず、システムの Wi-Fi 設定に従います（既定）",
                             "변경하지 않고 시스템 Wi-Fi 구성을 따릅니다(기본값)"),
-                    L10n.tr("装驱动时打开 6 GHz 频段；改动要重新装一次驱动才生效",
-                            "安裝驅動時開啟 6 GHz 頻段；變更需重新安裝一次驅動才生效",
-                            "Turn the 6 GHz band on when the driver loads; a change needs the driver reloaded",
-                            "ドライバの読み込み時に 6 GHz 帯をオンにします。変更にはドライバの再読み込みが必要です",
-                            "드라이버를 로드할 때 6GHz 대역을 켭니다. 변경하려면 드라이버를 다시 로드해야 합니다"),
+                    L10n.tr("装驱动时打开 6 GHz 频段；改动要重新装一次驱动才生效。隔空投送醒着时，Wi-Fi 可能退回一条链路、不用 6 GHz",
+                            "安裝驅動時開啟 6 GHz 頻段；變更需重新安裝一次驅動才生效。AirDrop 醒著時，Wi-Fi 可能退回一條鏈路、不用 6 GHz",
+                            "Turn the 6 GHz band on when the driver loads; a change needs the driver reloaded. While AirDrop is active, Wi-Fi may fall back to one link and leave 6 GHz unused",
+                            "ドライバの読み込み時に 6 GHz 帯をオンにします。変更にはドライバの再読み込みが必要です。AirDrop の動作中は Wi-Fi が 1 本のリンクに戻り、6 GHz を使わないことがあります",
+                            "드라이버를 로드할 때 6GHz 대역을 켭니다. 변경하려면 드라이버를 다시 로드해야 합니다. AirDrop이 활성인 동안에는 Wi-Fi가 한 링크로 돌아가 6GHz를 쓰지 않을 수 있습니다"),
                     this::onBandChoice);
         });
 
@@ -1641,7 +1641,8 @@ public final class FeaturePage {
 
     /** 那一行的副标题：现在的样子（SixGhz.sentence），建立在国家码的状态上。 */
     private String bandLine() {
-        return SixGhz.sentence(SixGhz.enabled(host), WifiCountry.readCurrent(host), SixGhz.readLoaded(host));
+        return SixGhz.sentence(SixGhz.enabled(host), WifiCountry.readCurrent(host), SixGhz.readLoaded(host),
+                SixGhz.readWakeRefusal(host));
     }
 
     private void refreshBandRow() {
@@ -1712,11 +1713,11 @@ public final class FeaturePage {
     private void confirmBand() {
         boolean reload = driverLoadedNow();
         String body = L10n.tr(
-                "只有 Wi-Fi 国家码允许的地方才能用 6 GHz。打开后手机的 Wi-Fi 可能会连到 6 GHz，或用多链路同时连 5 GHz 和 6 GHz。只在装着 OPAirDrop 驱动时有效，卸载驱动后恢复系统原样。是否符合所在地的无线电规定，由你自己负责。",
-                "只有 Wi-Fi 國家碼允許的地方才能用 6 GHz。開啟後手機的 Wi-Fi 可能會連到 6 GHz，或用多鏈路同時連 5 GHz 和 6 GHz。只在裝著 OPAirDrop 驅動時有效，卸載驅動後恢復系統原樣。是否符合所在地的無線電規定，由你自行負責。",
-                "6 GHz is only usable where the Wi-Fi country code allows it. The phone's Wi-Fi may then connect on 6 GHz, or as a multi-link connection on 5 GHz and 6 GHz at once. It applies only while the OPAirDrop driver is loaded; uninstalling the driver restores the system's own setting. You are responsible for following your local radio rules.",
-                "6 GHz は Wi-Fi 国コードが許可する場所でのみ使えます。オンにすると、端末の Wi-Fi が 6 GHz に、または 5 GHz と 6 GHz のマルチリンクで接続することがあります。OPAirDrop のドライバを読み込んでいる間だけ有効で、ドライバをアンインストールするとシステムの設定に戻ります。現地の電波法規に従う責任はご自身にあります。",
-                "6GHz는 Wi-Fi 국가 코드가 허용하는 곳에서만 쓸 수 있습니다. 켜면 휴대폰 Wi-Fi가 6GHz로, 또는 5GHz와 6GHz 멀티링크로 연결될 수 있습니다. OPAirDrop 드라이버가 로드되어 있을 때만 적용되며, 드라이버를 제거하면 시스템 설정으로 돌아갑니다. 현지 전파 규정을 지킬 책임은 사용자에게 있습니다.");
+                "只有 Wi-Fi 国家码允许的地方才能用 6 GHz。打开后手机的 Wi-Fi 可能会连到 6 GHz，或用多链路同时连 5 GHz 和 6 GHz；隔空投送醒着时，Wi-Fi 可能退回一条链路，6 GHz 就用不上。只在装着 OPAirDrop 驱动时有效，卸载驱动后恢复系统原样。是否符合所在地的无线电规定，由你自己负责。",
+                "只有 Wi-Fi 國家碼允許的地方才能用 6 GHz。開啟後手機的 Wi-Fi 可能會連到 6 GHz，或用多鏈路同時連 5 GHz 和 6 GHz；AirDrop 醒著時，Wi-Fi 可能退回一條鏈路，6 GHz 就用不上。只在裝著 OPAirDrop 驅動時有效，卸載驅動後恢復系統原樣。是否符合所在地的無線電規定，由你自行負責。",
+                "6 GHz is only usable where the Wi-Fi country code allows it. The phone's Wi-Fi may then connect on 6 GHz, or as a multi-link connection on 5 GHz and 6 GHz at once; while AirDrop is active, Wi-Fi may fall back to one link and leave 6 GHz unused. It applies only while the OPAirDrop driver is loaded; uninstalling the driver restores the system's own setting. You are responsible for following your local radio rules.",
+                "6 GHz は Wi-Fi 国コードが許可する場所でのみ使えます。オンにすると、端末の Wi-Fi が 6 GHz に、または 5 GHz と 6 GHz のマルチリンクで接続することがあります。AirDrop の動作中は Wi-Fi が 1 本のリンクに戻り、6 GHz が使われないことがあります。OPAirDrop のドライバを読み込んでいる間だけ有効で、ドライバをアンインストールするとシステムの設定に戻ります。現地の電波法規に従う責任はご自身にあります。",
+                "6GHz는 Wi-Fi 국가 코드가 허용하는 곳에서만 쓸 수 있습니다. 켜면 휴대폰 Wi-Fi가 6GHz로, 또는 5GHz와 6GHz 멀티링크로 연결될 수 있으며, AirDrop이 활성인 동안에는 Wi-Fi가 한 링크로 돌아가 6GHz를 쓰지 않을 수 있습니다. OPAirDrop 드라이버가 로드되어 있을 때만 적용되며, 드라이버를 제거하면 시스템 설정으로 돌아갑니다. 현지 전파 규정을 지킬 책임은 사용자에게 있습니다.");
         bandDialog(L10n.tr("打开 6 GHz 频段？", "開啟 6 GHz 頻段？", "Turn the 6 GHz band on?",
                         "6 GHz 帯をオンにしますか？", "6GHz 대역을 켤까요?"),
                 reload ? body + "\n\n" + reloadNotice() : body,
