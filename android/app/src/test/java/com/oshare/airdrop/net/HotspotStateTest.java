@@ -70,4 +70,27 @@ public class HotspotStateTest {
         assertTrue(HotspotState.isAirdropActive(false, false, false, true, false));
         assertTrue(HotspotState.isAirdropActive(false, false, false, false, true));
     }
+
+    /** Closing a hotspot (DISABLING, or DISABLED after it really ran) is not a failed start. */
+    @Test
+    public void onlyAHotspotThatNeverCameUpCountsAsAFailedStart() {
+        long now = 100_000L;
+        assertTrue(HotspotState.failedStart(HotspotState.WIFI_AP_STATE_FAILED, true, 0L, now));
+        assertTrue(HotspotState.failedStart(HotspotState.WIFI_AP_STATE_DISABLED, false, now - 2_000L, now));
+        assertFalse(HotspotState.failedStart(HotspotState.WIFI_AP_STATE_DISABLED, true, now - 2_000L, now));
+        assertFalse(HotspotState.failedStart(HotspotState.WIFI_AP_STATE_DISABLED, false, now - 7_000L, now));
+        assertFalse(HotspotState.failedStart(HotspotState.WIFI_AP_STATE_DISABLED, false, 0L, now));
+        assertFalse(HotspotState.failedStart(HotspotState.WIFI_AP_STATE_DISABLING, false, now - 2_000L, now));
+    }
+
+    /** Only a 2.4 GHz-only hotspot can share the radio with AirDrop, and only without a third channel. */
+    @Test
+    public void onlyA24GhzHotspotWithoutAThirdChannelIsCompatible() {
+        assertFalse(HotspotState.configuredBandConflicts(true, 0));
+        assertFalse(HotspotState.configuredBandConflicts(true, 2437));
+        assertFalse(HotspotState.configuredBandConflicts(true, 5745));
+        assertTrue(HotspotState.configuredBandConflicts(true, 5180));
+        assertTrue(HotspotState.configuredBandConflicts(true, 5955));
+        assertTrue(HotspotState.configuredBandConflicts(false, 0));
+    }
 }

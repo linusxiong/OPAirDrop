@@ -112,9 +112,29 @@ public final class CoexArbiter {
 
     private CoexArbiter() {}
 
-    /** 热点状态变化广播到来时立即清空频率缓存，确保下一次判定读到最新信道。 */
+    /**
+     * 热点状态变化广播到来时立即清空频率缓存，确保下一次判定读到最新信道。
+     *
+     * <p>「上一次 iw dev 成功、没有 AP」也一起忘掉（upstream 0187e55）：否则刚变化之后、重新探测之前，
+     * {@link #evaluateHotspotHardConflict} 会照着旧的「无 AP」直接答「不冲突」。
+     */
     public static void invalidateCache() {
         lastProbeAt = 0L;
+        lastProbeOk = false;
+        cachedApFreq = 0;
+    }
+
+    /**
+     * 系统里配置的热点频段与隔空投送冲突吗（upstream 5348dd4）。热点启动失败或关闭时用来滤掉可以共存的
+     * 2.4 GHz 热点：只有明确读到纯 2.4 GHz、且 STA 没占着 149 以外的 5 GHz / 6 GHz 时才答「不冲突」，
+     * 其余（读不到、5 GHz、6 GHz、多频段）一律按冲突。
+     */
+    public static boolean isConfiguredHotspotConflict(Context context) {
+        if (context == null) {
+            return true;
+        }
+        int staFreq = cachedStaFreq > 0 ? cachedStaFreq : readStaFrequency(context);
+        return HotspotState.configuredBandConflicts(readSoftApBand(context) == SOFTAP_BAND_2GHZ, staFreq);
     }
 
     /** 返回最近一次 iw dev 探测到的实时 AP 频率（0 表示当前无活跃 AP 接口）。 */
@@ -419,6 +439,10 @@ public final class CoexArbiter {
         cachedApFreq = apFreq;
         cachedStaFreq = staFreq;
         lastProbeAt = SystemClock.uptimeMillis();
+        if (apFreq > 0) {
+            // 量到了真在工作的 AP 信道：这一轮热点确实开起来过，之后的 DISABLED 是关闭不是启动失败。
+            HotspotState.markReachedEnabled();
+        }
         Log.i(TAG, "coex-arbiter| iw dev probe ok=" + ok + " apFreq=" + apFreq + " staFreq=" + staFreq);
     }
 
@@ -464,6 +488,9 @@ public final class CoexArbiter {
                                 disableHotspotAndRun(app, p.onResolved);
                             }
                         } else {
+                            // 用户点了「取消」：清掉反向弹窗的冷却，不然他接着在设置里再开一次热点，
+                            // 那次失败会被 3.5 秒冷却吞掉、什么也不弹（upstream 5348dd4）。
+                            lastYieldDialogAt = 0L;
                             if ("airdrop_active_ap".equals(p.conflictType)) {
                                 // 用户取消切换到 5G 热点 -> 关掉刚才刚开启的冲突热点，保留隔空投送
                                 disableHotspotAndRun(app, null);

@@ -80,6 +80,39 @@ public final class HotspotState {
 
     private HotspotState() {}
 
+    /** 量到真实工作中的 AP 信道时补记「这一轮已经开起来过」，关闭热点时就不会被当成启动失败。 */
+    static void markReachedEnabled() {
+        reachedEnabledSinceEnabling = true;
+        lastEnablingAt = 0L;
+    }
+
+    /**
+     * 这次 DISABLED / FAILED 是不是「热点没开起来」（upstream 5348dd4）。
+     *
+     * <p>FAILED 永远是。DISABLED 只有在 ENABLING 之后 6 秒内、而且这一轮从没真正开起来过时才是。
+     * DISABLING（10）是在正常关闭一个已经开着的热点，永远不是——以前它和 DISABLED 走同一支，关掉一个
+     * 2.4 GHz 热点也可能弹出「关闭隔空投送以开启热点」。
+     */
+    static boolean failedStart(int state, boolean reachedEnabled, long enablingAt, long now) {
+        if (state == WIFI_AP_STATE_FAILED) {
+            return true;
+        }
+        return state == WIFI_AP_STATE_DISABLED && !reachedEnabled && enablingAt != 0L
+                && (now - enablingAt) <= 6000L;
+    }
+
+    /**
+     * {@link CoexArbiter#isConfiguredHotspotConflict} 的判据（纯逻辑，放在这里是为了能在 JVM 单测里调用）。
+     * 只有纯 2.4 GHz 热点可能共存：2.4 GHz SAP + 5745 AWDL 走 DBS；STA 再占一个 5 GHz 非 149 或 6 GHz
+     * 信道就是三个信道，超限。
+     */
+    static boolean configuredBandConflicts(boolean band24Only, int staFreq) {
+        if (!band24Only) {
+            return true;
+        }
+        return staFreq >= 5180 && staFreq != 5745;
+    }
+
     /** 严格判定：只有 SoftAP 真正处于已启用态（13）才算热点冲突生效。 */
     public static boolean isEnabledApState(int wifiApState) {
         return wifiApState == WIFI_AP_STATE_ENABLED;
@@ -185,22 +218,22 @@ public final class HotspotState {
                                     Log.i(TAG, "hotspot| 忽略瞬态 state=13（iw dev 无活跃 AP 信道，等待结果）");
                                 }
                             });
+                        } else if (state == WIFI_AP_STATE_DISABLING) {
+                            // 正在关一个开着的热点：这一轮算开起来过，不是启动失败。
+                            reachedEnabledSinceEnabling = true;
+                            lastEnablingAt = 0L;
+                            broadcastActive = Boolean.FALSE;
+                            update(app, false, "broadcast state=" + state);
                         } else if (state == WIFI_AP_STATE_DISABLED
-                                || state == WIFI_AP_STATE_FAILED
-                                || state == WIFI_AP_STATE_DISABLING) {
-                            long enablingAt = lastEnablingAt;
-                            boolean failedStart = (state == WIFI_AP_STATE_FAILED)
-                                    || (state == WIFI_AP_STATE_DISABLED
-                                    && !reachedEnabledSinceEnabling
-                                    && enablingAt != 0L
-                                    && (SystemClock.uptimeMillis() - enablingAt) <= 6000L);
-                            if (state != WIFI_AP_STATE_DISABLING) {
-                                lastEnablingAt = 0L;
-                            }
+                                || state == WIFI_AP_STATE_FAILED) {
+                            boolean failedStart = failedStart(state, reachedEnabledSinceEnabling,
+                                    lastEnablingAt, SystemClock.uptimeMillis());
+                            lastEnablingAt = 0L;
                             broadcastActive = Boolean.FALSE;
                             update(app, false, "broadcast state=" + state);
                             if (failedStart && !CoexArbiter.isSuppressingYieldDialog()) {
-                                if (isAirdropActive(app)) {
+                                // 2.4 GHz 热点能与隔空投送共存：它失败了不是我们的事，不弹反向窗。
+                                if (isAirdropActive(app) && CoexArbiter.isConfiguredHotspotConflict(app)) {
                                     Log.i(TAG, "hotspot| 检测到热点开启失败(state=" + state
                                             + ")且隔空投送活跃 -> 触发反向系统弹窗");
                                     CoexArbiter.requestYieldForHotspot(app);
