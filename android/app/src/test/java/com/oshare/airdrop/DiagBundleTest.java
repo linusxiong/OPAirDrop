@@ -183,12 +183,12 @@ public class DiagBundleTest {
         assertTrue(entries.containsKey("daemon/boot-module.log"));
         assertTrue(entries.containsKey("logs/airdrop-2026-12-11.log"));
 
-        assertTrue(entries.get("snapshot.txt").contains("aa:bb:cc:**:**:**"));
+        assertTrue(entries.get("snapshot.txt").contains("peer=**:**:**:**:**:**#"));
         assertTrue(entries.get("dmesg.log").contains("fe80::****%awdltun0"));
-        assertTrue(entries.get("daemon/awdld.log").contains("aa:bb:cc:**:**:**"));
+        assertTrue(entries.get("daemon/awdld.log").contains("peer=**:**:**:**:**:**#"));
         assertTrue(entries.get("daemon/awdld.log").contains("fe80::****%awdltun0"));
         assertTrue(entries.get("daemon/guard.log").contains("192.168.*.*"));
-        assertTrue(entries.get("daemon/boot-module.log").contains("aa:bb:cc:**:**:**"));
+        assertTrue(entries.get("daemon/boot-module.log").contains("peer=**:**:**:**:**:**#"));
         assertTrue(entries.get("settings.conf").contains("device.name=<REDACTED>"));
         assertFalse(entries.get("settings.conf").contains("AlicePhone"));
         assertTrue(entries.get("logs/airdrop-2026-12-11.log").contains("192.168.*.*"));
@@ -235,7 +235,7 @@ public class DiagBundleTest {
         }
 
         assertTrue(entries.containsKey("pstore.log"));
-        assertTrue(entries.get("pstore.log").contains("Kernel panic peer=aa:bb:cc:**:**:**"));
+        assertTrue(entries.get("pstore.log").contains("Kernel panic peer=**:**:**:**:**:**#"));
     }
 
     /**
@@ -322,7 +322,7 @@ public class DiagBundleTest {
         }
         assertFalse(entries.containsKey("pstore.log"));
         assertTrue(entries.keySet().toString(), entries.containsKey(DiagBundle.CRASH_LOG_ENTRY));
-        assertTrue(entries.get(DiagBundle.CRASH_LOG_ENTRY).contains("Kernel panic peer=aa:bb:cc:**:**:**"));
+        assertTrue(entries.get(DiagBundle.CRASH_LOG_ENTRY).contains("Kernel panic peer=**:**:**:**:**:**#"));
     }
 
     /** The snapshot says whether the running daemon is the packaged binary (device phase 5). */
@@ -359,55 +359,114 @@ public class DiagBundleTest {
         }
     }
 
+    /** The run tokens out, so that what a line masks to can be compared. */
+    private static String untokened(String s) {
+        return s.replaceAll("#[0-9a-f]{4}", "#t");
+    }
+
     /**
      * Device phase 4: a bundle line carried the associated network's BSSID in the driver's half
      * masked form ({@code MAC:<oui>:**:**:<last>}, four of six octets). Every form qcacld prints
      * (QDF_MAC_ADDR_FMT {@code %02x:%02x:%02x:**:**:%02x} after a key, after a word with no space,
      * run into the next word; the older {@code %02x:**:**:**:%02x:%02x}), and full MACs right after
-     * a key, come out as full MACs do: the first three octets, then {@code **:**:**}. The lines are
-     * the phone's, with made-up addresses.
+     * a key, are masked as full MACs are (phase 5): a global address keeps its OUI, a locally
+     * administered one ({@code 12}, {@code 66}, {@code 8e}: bit 1 set) shows no octet; each carries
+     * its run's token. The lines are the phone's, with made-up addresses.
      */
     @Test
     public void halfMaskedMacsAreMaskedLikeFullOnes() {
+        String local = "**:**:**:**:**:**#t";
         String[][] lines = {
                 {"[38968.388125] [ip][0xae40a48c71][20:46:21.492261] peach_v2: [25627:I:HDD] wlan_hdd_wondertap_init:"
                         + " Self MAC:12:34:56:**:**:a6 freq:5745 bandwidth:2",
-                        "Self MAC:12:34:56:**:**:** freq:5745"},
+                        "Self MAC:" + local + " freq:5745"},
                 {"[38966.259331] [soft_i][0xae3e34e0df][20:46:19.363467] peach_v2: [0:I:WMA] wma_wow_parse_data_pkt:"
-                        + " Src_mac: 12:34:56:**:**:a6, Dst_mac: 66:55:44:**:**:a7",
-                        "Src_mac: 12:34:56:**:**:**, Dst_mac: 66:55:44:**:**:**"},
+                        + " Src_mac: 12:34:56:**:**:a6, Dst_mac: 8c:8b:5b:**:**:a7",
+                        "Src_mac: " + local + ", Dst_mac: 8c:8b:5b:**:**:**#t"},
                 {"[38974.966336] [schedu][0xae482bc248][20:46:28.070472] peach_v2: [19308:I:PE] Deauth TX: vdev 2 seq_num"
                         + " 2078 reason 3 waitForAck 1 to 12:34:56:**:**:a6 from 66:55:44:**:**:a7",
-                        "to 12:34:56:**:**:** from 66:55:44:**:**:**"},
+                        "to " + local + " from " + local},
                 {"[38975.055971] [schedu][0xae484604c9][20:46:28.160106] peach_v2: [19308:I:OSIF] wlan0(vdevid-2):"
-                        + " 12:34:56:**:**:a6 locally-generated disconnect 66:55:44:**:**:a7 cmid 0xd020002 src 5 reason:3",
-                        "wlan0(vdevid-2): 12:34:56:**:**:** locally-generated disconnect 66:55:44:**:**:** cmid"},
+                        + " 8c:8b:5b:**:**:a6 locally-generated disconnect 66:55:44:**:**:a7 cmid 0xd020002 src 5 reason:3",
+                        "wlan0(vdevid-2): 8c:8b:5b:**:**:**#t locally-generated disconnect " + local + " cmid"},
                 {"[38975.159717] [schedu][0xae486469c7][20:46:28.263852] peach_v2: [19308:E:IPA] wlan_ipa_cleanup_iface:"
-                        + " net:0000000000000000 mode:0 MAC:12:34:56:**:**:a6 id:2",
-                        "mode:0 MAC:12:34:56:**:**:** id:2"},
+                        + " net:0000000000000000 mode:0 MAC:8e:8b:5b:**:**:a6 id:2",
+                        "mode:0 MAC:" + local + " id:2"},
                 {"[39349.950555] peach_v2: [0:I:QDF] EAPOL-4 TX: SA:12:34:56:**:**:a6 DA:8c:8b:5b:**:**:a7 seq 4",
-                        "SA:12:34:56:**:**:** DA:8c:8b:5b:**:**:** seq 4"},
-                {"peach_v2: wlan_mlo_peer_create: MLD ID 0 ML Peer 12:34:56:**:**:a6Assoc req received on non-assoc"
+                        "SA:" + local + " DA:8c:8b:5b:**:**:**#t seq 4"},
+                {"peach_v2: wlan_mlo_peer_create: MLD ID 0 ML Peer 8c:34:56:**:**:a6Assoc req received on non-assoc"
                         + " peer66:55:44:**:**:a7",
-                        "ML Peer 12:34:56:**:**:**Assoc req received on non-assoc peer66:55:44:**:**:**"},
-                {"peach_v2: dp_peer_find: peer:12:34:56:**:**:a6doesn't exist",
-                        "peer:12:34:56:**:**:**doesn't exist"},
-                {"peach_v2: lim_delete_sta: Delete STA with RC:5 subtype:0 MAC::12:34:56:**:**:a6",
-                        "MAC::12:34:56:**:**:**"},
-                {"peach_v2: old QDF form peer 12:**:**:**:56:a6 left", "peer 12:**:**:**:**:** left"},
-                {"peach_v2: hdd_softap: Modify ACL mac:12:34:56:78:9a:bc type: 1 cmd: 2", "mac:12:34:56:**:**:** type: 1"},
-                {"wonder: peer 12:34:56:78:9a:bc: added", "peer 12:34:56:**:**:**: added"}};
+                        "ML Peer 8c:34:56:**:**:**#tAssoc req received on non-assoc peer" + local},
+                {"peach_v2: dp_peer_find: peer:12:34:56:**:**:a6doesn't exist", "peer:" + local + "doesn't exist"},
+                {"peach_v2: lim_delete_sta: Delete STA with RC:5 subtype:0 MAC::12:34:56:**:**:a6", "MAC::" + local},
+                {"peach_v2: old QDF form peer 12:**:**:**:56:a6 left", "peer " + local + " left"},
+                {"peach_v2: old QDF form peer a4:**:**:**:56:a6 left", "peer a4:**:**:**:**:**#t left"},
+                {"peach_v2: hdd_softap: Modify ACL mac:12:34:56:78:9a:bc type: 1 cmd: 2", "mac:" + local + " type: 1"},
+                {"peach_v2: hdd_softap: Modify ACL mac:a4:34:56:78:9a:bc type: 1 cmd: 2", "mac:a4:34:56:**:**:**#t type: 1"},
+                {"wonder: peer 12:34:56:78:9a:bc: added", "peer " + local + ": added"}};
         for (String[] l : lines) {
-            String out = DiagSanitizer.sanitizeText(l[0]);
+            String out = untokened(DiagSanitizer.sanitizeText(l[0]));
             assertTrue(out, out.contains(l[1]));
-            assertFalse(out, out.contains(":a6") || out.contains(":a7") || out.contains("78:9a"));
+            assertFalse(out, out.contains(":a6") || out.contains(":a7") || out.contains("78:9a") || out.contains("12:34")
+                    || out.contains("66:55") || out.contains("8e:8b"));
             // The same rules in an automatic report.
-            assertTrue(l[0], com.oshare.airdrop.crash.Scrub.text(l[0]).contains(l[1]));
+            assertTrue(l[0], untokened(com.oshare.airdrop.crash.Scrub.text(l[0])).contains(l[1]));
         }
         // What is not an address stays: timestamps, the AWDL BSSID, broadcast, a longer hex run's head.
         String keep = "[20:46:21.492261] addr 00:25:00:ff:94:73 dst ff:ff:ff:ff:ff:ff seq=12:34:56";
         assertEquals(keep, DiagSanitizer.sanitizeText(keep));
-        assertEquals("already 12:34:56:**:**:** masked", DiagSanitizer.sanitizeText("already 12:34:56:**:**:** masked"));
+        // What this class masked stays as it is; a local address that still shows octets does not.
+        assertEquals("already a4:83:e7:**:**:**#1f2e masked", DiagSanitizer.sanitizeText("already a4:83:e7:**:**:**#1f2e masked"));
+        assertEquals("already **:**:**:**:**:**#1f2e masked", DiagSanitizer.sanitizeText("already **:**:**:**:**:**#1f2e masked"));
+        assertEquals("old " + local + " shape", untokened(DiagSanitizer.sanitizeText("old 12:34:56:**:**:** shape")));
+    }
+
+    /**
+     * Phase 5: a locally administered address -- the phone's randomised wlan MAC, a private BSSID --
+     * has no vendor in its first three octets, only half of a random identifier: it shows no octet.
+     * A global one keeps its OUI. Each masked address carries a token that is the same for the
+     * same address within one run (one bundle: every entry of it) and unrelated across runs.
+     */
+    @Test
+    public void localAddressesShowNothingAndATokenTellsTheSamePeerWithinARun() throws Exception {
+        String text = "peer=a4:83:e7:11:22:33 join\nself=da:a1:19:44:55:66 bssid 02:11:22:33:44:55\n"
+                + "peer=a4:83:e7:11:22:33 leave\nother=8e:8b:5b:**:**:a6 again=8e:8b:5b:**:**:a6\n";
+        String out = DiagSanitizer.sanitizeText(text);
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\*\\*|[0-9a-f]{2}):(\\*\\*|[0-9a-f]{2}):"
+                + "(\\*\\*|[0-9a-f]{2}):\\*\\*:\\*\\*:\\*\\*#([0-9a-f]{4})").matcher(out);
+        java.util.List<String> masks = new java.util.ArrayList<>();
+        while (m.find()) {
+            masks.add(m.group());
+        }
+        assertEquals(out, 6, masks.size());
+        assertTrue(out, masks.get(0).startsWith("a4:83:e7:**:**:**#"));
+        assertTrue(out, masks.get(1).startsWith("**:**:**:**:**:**#") && masks.get(2).startsWith("**:**:**:**:**:**#"));
+        assertEquals("the same peer, the same token", masks.get(0), masks.get(3));
+        assertEquals(masks.get(4), masks.get(5));
+        assertTrue(out, masks.get(4).startsWith("**:**:**:**:**:**#"));
+        java.util.Set<String> distinct = new java.util.HashSet<>(Arrays.asList(masks.get(0), masks.get(1), masks.get(2), masks.get(4)));
+        assertTrue(out, distinct.size() >= 3);
+        assertFalse(out, out.contains("da:a1") || out.contains("02:11") || out.contains("8e:8b"));
+        // Another run: another token for the same peer (four runs never all agree).
+        java.util.Set<String> across = new java.util.HashSet<>();
+        for (int i = 0; i < 4; i++) {
+            across.add(DiagSanitizer.sanitizeText("peer=a4:83:e7:11:22:33"));
+        }
+        assertTrue(across.toString(), across.size() > 1);
+        // One bundle is one run: its entries agree.
+        byte[] zip = DiagBundle.buildZipBytes("snap peer=a4:83:e7:11:22:33\n", "dmesg peer=a4:83:e7:11:22:33\n", "",
+                Arrays.asList(), new LinkedHashMap<>(), "", "");
+        Map<String, String> entries = new LinkedHashMap<>();
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(zip))) {
+            ZipEntry e;
+            while ((e = zis.getNextEntry()) != null) {
+                entries.put(e.getName(), new String(zis.readAllBytes(), StandardCharsets.UTF_8));
+            }
+        }
+        String inSnap = entries.get("snapshot.txt").replaceAll("(?s).*peer=(\\S+).*", "$1");
+        String inDmesg = entries.get("dmesg.log").replaceAll("(?s).*peer=(\\S+).*", "$1");
+        assertTrue(inSnap, inSnap.startsWith("a4:83:e7:**:**:**#"));
+        assertEquals(inSnap, inDmesg);
     }
 
     /**
@@ -419,7 +478,7 @@ public class DiagBundleTest {
         String connecting = "[39349.950555] [schedu][0xaff54e6a84][20:52:43.054689] peach_v2: [19308:I:CMN_MLME] vdev 1"
                 + " cm_id 0xc010001: Connecting to My Home Wi-Fi 5G 12:34:56:**:**:a6 rssi -49 freq 5180 phymode 39 akm 0x400";
         String out = DiagSanitizer.sanitizeText(connecting);
-        assertTrue(out, out.contains("Connecting to <REDACTED> 12:34:56:**:**:** rssi -49 freq 5180"));
+        assertTrue(out, untokened(out).contains("Connecting to <REDACTED> **:**:**:**:**:**#t rssi -49 freq 5180"));
         assertFalse(out, out.contains("Home") || out.contains(":a6"));
         String req = "peach_v2: [2890:I:OSIF] connect req for wlan0(vdevid-1) freq 5180 SSID My Home Wi-Fi auth type 0"
                 + " WPA ver 2 n_akm 1";

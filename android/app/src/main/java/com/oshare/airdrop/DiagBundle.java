@@ -327,21 +327,23 @@ public final class DiagBundle {
             }
         }
 
-        byte[][] sanitizedLogBytes = sanitizeLogsParallel(logRawContents, totalLogBytes);
+        // One sanitizer run for the whole bundle: an address has one token in every entry of it.
+        DiagSanitizer.Run run = DiagSanitizer.newRun();
+        byte[][] sanitizedLogBytes = sanitizeLogsParallel(logRawContents, totalLogBytes, run);
 
         int initCap = Math.min(4 * 1024 * 1024, Math.max(64 * 1024, totalLogBytes / 4));
         ByteArrayOutputStream baos = new ByteArrayOutputStream(initCap);
         try (ZipOutputStream zos = new ZipOutputStream(baos)) {
             zos.setLevel(Deflater.BEST_SPEED);
             writeUtf8Entry(zos, "snapshot.txt",
-                    DiagSanitizer.sanitizeText(snapshotText != null ? snapshotText : ""));
+                    DiagSanitizer.sanitizeText(snapshotText != null ? snapshotText : "", run));
             writeUtf8Entry(zos, "dmesg.log",
-                    DiagSanitizer.sanitizeText(dmesgText != null ? dmesgText : ""));
+                    DiagSanitizer.sanitizeText(dmesgText != null ? dmesgText : "", run));
             if (pstoreText != null && !pstoreText.isEmpty()) {
-                writeUtf8Entry(zos, "pstore.log", DiagSanitizer.sanitizeText(pstoreText));
+                writeUtf8Entry(zos, "pstore.log", DiagSanitizer.sanitizeText(pstoreText, run));
             }
             if (crashLogsText != null && !crashLogsText.isEmpty()) {
-                writeUtf8Entry(zos, CRASH_LOG_ENTRY, DiagSanitizer.sanitizeText(crashLogsText));
+                writeUtf8Entry(zos, CRASH_LOG_ENTRY, DiagSanitizer.sanitizeText(crashLogsText, run));
             }
             if (settingsText != null && !settingsText.isEmpty()) {
                 writeUtf8Entry(zos, "settings.conf",
@@ -358,7 +360,7 @@ public final class DiagBundle {
                     if (!usedNames.add(path)) {
                         continue;
                     }
-                    writeUtf8Entry(zos, path, DiagSanitizer.sanitizeText(content));
+                    writeUtf8Entry(zos, path, DiagSanitizer.sanitizeText(content, run));
                 }
             }
             for (int i = 0; i < logPaths.size(); i++) {
@@ -371,7 +373,7 @@ public final class DiagBundle {
         return baos.toByteArray();
     }
 
-    private static byte[][] sanitizeLogsParallel(List<byte[]> rawContents, int totalBytes) {
+    private static byte[][] sanitizeLogsParallel(List<byte[]> rawContents, int totalBytes, DiagSanitizer.Run run) {
         int n = rawContents.size();
         byte[][] out = new byte[n][];
         if (n == 0) {
@@ -383,7 +385,7 @@ public final class DiagBundle {
         if (threads <= 1) {
             for (int i = 0; i < n; i++) {
                 String raw = new String(rawContents.get(i), StandardCharsets.UTF_8);
-                out[i] = DiagSanitizer.sanitizeText(raw).getBytes(StandardCharsets.UTF_8);
+                out[i] = DiagSanitizer.sanitizeText(raw, run).getBytes(StandardCharsets.UTF_8);
             }
             return out;
         }
@@ -393,7 +395,7 @@ public final class DiagBundle {
             final byte[] rawBytes = rawContents.get(i);
             futures.add(pool.submit(() -> {
                 String raw = new String(rawBytes, StandardCharsets.UTF_8);
-                return DiagSanitizer.sanitizeText(raw).getBytes(StandardCharsets.UTF_8);
+                return DiagSanitizer.sanitizeText(raw, run).getBytes(StandardCharsets.UTF_8);
             }));
         }
         try {
@@ -403,10 +405,10 @@ public final class DiagBundle {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     String raw = new String(rawContents.get(i), StandardCharsets.UTF_8);
-                    out[i] = DiagSanitizer.sanitizeText(raw).getBytes(StandardCharsets.UTF_8);
+                    out[i] = DiagSanitizer.sanitizeText(raw, run).getBytes(StandardCharsets.UTF_8);
                 } catch (ExecutionException e) {
                     String raw = new String(rawContents.get(i), StandardCharsets.UTF_8);
-                    out[i] = DiagSanitizer.sanitizeText(raw).getBytes(StandardCharsets.UTF_8);
+                    out[i] = DiagSanitizer.sanitizeText(raw, run).getBytes(StandardCharsets.UTF_8);
                 }
             }
         } finally {

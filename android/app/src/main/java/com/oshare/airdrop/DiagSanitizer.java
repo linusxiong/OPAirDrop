@@ -88,8 +88,32 @@ public final class DiagSanitizer {
 
     private DiagSanitizer() {}
 
-    /** 对任意日志、dmesg 或快照文本执行脱敏。 */
+    /**
+     * One sanitizer run: the salt of the tokens masked addresses carry. The same address gets the
+     * same token within a run -- "the same peer on two lines" stays readable -- and an unrelated
+     * one in another run (every bundle, every report field), so tokens say nothing across them.
+     */
+    public static final class Run {
+        final byte[] salt;
+
+        private Run(byte[] salt) {
+            this.salt = salt;
+        }
+    }
+
+    public static Run newRun() {
+        byte[] salt = new byte[16];
+        new java.security.SecureRandom().nextBytes(salt);
+        return new Run(salt);
+    }
+
+    /** 对任意日志、dmesg 或快照文本执行脱敏，自成一次 run。 */
     public static String sanitizeText(String raw) {
+        return sanitizeText(raw, null);
+    }
+
+    /** As {@link #sanitizeText(String)}, its address tokens from {@code run} (null: a run of its own). */
+    public static String sanitizeText(String raw, Run run) {
         if (raw == null || raw.isEmpty()) {
             return "";
         }
@@ -162,7 +186,10 @@ public final class DiagSanitizer {
                     s = maskEmails(s);
                 }
                 if (needMac) {
-                    s = maskMacs(s);
+                    if (run == null) {
+                        run = newRun();
+                    }
+                    s = maskMacs(s, run);
                 }
                 if (needIpv6) {
                     s = maskIpv6(s);
@@ -418,13 +445,39 @@ public final class DiagSanitizer {
         return sb.toString();
     }
 
-    /** Full MACs, then the driver's half-masked ones; both as {@code aa:bb:cc:**:**:**}. */
-    private static String maskMacs(String input) {
-        String s = maskFullMacs(input);
-        return s.indexOf("**") >= 0 ? maskPartMacs(s) : s;
+    /**
+     * Full MACs, then the driver's half-masked ones. A globally administered address keeps its
+     * OUI -- the vendor helps a diagnosis and names no one -- as {@code aa:bb:cc:**:**:**#t}; a
+     * locally administered one (bit 1 of the first octet: randomised, a virtual interface, a
+     * private BSSID) has no vendor in those octets, only half of a random identifier, and shows
+     * none: {@code **:**:**:**:**:**#t}. {@code #t} is the run's token for the address.
+     */
+    private static String maskMacs(String input, Run run) {
+        String s = maskFullMacs(input, run);
+        return s.indexOf("**") >= 0 ? maskPartMacs(s, run) : s;
     }
 
-    private static String maskPartMacs(String input) {
+    /** {@code mac} masked as {@link #maskMacs} says; its first octet decides, and it must show it. */
+    static String maskAddress(String mac, Run run) {
+        String first = mac.substring(0, 2);
+        boolean local = "**".equals(first) || (Integer.parseInt(first, 16) & 0x02) != 0;
+        String token = "#" + token(mac.toLowerCase(java.util.Locale.ROOT), run);
+        return (local ? "**:**:**" : mac.substring(0, 8)) + ":**:**:**" + token;
+    }
+
+    /** Four hex digits of HMAC-SHA256(run's salt, address). */
+    private static String token(String address, Run run) {
+        try {
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(run.salt, "HmacSHA256"));
+            byte[] h = mac.doFinal(address.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            return String.format(java.util.Locale.ROOT, "%02x%02x", h[0] & 0xff, h[1] & 0xff);
+        } catch (java.security.GeneralSecurityException noHmac) {
+            return "??";
+        }
+    }
+
+    private static String maskPartMacs(String input, Run run) {
         Matcher m = PART_MAC_PATTERN.matcher(input);
         if (!m.find()) {
             return input;
@@ -433,14 +486,19 @@ public final class DiagSanitizer {
         int last = 0;
         do {
             String tail = m.group(2);
-            if (m.group(0).indexOf("**") < 0 || "**:**:**".equals(tail)) {
+            String first = m.group(0).substring(0, 2);
+            // Already masked as this class masks: a global address's OUI, or nothing at all. A
+            // local one that still shows octets is masked again.
+            boolean done = "**:**:**".equals(tail)
+                    && ("**".equals(first) || (Integer.parseInt(first, 16) & 0x02) == 0);
+            if (m.group(0).indexOf("**") < 0 || done) {
                 continue;
             }
             if (sb == null) {
                 sb = new StringBuilder(input.length());
             }
             sb.append(input, last, m.start());
-            sb.append(m.group(1)).append(":**:**:**");
+            sb.append(maskAddress(m.group(0), run));
             last = m.end();
         } while (m.find());
         if (sb == null) {
@@ -450,7 +508,7 @@ public final class DiagSanitizer {
         return sb.toString();
     }
 
-    private static String maskFullMacs(String input) {
+    private static String maskFullMacs(String input, Run run) {
         Matcher m = MAC_PATTERN.matcher(input);
         if (!m.find()) {
             return input;
@@ -466,7 +524,7 @@ public final class DiagSanitizer {
                 sb = new StringBuilder(input.length());
             }
             sb.append(input, last, m.start());
-            sb.append(m.group(1)).append(":**:**:**");
+            sb.append(maskAddress(full, run));
             last = m.end();
         } while (m.find());
         if (sb == null) {
