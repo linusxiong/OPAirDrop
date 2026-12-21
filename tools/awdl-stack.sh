@@ -2982,7 +2982,7 @@ cmd_country() {
             # code this app set in this boot is cleared -- the framework's override may be someone
             # else's, and after a reboot ours is gone anyway. Records
             # of other boots go too.
-            if ! our_country >/dev/null; then
+            if ! _cc_ours=$(our_country); then
                 for _ccd in $(stop_marker_dirs); do rm -f "$_ccd/$COUNTRY_FILE"; done
                 COUNTRY_STEP=clear-not-ours
                 say 'COUNTRY_CLEAR_SKIPPED no code of ours in this boot; nothing cleared'
@@ -2990,6 +2990,18 @@ cmd_country() {
                 return 0
             fi
             country_lock || return 23
+            # Ours only while the framework still has it: something else may have forced another
+            # code since (a test build set US, then the phone's configuration forced JP) -- that
+            # one is not ours to clear. Read under the lock, next to the change.
+            _cc_fw=$(framework_country)
+            if [ "$_cc_fw" != "$_cc_ours" ]; then
+                stack_unlock
+                for _ccd in $(stop_marker_dirs); do rm -f "$_ccd/$COUNTRY_FILE"; done
+                COUNTRY_STEP=clear-not-ours
+                say "COUNTRY_CLEAR_SKIPPED the framework has ${_cc_fw:-no readable code}, not the $_cc_ours this app set; nothing cleared"
+                country_status
+                return 0
+            fi
             _cc_out=$(cmd wifi force-country-code disabled 2>&1)
             _cc_rc=$?
             if [ "$_cc_rc" != 0 ] || country_refused "$_cc_out"; then

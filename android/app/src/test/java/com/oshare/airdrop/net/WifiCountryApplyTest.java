@@ -152,6 +152,17 @@ public class WifiCountryApplyTest {
         assertTrue(log.delete());
         assertFalse(WifiCountry.forgetTestBuildChoice(ctx));
         assertFalse(log.exists());
+        // The test build set US in this boot, then something else forced JP: the record is
+        // ours, the code in effect is not -- nothing cleared, JP stays, the record goes.
+        testBuildSet("US");
+        write(new File(root, "fw"), "JP\n");
+        write(new File(root, "drv"), "JP\n");
+        ctx.prefs.edit().putString("wifi.country", "US").apply();
+        assertTrue(WifiCountry.forgetTestBuildChoice(ctx));
+        assertFalse(cmdLog(), cmdLog().contains("force-country-code disabled"));
+        assertEquals("JP", read(new File(root, "fw")));
+        assertEquals("clear-not-ours", WifiCountry.readCurrent(ctx).step);
+        assertFalse(new File(files, "kernel/state/country-forced").exists());
     }
 
     /** Root denied at that one start: the choice is forgotten anyway (a reboot clears the framework's override). */

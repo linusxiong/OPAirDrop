@@ -864,6 +864,15 @@ public class AwdlStackScriptTest {
         assertTrue(sh(env + "cmd_country country clear").contains("COUNTRY_CLEAR_SKIPPED"));
         assertFalse(new File(base, "state/country-forced").exists());
         assertEquals("DE", read(new File(root, "fw")).trim());
+        // Ours on record, but another code forced since: not cleared, the record goes.
+        testBuildSetUs();
+        write(new File(root, "fw"), "JP\n", false);
+        new File(fake, "cmd").delete();
+        out = sh(env + "cmd_country country clear; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("COUNTRY_CLEAR_SKIPPED the framework has JP, not the US this app set"));
+        assertFalse(read(new File(fake, "cmd")).contains("force-country-code disabled"));
+        assertEquals("JP", read(new File(root, "fw")).trim());
+        assertFalse(new File(base, "state/country-forced").exists());
         // Ours, and the framework refuses: rc 30, the record (and so the status) still ours.
         testBuildSetUs();
         write(new File(root, "refuse-clear"), "", false);
