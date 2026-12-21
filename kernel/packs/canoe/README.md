@@ -91,7 +91,7 @@ gz 字节已登记在 `kernel/PAYLOAD.sha256`。
 - `fixes-0009`（wonder）：`NETDEV_DOWN` 时 vdev 为空不再解引用；
 - `fixes-0010`：init 失败、它自己的清理也失败时，按失败的停止保留（`reason=init_cleanup`），重试补完那次清理。
 
-逐条的原因、读源码的依据和模型测试见 [`kernel/packs/fixes/README.md`](../fixes/README.md)。**没有实机验证**（2026-12-20）：编译 0 警告，qca 与 wonder 的导入（名字与 CRC）与上一版逐个相同，qca 多了 3 个参数（131 → 134），没有测试钩子；`tools/check-stock-builds.py` 对 130 个存档构建的选择与判定不变。
+逐条的原因、读源码的依据和模型测试见 [`kernel/packs/fixes/README.md`](../fixes/README.md)。**实机**：2026-12-20 这一版（设备测试里的 candidates3）装在一加 15T（PLZ110，ColorOS 16.0.10.500）上，跑过当天的设备测试第 1–6 轮：装驱动、唤醒与休眠、停止，手机与 Mac 之间两个方向 1 MB～200 MB 的传输。只验证了这一台机器、这一个系统版本；Find N6 和别的系统版本没有实机验证。离线：编译 0 警告，qca 与 wonder 的导入（名字与 CRC）与上一版逐个相同，qca 多了 3 个参数（131 → 134），没有测试钩子；`tools/check-stock-builds.py` 对 130 个存档构建的选择与判定不变。
 
   在 `d447f713` 上按 `0001`、`0002`、`fixes-0001`～`0010` 的顺序 `patch -p1`（零偏移、零 fuzz），改动的 60 个文件与构建用的树（`a857198c`）逐字节相同。下面「实机记录」各节是之前的驱动（`384c3b84` 及更早）。
 

@@ -4,7 +4,7 @@
 
 `0001-wondertap-detach-aux-route-on-drain-timeout.patch`：桥接队列排空超时（`OPAIRSHAREBRIDGEDRAIN ... timeout; retain resources`）时，`__wlan_hdd_stop_wondertap_intf()` 原来直接返回，`opairshare_aux_stop()` 没有执行：辅助监听口 opairsharerx0 上的 ETH_P_ALL 收包钩子（`dev_add_pack`）和它对 wondertap0 的 `dev_hold()` 都留着。随后删除接口时，`netdev_run_todo` 里的 `BUG_ON(!list_empty(&dev->ptype_all))` 触发，内核崩溃（15T，2026-12-16 99406.808）。现在超时路径也先摘掉接收路由；固件还拿着的帧照旧保留资源，迟到的完成不会访问已释放的内存。
 
-打在各包 `source/0001`（canoe、x9u、pad、n6 的 passthru 补丁）之上。canoe 基线、x9u、n6、pad 的源码树 `git apply --check` 都通过；op15 的源码里有同一段代码，需要在 op15 树上移植。
+打在各包 `source/0001`（canoe、x9u、pad、n6 的 passthru 补丁）之上。canoe 基线、x9u、n6、pad 的源码树 `git apply --check` 都通过。op15（`op15-kmi6`，`op15-kmi5` 与它共用补丁）有自己的 `0001`（canoe 的 `0001` 移植到一加 15 的 137C），`source/` 里的 `fixes-0001`～`fixes-0010` 打在它之后，在两棵树上都零偏移、零 fuzz，见 [`op15-kmi6/README.md`](../op15-kmi6/README.md)。
 
 仍然存在的风险：超时后，桥接的流控绑定还持有 wondertap0 的引用，删除接口可能在 `netdev_wait_allrefs` 里一直等到固件交回帧为止，期间持有 RTNL。建议 awdl-stack.sh 在 stop 失败后（dmesg 里出现 `OPAIRSHARETEARDOWN` 或 `WonderTap stop failed`）不要接着删除接口，而是隔几秒重试 stop，再失败就停下并报告。
 
