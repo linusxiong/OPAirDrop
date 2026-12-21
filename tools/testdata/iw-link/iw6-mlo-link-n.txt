@@ -1,0 +1,10 @@
+Connected to 02:00:5e:10:20:30 (on wlan0)
+	SSID: example-net
+	Link 0 BSSID 02:00:5e:10:20:31
+		freq: 5180.0
+		signal: -48 dBm
+		tx bitrate: 2401.9 MBit/s 160MHz EHT-MCS 11
+	Link 1 BSSID 02:00:5e:10:20:32
+		freq: 6455.0
+		signal: -128 dBm
+		tx bitrate: unknown

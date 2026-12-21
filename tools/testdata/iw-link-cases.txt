@@ -1,0 +1,19 @@
+# The station's `iw dev wlan0 link`, in the shapes phones print it (iw-link/*.txt), and what every
+# reader of it must take from it. Read by the script's tests (sta_link_words, sta_six_ghz_link,
+# sta_freq, sta_highest_freq), the app's (IwOutput.linkFreq) and awdld's stainfo test (link_links +
+# pick), next to sta-link-pick.txt.
+#
+# The 15T prints one `Connected to` block per Wi-Fi 7 MLO link, not iw 6.x's `Link N` lines under
+# one: 15t-mlo-5180-6455.txt is that phone's two-link station (5180 active, 6455 kept disabled by
+# the driver while AirDrop's link is up: signal -128 dBm, bitrates unknown), from the harness's
+# capture of 2026-12-20 (run r3-6g-twolink; it keeps the freq/signal/bitrate lines) and the
+# driver agent's reading of the phone's output, addresses and SSID made up. 15t-5180.txt and
+# 15t-6455.txt are its single-link station on each, from the harness's captures. iw6-mlo-link-n.txt
+# is upstream iw's MLO shape, not seen on the phone.
+#
+# <file> -> links=<n> active=<MHz,...|-> inactive=<MHz,...|-> pick=<MHz, 0 none> six=<active|inactive|none> high=<MHz, 0 none>
+iw-link/15t-mlo-5180-6455.txt -> links=2 active=5180 inactive=6455 pick=5180 six=inactive high=6455
+iw-link/15t-5180.txt -> links=1 active=5180 inactive=- pick=5180 six=none high=5180
+iw-link/15t-6455.txt -> links=1 active=6455 inactive=- pick=6455 six=active high=6455
+iw-link/iw6-mlo-link-n.txt -> links=2 active=5180 inactive=6455 pick=5180 six=inactive high=6455
+iw-link/not-connected.txt -> links=0 active=- inactive=- pick=0 six=none high=0

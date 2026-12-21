@@ -27,6 +27,31 @@ public class RadioSessionIwTest {
         assertFalse(IwOutput.associatedWithoutChannel(null));
     }
 
+    /**
+     * The station's `iw dev wlan0 link` in the shapes phones print it -- the 15T one `Connected to`
+     * block per MLO link -- from tools/testdata/iw-link-cases.txt, which the script's and awdld's
+     * tests read too: the link that counts is the one the case names (5180 for the 15T's 5180 +
+     * 6455 station).
+     */
+    @Test
+    public void everyShapeOfIwLinkPicksTheLinkThatCounts() throws Exception {
+        java.io.File testdata = new java.io.File(System.getProperty("user.dir"), "../../tools/testdata");
+        int n = 0;
+        for (String line : java.nio.file.Files.readAllLines(new java.io.File(testdata, "iw-link-cases.txt").toPath())) {
+            String l = line.trim();
+            if (l.isEmpty() || l.startsWith("#")) {
+                continue;
+            }
+            String file = l.substring(0, l.indexOf("->")).trim();
+            int want = Integer.parseInt(l.replaceAll(".* pick=(\\d+).*", "$1"));
+            String output = new String(java.nio.file.Files.readAllBytes(new java.io.File(testdata, file).toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            assertEquals(file, want, IwOutput.linkFreq(output));
+            n++;
+        }
+        assertTrue(n >= 5);
+    }
+
     @Test
     public void linkFreqParsesConnectedOutput() {
         assertEquals(5180, IwOutput.linkFreq(

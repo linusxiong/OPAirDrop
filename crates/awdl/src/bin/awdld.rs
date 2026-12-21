@@ -957,6 +957,53 @@ mod stainfo {
             assert!(time_shares(5885), "5 GHz channel 177");
         }
 
+        /// The station's `iw dev wlan0 link` in the shapes phones print it (the 15T: one
+        /// `Connected to` block per MLO link), with what every reader must take from it -- the
+        /// file the script's and the app's tests read too.
+        const IW_LINK_CASES: &str = include_str!("../../../../tools/testdata/iw-link-cases.txt");
+
+        fn iw_link_fixture(name: &str) -> &'static str {
+            match name {
+                "iw-link/15t-mlo-5180-6455.txt" => {
+                    include_str!("../../../../tools/testdata/iw-link/15t-mlo-5180-6455.txt")
+                }
+                "iw-link/15t-5180.txt" => {
+                    include_str!("../../../../tools/testdata/iw-link/15t-5180.txt")
+                }
+                "iw-link/15t-6455.txt" => {
+                    include_str!("../../../../tools/testdata/iw-link/15t-6455.txt")
+                }
+                "iw-link/iw6-mlo-link-n.txt" => {
+                    include_str!("../../../../tools/testdata/iw-link/iw6-mlo-link-n.txt")
+                }
+                "iw-link/not-connected.txt" => {
+                    include_str!("../../../../tools/testdata/iw-link/not-connected.txt")
+                }
+                other => panic!("no fixture {other}"),
+            }
+        }
+
+        #[test]
+        fn every_shape_of_iw_link_picks_the_link_that_counts() {
+            let mut n = 0;
+            for line in IW_LINK_CASES.lines().map(str::trim) {
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let (file, want) = line.split_once("->").expect("a case has `->`");
+                let pick_want: u16 = want
+                    .split_whitespace()
+                    .find_map(|w| w.strip_prefix("pick="))
+                    .expect("pick=")
+                    .parse()
+                    .expect("MHz");
+                let got = pick(&link_links(iw_link_fixture(file.trim()))).unwrap_or(0);
+                assert_eq!(got, pick_want, "{file}");
+                n += 1;
+            }
+            assert!(n >= 5, "{n} cases");
+        }
+
         #[test]
         fn report_b_and_the_shapes_of_iw() {
             assert_eq!(info_links(REPORT_B), vec![l(2462, 20), l(5220, 160)]);

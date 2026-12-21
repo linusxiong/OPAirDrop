@@ -2849,7 +2849,9 @@ country_refused() {
 # The station's link set, from one `iw dev wlan0 link`: `sta_links=<n> active=<MHz,...>
 # inactive=<MHz,...>` (`-` for none). Inactive is associated but kept disabled by the driver -- a
 # multi-link partner while AirDrop's link is up -- which iw shows as signal -128 dBm or an unknown
-# bitrate. A single-link connection prints its freq at the top level; `Not connected.` is 0.
+# bitrate. A link starts at a `Connected to` line -- the 15T prints one such block per Wi-Fi 7 MLO
+# link -- or at iw 6.x's `Link N` line under one; `Not connected.` is 0. The shapes are
+# tools/testdata/iw-link/, read by this file's tests and the app's and awdld's.
 sta_link_words() {
     iw dev wlan0 link 2>/dev/null | awk '
         function flush_link() {
@@ -2860,6 +2862,7 @@ sta_link_words() {
             }
             f = 0; sig = ""; br = ""
         }
+        /^Connected to/ { flush_link(); next }
         /^[[:space:]]*Link [0-9]/ { flush_link(); next }
         /freq:/ { f = int($2) }
         /signal:/ { sig = $2 }
@@ -2885,6 +2888,12 @@ note_sta_links() {
     publish_app_file sta-links "$1 at=$(date +%s) boot=$_nsl_b"
 }
 
+# The highest frequency of the station's links in `iw dev wlan0 link` on stdin, 0 for none: heal-5g
+# asks whether the station is on 5 or 6 GHz at all, whichever of its links iw prints first.
+sta_highest_freq() {
+    awk '/freq:/ { f = int($2); if (f > m) m = f } END { print m + 0 }'
+}
+
 # The station's 6 GHz link, from one `iw dev wlan0 link`: `active`; `inactive` -- associated, but
 # the driver keeps it disabled (a multi-link partner while AirDrop's link is up), which iw shows as
 # signal -128 dBm or an unknown bitrate; or `none`. As of the moment it is read.
@@ -2896,6 +2905,7 @@ sta_six_ghz_link() {
             }
             f = 0; sig = ""; br = ""
         }
+        /^Connected to/ { flush_link(); next }
         /^[[:space:]]*Link [0-9]/ { flush_link(); next }
         /freq:/ { f = $2 + 0 }
         /signal:/ { sig = $2 }
@@ -6131,7 +6141,7 @@ cmd_heal_5g() {
     ip link show dev wlan0 2>/dev/null | grep -q 'UP' || return 0
     settings get global wifi_on 2>/dev/null | grep -q '^[12]$' || return 0
 
-    _cur_freq=$(iw dev wlan0 link 2>/dev/null | awk '/freq:/{print int($2); exit}')
+    _cur_freq=$(iw dev wlan0 link 2>/dev/null | sta_highest_freq)
     [ "${_cur_freq:-0}" -ge 5000 ] && return 0
 
     _now=$(date +%s)

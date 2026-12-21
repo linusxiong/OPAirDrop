@@ -2439,6 +2439,48 @@ public class AwdlStackScriptTest {
         assertEquals("212992", read(new File(core, "wmem_max")).trim());
     }
 
+    /**
+     * Phase 5 on the phone: the 15T prints each Wi-Fi 7 MLO link as its own `Connected to` block,
+     * and every wake said `sta_links=1 active=- inactive=6455` for its 5180 + 6455 station. Every
+     * reader of `iw dev wlan0 link` in the script, over every shape in tools/testdata/iw-link
+     * (iw-link-cases.txt, which the app's and awdld's tests read too): the link set, the 6 GHz
+     * link's state, the link that counts (sta_freq, with `iw dev wlan0 info` carrying no channel
+     * as the 15T's does under MLO), and heal-5g's highest link.
+     */
+    @Test
+    public void everyReaderOfIwLinkReadsEveryShape() throws Exception {
+        File testdata = new File(System.getProperty("user.dir"), "../../tools/testdata").getCanonicalFile();
+        File bin = new File(root, "bin");
+        write(new File(bin, "iw"), "#!/bin/sh\n"
+                + "case \"$*\" in\n"
+                + "  'dev wlan0 link') cat '" + root + "/link' ;;\n"
+                + "  'dev wlan0 info') printf 'Interface wlan0\\n\\tifindex 739\\n'; grep -q '^Connected' '" + root + "/link'"
+                + " && printf '\\tssid example-net\\n\\ttype managed\\n' ;;\n"
+                + "esac\nexit 0\n", true);
+        int n = 0;
+        for (String line : java.nio.file.Files.readAllLines(new File(testdata, "iw-link-cases.txt").toPath())) {
+            String l = line.trim();
+            if (l.isEmpty() || l.startsWith("#")) {
+                continue;
+            }
+            String file = l.substring(0, l.indexOf("->")).trim();
+            java.util.Map<String, String> want = new java.util.HashMap<>();
+            for (String w : l.substring(l.indexOf("->") + 2).trim().split("\\s+")) {
+                want.put(w.substring(0, w.indexOf('=')), w.substring(w.indexOf('=') + 1));
+            }
+            java.nio.file.Files.copy(new File(testdata, file).toPath(), new File(root, "link").toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            assertEquals(file, "sta_links=" + want.get("links") + " active=" + want.get("active") + " inactive="
+                    + want.get("inactive"), sh("sta_link_words"));
+            assertEquals(file, want.get("six"), sh("sta_six_ghz_link"));
+            String pick = "0".equals(want.get("pick")) ? "none" : want.get("pick");
+            assertEquals(file, pick, sh("sta_freq || echo none"));
+            assertEquals(file, want.get("high"), sh("iw dev wlan0 link | sta_highest_freq"));
+            n++;
+        }
+        assertTrue(n >= 5);
+    }
+
     /** The station's 6 GHz link from one `iw dev wlan0 link`, into the country status the app reads. */
     @Test
     public void theStationsSixGhzLinkIsReadActiveOrInactive() throws Exception {
