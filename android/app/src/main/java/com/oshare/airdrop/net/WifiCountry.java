@@ -16,8 +16,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 「Wi-Fi 国家码」：只读。隔空投送只在 149 信道（5745 MHz）上跑，这个信道能不能用由手机 Wi-Fi 的
- * 国家码决定，所以本应用读它、说它；设国家码（和打开 6 GHz）是配置，不是驱动的事，放在单独的
- * 模块里，不在本应用。
+ * 国家码决定，所以本应用读它、说它；设国家码（和打开 6 GHz）不是本应用的事，是手机 Wi-Fi 配置的
+ * 事，也不是驱动的事。
  *
  * <p>脚本的 {@code country status} 把读回的结果写进 {@code files/country-state}：框架和驱动各自的
  * 国家码、驱动列出和放开的 6 GHz 信道、5745 MHz 在这个国家码下的状态。功能页那一行在 5745
@@ -119,7 +119,7 @@ public final class WifiCountry {
         /**
          * The page's read-only line: the code in effect, and whether AirDrop's channel 149
          * (5745 MHz) is usable under it -- said plainly when it is not, since AirDrop cannot work
-         * then. Whoever set the code (the system, another module), this app does not change it.
+         * then. However the code was set -- the phone's Wi-Fi configuration -- this app does not change it.
          */
         public String sentence() {
             switch (awdl5745) {
@@ -265,7 +265,7 @@ public final class WifiCountry {
     /**
      * Reads the status again ({@code country status}, su) when this boot's is missing or older
      * than a minute, in the background, one at a time; {@code done} runs after a read (on that
-     * thread). For the page: whatever set the code -- the system, another module -- did it
+     * thread). For the page: the code is the phone's Wi-Fi configuration's, set
      * without this app, so the page asks when it is shown.
      */
     public static void refreshIfStale(Context context, Runnable done) {

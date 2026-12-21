@@ -721,7 +721,7 @@ public final class FeaturePage {
         card.addView(chrome.divider(), chrome.insetDivider());
 
         // 3b. Wi-Fi 国家码：只读（WifiCountry）。隔空投送只在 149 信道上跑，国家码让它不能用时这里直说；
-        // 改国家码是单独的模块的事，本应用不改。
+        // 改国家码不是本应用的事，是手机 Wi-Fi 配置的事，本应用不改。
         TextView[] ccSub = new TextView[1];
         LinearLayout ccRow = chrome.featureRow(
                 IconView.NO_ICON,

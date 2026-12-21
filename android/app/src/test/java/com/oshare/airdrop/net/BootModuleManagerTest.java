@@ -164,7 +164,7 @@ public class BootModuleManagerTest {
         }
         Files.write(new File(src, "state/manual-install").toPath(), "pack=x9u-kmi6a17 kernel=k build=b\n"
                 .getBytes(StandardCharsets.UTF_8));
-        // A test build's 6 GHz choice in the payload (that setting is a separate module now).
+        // A test build's 6 GHz choice in the payload (not part of this app).
         File staleBand = new File(pay, "state/wifi-band-6ghz");
         assertTrue(staleBand.getParentFile().isDirectory() || staleBand.getParentFile().mkdirs());
         Files.write(staleBand.toPath(), "on\n".getBytes(StandardCharsets.UTF_8));

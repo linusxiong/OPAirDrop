@@ -652,7 +652,7 @@ public class AwdlStackScriptTest {
     }
 
     /**
-     * The reviewer's case: a code set with Wi-Fi off -- now by another module -- (the framework
+     * The reviewer's case: a code set with Wi-Fi off -- by the phone's Wi-Fi configuration -- (the framework
      * has JP, the driver still CN), then the link comes up. The tap is fed the driver's CN at both
      * feeds, never the unchecked JP.
      */
@@ -730,7 +730,7 @@ public class AwdlStackScriptTest {
     }
 
     /**
-     * Whatever set the code (the system, another module), `country status` reads it back -- the
+     * However the code was set (the phone's Wi-Fi configuration), `country status` reads it back -- the
      * framework's, the driver's, the 6 GHz channels, 5745's state -- and asks the framework
      * nothing but its code. `set` is not this stack's: refused, nothing asked, nothing recorded.
      */
@@ -3205,7 +3205,7 @@ public class AwdlStackScriptTest {
     // ------------------------------------------------------------------ not here: the 6 GHz band
 
     /**
-     * Enabling the 6 GHz band is configuration, not driver work, and lives in a separate module: the
+     * Enabling the 6 GHz band is not part of this app (a matter of the phone's Wi-Fi configuration): the
      * qca's insmod carries no band argument, and what a test build of this app left behind -- its
      * choice in the app's files, the script's state and the boot module's payload, the probe cache,
      * the published band-state -- is removed by the next boot or stop, through the real entry.

@@ -846,7 +846,7 @@ public final class BootModuleManager {
                 + "if [ -f \"$SRC/state/manual-install\" ]; then\n"
                 + "  mkdir -p \"$PAY/state\" && cp -f \"$SRC/state/manual-install\" \"$PAY/state/manual-install\" || true\n"
                 + "fi\n"
-                // A test build's 6 GHz choice (that setting is a separate module now): not left in the payload.
+                // A test build's 6 GHz choice (not part of this app): not left in the payload.
                 + "rm -f \"$PAY/state/wifi-band-6ghz\"\n"
                 + "echo MODULE_OK\n";
     }

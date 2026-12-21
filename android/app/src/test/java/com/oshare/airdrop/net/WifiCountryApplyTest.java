@@ -28,7 +28,7 @@ import java.util.Set;
  * DriverSetup#country}, {@code su} (a fake that runs the command), and the real {@code
  * tools/awdl-stack.sh} entered as the app enters it ({@code country status|clear}, not sourced),
  * on a fake phone whose {@code cmd wifi} and {@code iw} behave like the framework and the driver.
- * Setting a code is not this app's (a separate module does it): what is left is the status the
+ * Setting a code is not part of this app (a matter of the phone's Wi-Fi configuration): what is left is the status the
  * page shows, and the one-time cleanup after a test build that could set one.
  */
 public class WifiCountryApplyTest {
@@ -134,7 +134,7 @@ public class WifiCountryApplyTest {
     }
 
     /**
-     * A choice stored, but the code on the phone is not one this app set (another module's, or
+     * A choice stored, but the code on the phone is not one this app set (the phone's own configuration's, or
      * ours from an earlier boot): nothing is cleared, and the choice is forgotten all the same.
      */
     @Test

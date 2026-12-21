@@ -2774,7 +2774,7 @@ note_tap_country() {
 
 # Before the tap stops: its stop sets the driver to the country it cached at its start, which
 # may no longer be the driver's (a country the framework pushed since -- after a cold start,
-# or a separate module's code). `wonder-ven reg` only updates that cache. Every sleep stops the tap, so
+# or a code the phone's Wi-Fi configuration set). `wonder-ven reg` only updates that cache. Every sleep stops the tap, so
 # the usual case costs one `iw reg get`: the driver's country is still what the tap was fed,
 # and nothing else runs. Its time is part of the stop's pre_ms. Nothing without wonder-ven or
 # wonder0, or when the driver names no country.
@@ -2797,12 +2797,12 @@ tap_country_refresh() {
 #
 # AirDrop runs on 5745 MHz (channel 149) only, and whether that channel is usable is the
 # country code's: so the code is read, never set here. Setting one (and turning the 6 GHz band
-# on) is configuration -- the framework's `cmd wifi force-country-code`, the Wi-Fi ini -- not
-# driver work, and a separate module does it. `status` reads back the framework (`cmd wifi
-# get-country-code`), the driver (`iw reg get`), the 6 GHz channels the driver enables (`iw
-# phy`, 5935-7115 MHz) and 5745's state, published to the app as `files/country-state`, one
-# line; the app says plainly when 5745 is not usable. The tap follows the driver's code
-# (tap_country), whoever set it.
+# on) is not part of this app: it is a matter of the phone's Wi-Fi configuration (the
+# framework's country code, the Wi-Fi ini), not driver work. `status` reads back the
+# framework (`cmd wifi get-country-code`), the driver (`iw reg get`), the 6 GHz channels the
+# driver enables (`iw phy`, 5935-7115 MHz) and 5745's state, published to the app as
+# `files/country-state`, one line; the app says plainly when 5745 is not usable. The tap
+# follows the driver's code (tap_country), whoever set it.
 #
 # `clear` is only the one-time cleanup after a test build of this app that could set a code
 # (`country-forced` is its record): only that build's code of this boot is cleared, under the
@@ -2973,14 +2973,14 @@ cmd_country() {
             return 0
             ;;
         set)
-            # Setting a code is configuration, not part of this stack: a separate module does it.
-            say 'COUNTRY_SET_NOT_HERE setting a country code is not part of this stack (a separate module does it); nothing changed'
+            # Setting a code is not part of this app: it is a matter of the phone's Wi-Fi configuration.
+            say 'COUNTRY_SET_NOT_HERE setting a country code is not part of this app (a matter of the Wi-Fi configuration of the phone); nothing changed'
             return 2
             ;;
         clear)
             # Only the one-time cleanup after a test build of this app that could set a code: only a
             # code this app set in this boot is cleared -- the framework's override may be someone
-            # else's (now: the separate module's), and after a reboot ours is gone anyway. Records
+            # else's, and after a reboot ours is gone anyway. Records
             # of other boots go too.
             if ! our_country >/dev/null; then
                 for _ccd in $(stop_marker_dirs); do rm -f "$_ccd/$COUNTRY_FILE"; done
@@ -3023,7 +3023,7 @@ cmd_country() {
 # Not here: the 6 GHz band and the country code
 #
 # Turning the 6 GHz band on (the Wi-Fi ini's BandCapability) and setting a country code are
-# configuration, not driver work: they live in a separate module, not in this stack. A test build
+# not part of this app: they are a matter of the phone's Wi-Fi configuration, not driver work. A test build
 # of this app had both; what it may have left behind is removed (stale_setting_files_cleanup),
 # and the country is still read -- AirDrop's link depends on it (country_status, tap_country).
 stale_setting_files_cleanup() {

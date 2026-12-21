@@ -7,8 +7,8 @@ import java.io.File;
 
 /**
  * What a test build of this app left behind for settings this app no longer has: enabling the
- * 6 GHz band and setting a country code are configuration (the Wi-Fi ini, a framework command),
- * not driver work, and live in a separate module. Removed once, at the app's start: the 6 GHz
+ * 6 GHz band and setting a country code are not part of this app: they are a matter of the phone's
+ * Wi-Fi configuration (the Wi-Fi ini, a framework command), not driver work. Removed once, at the app's start: the 6 GHz
  * choice and its files (the script removes the copies only root can: its state, the boot module's
  * payload), and a stored country choice, after clearing a code that build set in this boot
  * (WifiCountry.forgetTestBuildChoice).
