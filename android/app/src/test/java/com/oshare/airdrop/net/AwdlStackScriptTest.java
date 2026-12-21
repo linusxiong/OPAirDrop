@@ -2032,15 +2032,14 @@ public class AwdlStackScriptTest {
         assertFalse(netLog(), netLog().contains("iw dev wlan0 link"));
         out = sh(env + "tune_tcp() { :; }; boot_receipt() { :; }; listening() { return 1; }; cmd_post_wake; wait");
         assertTrue(out, out.contains("STACK_POST_WAKE ok sta_links=1 active=6135 inactive=-"));
-        // One link, on 6 GHz, while AirDrop is awake: said, with what was measured next to one.
+        // One link, on 6 GHz, while AirDrop is awake: said, the fact only.
         String six = com.oshare.airdrop.Diagnostics.staSixGhzLine(true, read(new File(root, "app/sta-links")), "boot", "6135");
         assertEquals("yes: the station's active link is on 6 GHz (6135 MHz) while AirDrop is awake (last wake:"
-                + " active=6135; framework now: 6135) -- transfers next to a 6 GHz station were measured very slow"
-                + " (phone to Mac ~0.1 MB/s); under investigation", six);
+                + " active=6135; framework now: 6135)", six);
         // No wake of this boot read it, but the framework has a single link on 6 GHz now: that counts.
         six = com.oshare.airdrop.Diagnostics.staSixGhzLine(true, read(new File(root, "app/sta-links")), "boot-9", "6455");
-        assertTrue(six, six.startsWith("yes: the station's active link is on 6 GHz (6455 MHz) while AirDrop is awake"
-                + " (last wake: none this boot; framework now: 6455)"));
+        assertEquals("yes: the station's active link is on 6 GHz (6455 MHz) while AirDrop is awake"
+                + " (last wake: none this boot; framework now: 6455)", six);
         // A failed wake: its own line, and the slip.
         write(new File(root, "wlan0-link"), "Not connected.\n", false);
         out = sh(env + "find_wonder_phy() { echo wonder; }; link_up() { LINK_UP_ERR='RTNETLINK answers: Device or resource busy';"

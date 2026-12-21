@@ -444,9 +444,8 @@ public final class Diagnostics {
     }
 
     /**
-     * Whether the station's active link is on 6 GHz while AirDrop is awake: transfers next to a
-     * 6 GHz station were measured very slow (phone to Mac ~0.1 MB/s, 2026-12-20), under
-     * investigation. A diagnostics fact only, no warning on any page.
+     * Whether the station's active link is on 6 GHz while AirDrop is awake. A diagnostics fact
+     * only, no warning on any page.
      */
     static String describeStaSixGhz(Context app) {
         try {
@@ -521,9 +520,7 @@ public final class Diagnostics {
         if (hit == 0) {
             return "no" + seen;
         }
-        return "yes: the station's active link is on 6 GHz (" + hit + " MHz) while AirDrop is awake" + seen
-                + " -- transfers next to a 6 GHz station were measured very slow (phone to Mac ~0.1 MB/s);"
-                + " under investigation";
+        return "yes: the station's active link is on 6 GHz (" + hit + " MHz) while AirDrop is awake" + seen;
     }
 
     private static String wakeWord(String line, String key) {

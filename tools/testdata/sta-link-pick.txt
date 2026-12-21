@@ -17,7 +17,7 @@
 5885/20 2412/20 -> 5885
 # Wi-Fi 7 MLO on 5 GHz + 6 GHz, as the 15T joined its saved network once 6 GHz was enabled
 # (passthru_band_capability=7, 2026-12-20): the 5 GHz link time-shares, wherever iw prints it,
-# with or without a width (`iw dev wlan0 link` gives none); a 6 GHz link never does.
+# with or without a width (`iw dev wlan0 link` gives none); a 6 GHz link is not counted as one.
 5180/160 6455/320 -> 5180
 6455/320 5180/160 -> 5180
 6455/0 5180/0 -> 5180

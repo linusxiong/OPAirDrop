@@ -177,7 +177,7 @@ public class RadioSessionIwTest {
         }
         assertEquals(5180, IwOutput.linkFreq("Connected to 02:00:00:00:00:02 (on wlan0)\n\tSSID: X\n"
                 + "\tLink 0 BSSID 02:00:00:00:00:03\n\t\tfreq: 6455.0\n\tLink 1 BSSID 02:00:00:00:00:04\n\t\tfreq: 5180.0\n"));
-        // 6 GHz with 2.4 GHz: nothing time-shares, but for a 2.4 GHz hotspot the 6 GHz link is a
+        // 6 GHz with 2.4 GHz: neither is a conflict to the app's rules, but for a 2.4 GHz hotspot the 6 GHz link is a
         // third channel whichever comes first; 2.4 GHz alone is not.
         String sixAnd24 = "Interface wlan0\n\ttype managed\n\tMLD with links:\n"
                 + "\t - link ID  0 link addr x\n\t   channel 6 (2437 MHz), width: 20 MHz\n"
@@ -191,7 +191,8 @@ public class RadioSessionIwTest {
 
     /**
      * The 15T on one 6 GHz link, 6455 (iw-link/15t-6455.txt; `iw dev` with its channel line, or the
-     * 15T's associated shape with none). Nothing time-shares with AWDL: no transfer pause, no idle
+     * 15T's associated shape with none). The app's rules leave it alone (whether a 6 GHz station
+     * time-shares with AWDL is being measured, see StaBand): no transfer pause, no idle
      * hold. For a 2.4 GHz hotspot it is a third channel next to 149 (the hotspot rules); with no
      * channel line `iw dev` names no station channel and the rules read the framework's frequency
      * (CoexArbiter.isConfiguredHotspotConflict), which is 6455 for a single link.

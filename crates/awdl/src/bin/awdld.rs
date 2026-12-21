@@ -834,7 +834,7 @@ mod ratectl {
 /// from tools/testdata/sta-link-pick.txt): a link that time-shares with AWDL on 5745 (5 GHz,
 /// 5000-5924 MHz, not 5745) first; then a 5745 link narrower than 80 MHz (RadioSession's
 /// narrow-149 conflict; 80 MHz or wider, or a width not known, is not a conflict); else the
-/// first link. 6 GHz starts at 5935 MHz (channel 2) and never time-shares here.
+/// first link. 6 GHz starts at 5935 MHz (channel 2) and is not counted as time-sharing here.
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 mod stainfo {
     /// One link: its frequency, and its width in MHz (0 when the output does not say).
