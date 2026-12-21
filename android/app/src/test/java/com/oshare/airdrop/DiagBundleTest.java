@@ -325,6 +325,40 @@ public class DiagBundleTest {
         assertTrue(entries.get(DiagBundle.CRASH_LOG_ENTRY).contains("Kernel panic peer=aa:bb:cc:**:**:**"));
     }
 
+    /** The snapshot says whether the running daemon is the packaged binary (device phase 5). */
+    @Test
+    public void theSnapshotSaysWhichDaemonBuildIsRunning() throws Exception {
+        File root = Files.createTempDirectory("opairdrop-daemon").toFile();
+        try {
+            File kernel = new File(root, "kernel");
+            File bin = new File(root, "bin");
+            assertTrue(kernel.mkdirs() && bin.mkdirs());
+            // The running image: a copy of sh in a loop, `--ctl` in its arguments as awdld's are.
+            File running = new File(root, "awdld-previous");
+            Files.copy(new File("/bin/sh").toPath(), running.toPath());
+            assertTrue(running.setExecutable(true));
+            Files.copy(new File("/bin/true").toPath(), new File(kernel, "awdld").toPath());
+            // pidof: the one process started below, by its pid file.
+            write(new File(bin, "pidof"), "#!/bin/sh\ncat '" + root + "/pid'\n");
+            assertTrue(new File(bin, "pidof").setExecutable(true));
+            String start = "'" + running + "' -c 'while :; do /bin/sleep 1; done' x --ctl >/dev/null 2>&1 & echo $! > '"
+                    + root + "/pid'; /bin/sleep 0.3; ";
+            String line = runWithBin(start + DiagBundle.daemonLineScript(kernel.getPath()) + "kill $(cat '" + root + "/pid')", bin);
+            assertTrue(line, line.trim().matches("守护进程: pid=\\d+ binary=previous \\(running [0-9a-f]{12}, packaged [0-9a-f]{12}\\)"
+                    + " since=\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d"));
+            Files.copy(new File("/bin/sh").toPath(), new File(kernel, "awdld").toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            line = runWithBin(start + DiagBundle.daemonLineScript(kernel.getPath()) + "kill $(cat '" + root + "/pid')", bin);
+            assertTrue(line, line.trim().matches("守护进程: pid=\\d+ binary=packaged since=.*"));
+            write(new File(root, "pid"), "");
+            assertEquals("守护进程: none", runWithBin(DiagBundle.daemonLineScript(kernel.getPath()), bin).trim());
+        } finally {
+            try (java.util.stream.Stream<java.nio.file.Path> walk = Files.walk(root.toPath())) {
+                walk.sorted(Comparator.reverseOrder()).map(java.nio.file.Path::toFile).forEach(File::delete);
+            }
+        }
+    }
+
     /**
      * Device phase 4: a bundle line carried the associated network's BSSID in the driver's half
      * masked form ({@code MAC:<oui>:**:**:<last>}, four of six octets). Every form qcacld prints

@@ -2289,6 +2289,58 @@ public class AwdlStackScriptTest {
                 && Long.parseLong(t[1]) - Long.parseLong(t[0]) < 100);
     }
 
+    /** A real program copied to {@code to}, executable: a process whose image the test knows. */
+    private static void copyProgram(String from, File to) throws IOException {
+        java.nio.file.Files.copy(java.nio.file.Paths.get(from), to.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        assertTrue(to.setExecutable(true));
+    }
+
+    /**
+     * Device phase 5: after an app update the previous build's awdld went on running the new
+     * script for a whole session. daemon-refresh replaces a daemon that is not the packaged
+     * binary -- compared by content -- only while the stack sleeps; awake it touches nothing (rc
+     * 25) and the app's next sleep (through su, which stops the daemon) does it. start_daemon over
+     * one says so and keeps it. The answers are the ones DaemonRefresh reads.
+     */
+    @Test
+    public void aDaemonOfThePreviousBuildIsReplacedOnlyWhileAsleep() throws Exception {
+        // The running image: a copy of sh in a loop (not every host's sleep runs under another name).
+        File previous = new File(base, "awdld-previous");
+        copyProgram("/bin/sh", previous);
+        copyProgram("/bin/true", new File(base, "awdld"));
+        String run = "'" + previous + "' -c 'while :; do /bin/sleep 1; done' >/dev/null 2>&1 & P=$!; /bin/sleep 0.3;"
+                + " ctl_daemon() { kill -0 $P 2>/dev/null && echo $P; }; stop_daemon() { kill $P; wait $P 2>/dev/null; echo STOPPED; };"
+                + " tune_tcp() { :; }; ";
+        String out = sh(run + "cmd_daemon_refresh; echo \"rc=$?\"; kill $P 2>/dev/null; true");
+        assertTrue(out, out.contains("rc=25") && out.matches("(?s).*DAEMON_STALE pid=\\d+ \\(running [0-9a-f]{12}, packaged"
+                + " [0-9a-f]{12}\\) and the stack is awake: replaced at the next sleep.*"));
+        assertFalse(out, out.contains("STOPPED"));
+        assertFalse(DaemonRefresh.done(java.util.Arrays.asList(out.split("\n"))));
+        // Kept by a start too, and said.
+        out = sh(run + "start_daemon Air; kill $P 2>/dev/null; true");
+        assertTrue(out, out.matches("(?s).*DAEMON_ALREADY pid=\\d+ \\(not the packaged awdld: running [0-9a-f]{12}, packaged"
+                + " [0-9a-f]{12}; replaced at the next sleep\\).*") && !out.contains("STOPPED"));
+        // Asleep: stopped, and the next wake starts the packaged one.
+        write(new File(dir(base, "state"), "stack-sleeping"), "1\n", false);
+        out = sh(run + "cmd_daemon_refresh; echo \"rc=$?\"");
+        assertTrue(out, out.contains("STOPPED") && out.contains("DAEMON_REFRESHED pid=") && out.endsWith("rc=0"));
+        assertTrue(DaemonRefresh.done(java.util.Arrays.asList(out.split("\n"))));
+        // The packaged one running: nothing to do.
+        copyProgram("/bin/sh", new File(base, "awdld"));
+        out = sh(run + "cmd_daemon_refresh; echo \"rc=$?\"; kill $P 2>/dev/null; true");
+        assertTrue(out, out.contains("DAEMON_CURRENT pid=") && out.contains("rc=0") && !out.contains("STOPPED"));
+        assertTrue(DaemonRefresh.done(java.util.Arrays.asList(out.split("\n"))));
+        out = sh(run + "start_daemon Air; kill $P 2>/dev/null; true");
+        assertTrue(out, out.matches("(?s).*DAEMON_ALREADY pid=\\d+(\n.*)?"));
+        // None running.
+        out = sh("ctl_daemon() { return 1; }; cmd_daemon_refresh");
+        assertTrue(out, out.contains("DAEMON_REFRESH_NONE"));
+        assertTrue(DaemonRefresh.done(java.util.Arrays.asList(out.split("\n"))));
+        // The app reaches it as an entry under the stack lock.
+        String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
+        assertTrue(script.contains("    daemon-refresh) locked 3 cmd_daemon_refresh ;;"));
+    }
+
     /** The station's 6 GHz link from one `iw dev wlan0 link`, into the country status the app reads. */
     @Test
     public void theStationsSixGhzLinkIsReadActiveOrInactive() throws Exception {

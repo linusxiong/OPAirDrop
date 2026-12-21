@@ -1045,6 +1045,7 @@ public final class AwdlPower {
         }
         if (cur == State.SLEEPING) {
             if (!StackKeeper.link()) {
+                maybeRefreshDaemonAsleep(app);
                 return;
             }
             // 底层 awdltun0 实际在线（例如外部 boot 或看护进程拉起），与内存态 SLEEPING 失步：
@@ -1061,6 +1062,40 @@ public final class AwdlPower {
             clearWakeBackoff("link found up");
         }
         scheduleSleep(app);
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean REFRESHING =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * Asleep, with a daemon replacement due (DaemonRefresh): the script's daemon-refresh, on the
+     * worker that runs every wake and sleep, so none overlaps it. It stops the daemon only if it is
+     * not the packaged binary and the stack is asleep; awake by then, the next sleep does it.
+     */
+    private static void maybeRefreshDaemonAsleep(Context app) {
+        if (!DaemonRefresh.refreshAsleepNow(DaemonRefresh.pending(app), state == State.SLEEPING,
+                SendSession.busy() || Listener.transferring(), DriverSetup.busy())
+                || !REFRESHING.compareAndSet(false, true)) {
+            return;
+        }
+        WORKER.execute(() -> {
+            try {
+                synchronized (STATE_LOCK) {
+                    if (state != State.SLEEPING) {
+                        return;
+                    }
+                }
+                DriverSetup.Result r = DriverSetup.daemonRefresh(app);
+                if (DaemonRefresh.done(r.lines())) {
+                    DaemonRefresh.clear(app);
+                    Log.i(TAG, "power| daemon refresh done while asleep (rc=" + r.code() + ")");
+                } else {
+                    Log.i(TAG, "power| daemon refresh not done (rc=" + r.code() + "); the next sleep replaces it");
+                }
+            } finally {
+                REFRESHING.set(false);
+            }
+        });
     }
 
     /** 发送传输结束时调用：保留 15 秒热身窗，避免刚发完 0.3s 就休眠导致连续发送被迫冷唤醒。 */
@@ -1809,6 +1844,7 @@ public final class AwdlPower {
             return;
         }
         DriverSetup.Result result;
+        boolean refreshing = false;
         try {
             Log.i(TAG, "power| suspending AWDL link (screenOn=" + screenOn
                     + " receive=" + ReceiveService.listening(app)
@@ -1821,7 +1857,13 @@ public final class AwdlPower {
                     Thread.currentThread().interrupt();
                 }
             }
-            result = DriverSetup.sleep(app);
+            // A daemon still running the previous build (DaemonRefresh): this sleep goes through su,
+            // whose sleep stops it, and the next wake starts the packaged one.
+            refreshing = DaemonRefresh.pending(app);
+            if (refreshing) {
+                Log.i(TAG, "power| sleeping through su: the daemon is replaced at this sleep (a new awdld was unpacked)");
+            }
+            result = refreshing ? DriverSetup.sleepSu(app) : DriverSetup.sleep(app);
         } catch (Throwable failed) {
             synchronized (STATE_LOCK) {
                 if (state == State.SLEEPING_OUT) {
@@ -1841,6 +1883,10 @@ public final class AwdlPower {
                 }
             }
             Log.i(TAG, "power| AWDL link sleeping (wakelocks released)");
+            if (refreshing) {
+                DaemonRefresh.clear(app);
+                Log.i(TAG, "power| the previous build's daemon was stopped; the next wake starts the packaged one");
+            }
             // It slept from an up link: whatever failed before that link came up is over.
             clearWakeBackoff("slept from an up link");
             if (alreadyWaking) {

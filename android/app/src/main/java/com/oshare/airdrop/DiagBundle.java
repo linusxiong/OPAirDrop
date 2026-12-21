@@ -494,6 +494,26 @@ public final class DiagBundle {
         return out.length() > 0 ? out.substring(0, out.length() - 1) : "";
     }
 
+    /**
+     * The snapshot's daemon line: the running {@code awdld} (the one with {@code --ctl}), whether
+     * it runs the packaged binary in {@code kernelDir} -- by content, as the script's daemon_stale
+     * -- and since when. {@code 守护进程: pid=N binary=packaged|previous (running <sha12>, packaged
+     * <sha12>) since=<time>}, or {@code 守护进程: none}. An app update leaves the previous build's
+     * daemon running until it is replaced (DaemonRefresh).
+     */
+    public static String daemonLineScript(String kernelDir) {
+        return "DP=''; for p in $(pidof awdld 2>/dev/null); do "
+                // cat, then tr: toybox tr retries a failed read of a gone process for ever (proc_cmdline).
+                + "  cat /proc/$p/cmdline 2>/dev/null | tr '\\000' ' ' | grep -q -- '--ctl' && { DP=$p; break; }; "
+                + "done; "
+                + "if [ -n \"$DP\" ]; then "
+                + "  DR=$(sha256sum /proc/$DP/exe 2>/dev/null | cut -c1-12); DK=$(sha256sum '" + kernelDir + "/awdld' 2>/dev/null | cut -c1-12); "
+                + "  if [ -n \"$DR\" ] && [ \"$DR\" = \"$DK\" ]; then DB=packaged; else DB=\"previous (running ${DR:-?}, packaged ${DK:-?})\"; fi; "
+                + "  DS=$(stat -c %Y /proc/$DP 2>/dev/null); "
+                + "  echo \"守护进程: pid=$DP binary=$DB since=$(date -d \"@${DS:-0}\" +%Y-%m-%dT%H:%M:%S 2>/dev/null || echo \"${DS:-?}\")\"; "
+                + "else echo '守护进程: none'; fi; ";
+    }
+
     /** Where the Wi-Fi firmware's crash dumps land on these phones. */
     static final String RAMDUMP_DIR = "/data/vendor/ramdump";
 
@@ -833,6 +853,7 @@ public final class DiagBundle {
                 + "ls /vendor/lib/modules/qca_cld3*.ko /vendor_dlkm/lib/modules/qca_cld3*.ko 2>/dev/null | tr '\\n' ' '; echo ''; "
                 + "echo \"上次重启原因: $(cat /proc/last_boot_reason 2>/dev/null | tr '\\n' ' ' || echo -)\"; "
                 + fwRestartSummaryScript(RAMDUMP_DIR)
+                + daemonLineScript(filesDir + "/kernel")
                 + "echo -n '上次崩溃日志(pstore): '; "
                 + "PSLIST=$(ls /sys/fs/pstore 2>/dev/null | tr '\\n' ' '); echo \"${PSLIST:-none}\"; "
                 + "echo '" + MARKER_DMESG + "'; "

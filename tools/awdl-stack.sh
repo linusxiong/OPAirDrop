@@ -4190,6 +4190,46 @@ stop_daemon() {
     return 1
 }
 
+# Whether the running daemon $1 is not the packaged binary ($BASE/awdld), by content. An app update
+# replaces the file -- unpack deletes it and writes a new one, so a new inode -- and the daemon that
+# was running goes on running the old image: nothing but a person's uninstall and install, or a
+# reboot, restarted it (device phase 5: a daemon of the previous build ran the new script for a
+# whole session). By content, not inode: a daemon the boot module started runs the payload's copy,
+# which is the same build in another file. DAEMON_STALE_WHY says which images.
+daemon_stale() {
+    DAEMON_STALE_WHY=
+    [ -r "/proc/$1/exe" ] && [ -f "$BASE/awdld" ] || return 1
+    _dsr=$(sha256sum "/proc/$1/exe" 2>/dev/null | cut -c1-12)
+    _dsp=$(sha256sum "$BASE/awdld" 2>/dev/null | cut -c1-12)
+    [ -n "$_dsr" ] && [ -n "$_dsp" ] && [ "$_dsr" != "$_dsp" ] || return 1
+    DAEMON_STALE_WHY="running $_dsr, packaged $_dsp"
+    return 0
+}
+
+# The app's call once it has unpacked a new awdld: a daemon that is not the packaged one goes at the
+# first safe moment. Asleep (the script's own mark), it is stopped now -- dormant, it carries
+# nothing, and the next wake starts $BASE/awdld; awake, nothing is touched here (rc 25) and the
+# app's next sleep, which stops the daemon, replaces it. Under the stack lock, as every wake and
+# sleep is.
+cmd_daemon_refresh() {
+    [ "$(id -u)" = 0 ] || die 'must run as root'
+    say 'STACK_SCRIPT_BEGIN'
+    if ! _dr_pid=$(ctl_daemon); then
+        say 'DAEMON_REFRESH_NONE no daemon is running; the next start runs the packaged awdld'
+        return 0
+    fi
+    if ! daemon_stale "$_dr_pid"; then
+        say "DAEMON_CURRENT pid=$_dr_pid runs the packaged awdld"
+        return 0
+    fi
+    if [ ! -e "$STATE/stack-sleeping" ]; then
+        say "DAEMON_STALE pid=$_dr_pid ($DAEMON_STALE_WHY) and the stack is awake: replaced at the next sleep"
+        return "$REBIND_SKIPPED_RC"
+    fi
+    stop_daemon
+    say "DAEMON_REFRESHED pid=$_dr_pid ($DAEMON_STALE_WHY) stopped while the stack sleeps; the next wake starts $BASE/awdld"
+}
+
 # Start the daemon that owns the tunnel, unless one is already watching the
 # control directory.
 #
@@ -4205,7 +4245,13 @@ start_daemon() {
     BOOT_NAME_ARG=$1
     if DAEMON_PID=$(ctl_daemon); then
         DAEMON_TUN=$(grep -q TUN_READY "$STATE/awdld.log" 2>/dev/null && echo up || echo unknown)
-        say "DAEMON_ALREADY pid=$DAEMON_PID"
+        if daemon_stale "$DAEMON_PID"; then
+            # Kept here (this may be a stop that found frames still out, or a boot over a live link):
+            # the app replaces it at the first safe moment (cmd_daemon_refresh, or its next sleep).
+            say "DAEMON_ALREADY pid=$DAEMON_PID (not the packaged awdld: $DAEMON_STALE_WHY; replaced at the next sleep)"
+        else
+            say "DAEMON_ALREADY pid=$DAEMON_PID"
+        fi
         # Re-asserted even though nothing was started: the sysctl survived the
         # previous run, the qdisc did not, because the tunnel it hangs on is
         # recreated by every daemon start. One `tc` on a path that already forks.
@@ -6198,6 +6244,7 @@ case "${1:-status}" in
     sleep-iface) locked 3 cmd_sleep_iface ;;
     wake) locked 3 cmd_wake "$@" ;;
     wake-iface) locked 3 cmd_wake_iface ;;
+    daemon-refresh) locked 3 cmd_daemon_refresh ;;
     post-wake) cmd_post_wake ;;
     link) locked 3 cmd_link ;;
     heal-5g) locked 30 cmd_heal_5g ;;

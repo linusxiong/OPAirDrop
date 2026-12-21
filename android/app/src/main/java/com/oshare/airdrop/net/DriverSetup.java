@@ -867,6 +867,7 @@ public final class DriverSetup {
             throw describeUnpackError(MANIFEST, local, e);
         }
         int written = 0;
+        List<String> wroteNames = new ArrayList<>();
         removeUnshipped(local, entries);
         List<KernelPayload.Pack> packs = KernelPayload.candidatesForDevice(context);
         for (Map.Entry<String, String> e : entries.entrySet()) {
@@ -895,10 +896,12 @@ public final class DriverSetup {
                 throw describeUnpackError(name, local, io);
             }
             written++;
+            wroteNames.add(name);
             if (name.equals("awdl-stack.sh") || name.equals("wonder-ven") || name.equals("awdld")) {
                 target.setExecutable(true, false);
             }
         }
+        DaemonRefresh.noteUnpacked(context, wroteNames);
         return written;
     }
 
@@ -941,12 +944,37 @@ public final class DriverSetup {
         return new IOException(detail, cause);
     }
 
+    /**
+     * The runtime files of this build on disk, at the app's start: an update leaves the previous
+     * build's script and daemon in files/kernel until something unpacks, and the zero-su wake and
+     * sleep never do. A new {@code awdld} written here makes the daemon's replacement due
+     * ({@link DaemonRefresh}). Call off the main thread; no su.
+     */
+    public static void refreshRuntimeFiles(Context context) {
+        try {
+            unpackRuntimeOnly(context, dir(context));
+        } catch (IOException | RuntimeException unpackable) {
+            Log.w("OPAirDrop", "driver| runtime files not refreshed at start: " + unpackable);
+        }
+    }
+
+    /** The su sleep, for a sleep that must stop the daemon (its replacement, {@link DaemonRefresh}). */
+    public static Result sleepSu(Context context) {
+        return runRuntime("sleep", context, "sleep-su");
+    }
+
+    /** The script's {@code daemon-refresh}: stops a daemon that is not the packaged binary, if asleep. */
+    public static Result daemonRefresh(Context context) {
+        return runRuntime("daemon-refresh", context, "daemon-refresh");
+    }
+
     /** Fast check/extract of userspace-only files (`awdld` + `awdl-stack.sh`, ~550 KB total) so
      * `wake()` never runs a stale daemon after an in-place APK update (`adb install -r`). */
     private static void unpackRuntimeOnly(Context context, File local) throws IOException {
         if (!local.isDirectory() && !local.mkdirs()) {
             return;
         }
+        List<String> wroteNames = new ArrayList<>();
         Map<String, String> entries = parseManifest(
                 read(context.getAssets().open(ASSETS + "/" + MANIFEST)));
         removeUnshipped(local, entries);
@@ -972,6 +1000,11 @@ public final class DriverSetup {
                 copy(in, out);
             }
             target.setExecutable(true, false);
+            wroteNames.add(name);
+        }
+        if (DaemonRefresh.noteUnpacked(context, wroteNames)) {
+            Log.i("OPAirDrop", "driver| a new awdld was unpacked; a daemon still running the previous one is replaced"
+                    + " at the first safe moment");
         }
     }
 

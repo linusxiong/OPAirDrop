@@ -61,6 +61,13 @@ public final class App extends Application {
         com.oshare.airdrop.net.WifiCountry.reapplySoon(this, "app start");
         // The file the script reads for the 6 GHz band, in step with the setting.
         com.oshare.airdrop.AppExecutors.io().execute(() -> com.oshare.airdrop.net.SixGhz.publish(this));
+        // After an update: this build's script and daemon on disk, and the running daemon's
+        // replacement due if it is the previous build's (DaemonRefresh).
+        com.oshare.airdrop.AppExecutors.io().execute(() -> {
+            com.oshare.airdrop.net.DriverSetup.refreshRuntimeFiles(this);
+            new android.os.Handler(android.os.Looper.getMainLooper())
+                    .post(() -> com.oshare.airdrop.net.AwdlPower.evaluate(this));
+        });
         com.oshare.airdrop.net.WifiCountry.install(this);
         // 不传页面：这里没有页面，也不该碰任何一个页面正在用的观察者。
         ReceiveService.follow(this);
