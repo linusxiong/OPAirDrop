@@ -845,6 +845,58 @@ public final class DriverSetup {
      * unpacking 38 MB on each start would be a visible delay for no benefit.
      */
     public static int unpack(Context context, File local) throws IOException {
+        synchronized (UNPACK_LOCK) {
+            return unpackLocked(context, local);
+        }
+    }
+
+    /**
+     * One unpacker at a time: the app's start refreshes the runtime files while a su run (the
+     * page's country read, the start's cleanup, a wake) may unpack them too. Each file is also
+     * written atomically ({@link #writeAsset}), so a script exec'd meanwhile is the old file or
+     * the new, never half of one.
+     */
+    private static final Object UNPACK_LOCK = new Object();
+
+    /**
+     * Writes asset {@code name} to {@code target} through {@code .<name>.tmp} in the same
+     * directory and a rename over it: a reader -- the shell exec'ing awdl-stack.sh, the daemon
+     * started from awdld -- sees the old file or the whole new one. The rename also replaces a
+     * root-owned older copy, as the directory is the app's.
+     */
+    private static void writeAsset(Context context, String name, File target, boolean executable) throws IOException {
+        writeAtomically(() -> context.getAssets().open(ASSETS + "/" + name), target, executable);
+    }
+
+    /** A source of bytes that may fail as the asset manager does. */
+    interface Source {
+        InputStream open() throws IOException;
+    }
+
+    /** {@link #writeAsset}'s write, from any {@link Source}. */
+    static void writeAtomically(Source source, File target, boolean executable) throws IOException {
+        File tmp = new File(target.getParentFile(), "." + target.getName() + ".tmp");
+        try {
+            if (tmp.exists()) {
+                tmp.delete();
+            }
+            try (InputStream in = source.open();
+                 FileOutputStream out = new FileOutputStream(tmp)) {
+                copy(in, out);
+                out.getFD().sync();
+            }
+            if (executable) {
+                tmp.setExecutable(true, false);
+            }
+            java.nio.file.Files.move(tmp.toPath(), target.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException | RuntimeException failed) {
+            tmp.delete();
+            throw failed instanceof IOException ? (IOException) failed : new IOException(failed);
+        }
+    }
+
+    private static int unpackLocked(Context context, File local) throws IOException {
         if (!local.isDirectory() && !local.mkdirs()) {
             throw new IOException("建不了目录 " + local.getAbsolutePath());
         }
@@ -872,22 +924,14 @@ public final class DriverSetup {
             if (target.isFile() && hash.equals(sha256(target))) {
                 continue;
             }
-            // 父目录归属本应用，先 unlink 可避免历史 root:root 属主文件导致 FileOutputStream EACCES。
-            if (target.exists()) {
-                target.delete();
-            }
-            try (InputStream in = context.getAssets().open(ASSETS + "/" + name);
-                 FileOutputStream out = new FileOutputStream(target)) {
-                copy(in, out);
+            try {
+                writeAsset(context, name, target,
+                        name.equals("awdl-stack.sh") || name.equals("wonder-ven") || name.equals("awdld"));
             } catch (IOException io) {
-                target.delete();
                 throw describeUnpackError(name, local, io);
             }
             written++;
             wroteNames.add(name);
-            if (name.equals("awdl-stack.sh") || name.equals("wonder-ven") || name.equals("awdld")) {
-                target.setExecutable(true, false);
-            }
         }
         DaemonRefresh.noteUnpacked(context, wroteNames);
         return written;
@@ -959,6 +1003,12 @@ public final class DriverSetup {
     /** Fast check/extract of userspace-only files (`awdld` + `awdl-stack.sh`, ~550 KB total) so
      * `wake()` never runs a stale daemon after an in-place APK update (`adb install -r`). */
     private static void unpackRuntimeOnly(Context context, File local) throws IOException {
+        synchronized (UNPACK_LOCK) {
+            unpackRuntimeOnlyLocked(context, local);
+        }
+    }
+
+    private static void unpackRuntimeOnlyLocked(Context context, File local) throws IOException {
         if (!local.isDirectory() && !local.mkdirs()) {
             return;
         }
@@ -979,15 +1029,7 @@ public final class DriverSetup {
             if (target.isFile() && hash.equals(sha256(target))) {
                 continue;
             }
-            // 父目录归属本应用，先 unlink 可避免历史 root:root 属主文件导致 FileOutputStream EACCES。
-            if (target.exists()) {
-                target.delete();
-            }
-            try (InputStream in = context.getAssets().open(ASSETS + "/" + name);
-                 FileOutputStream out = new FileOutputStream(target)) {
-                copy(in, out);
-            }
-            target.setExecutable(true, false);
+            writeAsset(context, name, target, true);
             wroteNames.add(name);
         }
         if (DaemonRefresh.noteUnpacked(context, wroteNames)) {

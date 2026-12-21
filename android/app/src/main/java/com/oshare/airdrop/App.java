@@ -56,13 +56,14 @@ public final class App extends Application {
         HotspotState.install(this);
         // 安装屏幕亮灭与按需休眠状态机，保证息屏无传输时释放内核唤醒锁。
         AwdlPower.install(this);
-        // A test build had a 6 GHz setting and a country setter (not part of this app): what they
-        // stored does not linger, and a code it set in this boot is cleared once (StaleSettings).
-        com.oshare.airdrop.AppExecutors.io().execute(() -> com.oshare.airdrop.net.StaleSettings.forget(this));
         // After an update: this build's script and daemon on disk, and the running daemon's
-        // replacement due if it is the previous build's (DaemonRefresh).
+        // replacement due if it is the previous build's (DaemonRefresh). Then, in the same task
+        // so its su run uses the files just written: a test build had a 6 GHz setting and a
+        // country setter (not part of this app); what they stored does not linger, and a code it
+        // set in this boot is cleared once (StaleSettings).
         com.oshare.airdrop.AppExecutors.io().execute(() -> {
             com.oshare.airdrop.net.DriverSetup.refreshRuntimeFiles(this);
+            com.oshare.airdrop.net.StaleSettings.forget(this);
             new android.os.Handler(android.os.Looper.getMainLooper())
                     .post(() -> com.oshare.airdrop.net.AwdlPower.evaluate(this));
         });

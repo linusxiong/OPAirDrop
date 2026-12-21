@@ -23,7 +23,11 @@ public final class StaleSettings {
     private StaleSettings() {
     }
 
-    /** Off the main thread; no su. */
+    /**
+     * Off the main thread. Runs su only when a test build's country choice is stored -- its one
+     * `country clear` ({@link WifiCountry#forgetTestBuildChoice}); otherwise none. The app's start
+     * calls it after the runtime files are refreshed, in the same task.
+     */
     public static void forget(Context context) {
         Context app = context.getApplicationContext();
         SharedPreferences prefs = app.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
