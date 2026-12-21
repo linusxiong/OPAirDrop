@@ -3492,6 +3492,7 @@ link_up() {
         freq_source=${pair#* }
         say "link_freq=$freq source=$freq_source"
     fi
+    cs_now _lu_cp
 
     if [ ! -e "$PCI/$AWDL_IF" ]; then
         iw phy "$phy" interface add "$AWDL_IF" type ibss 2>/dev/null \
@@ -3520,6 +3521,7 @@ link_up() {
             freq=$SOCIAL_FREQ
         fi
     fi
+    cs_now _lu_ca
     # A link that is whole is kept as it is (upstream fe80535, 558a8b1). `feed` is refused on
     # a tap that is up, and the retry below would take a healthy link down the checked way and
     # build it again: a daemon restart, a new join, and one more start/stop of the driver's
@@ -3653,8 +3655,8 @@ link_up() {
     LINK_UP_ERR=
     max_tries=${LINK_UP_MAX_TRIES:-6}
     n=0
-    _lu_u0=$(uptime_cs)
     cs_now _lu_cu
+    _lu_u0=$_lu_cu
     while :; do
         err=$(ip link set "$AWDL_IF" up 2>&1)
         rc=$?
@@ -3721,6 +3723,7 @@ link_up() {
     fi
     ip -6 maddr show dev "$AWDL_IF" 2>/dev/null | grep -q 'inet6 ff02::fb' \
         || ip -6 maddr add ff02::fb dev "$AWDL_IF" 2>/dev/null
+    cs_now _lu_cd
     # The daemon announces this number in every frame, so it is written only
     # once the tap has actually taken it. Writing it before the feed is how a
     # failed retune turned into a note claiming 5220 while the radio sat on
@@ -3734,7 +3737,10 @@ link_up() {
     # teeth.
     apply_tuning
     cs_now _lu_c1
-    LINK_UP_TIMES="link_ms=$(( (_lu_c1 - _lu_c0) * 10 )) feed_ms=$(( (_lu_cf1 - _lu_cf) * 10 )) up_ms=$(( (_lu_cu1 - _lu_cu) * 10 )) join_ms=$(( (_lu_cj1 - _lu_cu1) * 10 ))"
+    # Every stage, in order, adding up to link_ms: the phy and the frequency, the interface add,
+    # link_whole + tap_country, the feed, the width and rate caches, the first `up` (the tap's
+    # init), the join and its carrier, the addresses, apply_tuning.
+    LINK_UP_TIMES="link_ms=$(( (_lu_c1 - _lu_c0) * 10 )) phy_ms=$(( (_lu_cp - _lu_c0) * 10 )) add_ms=$(( (_lu_ca - _lu_cp) * 10 )) tap_ms=$(( (_lu_cf - _lu_ca) * 10 )) feed_ms=$(( (_lu_cf1 - _lu_cf) * 10 )) cache_ms=$(( (_lu_cu - _lu_cf1) * 10 )) up_ms=$(( (_lu_cu1 - _lu_cu) * 10 )) join_ms=$(( (_lu_cj1 - _lu_cu1) * 10 )) addr_ms=$(( (_lu_cd - _lu_cj1) * 10 )) tuning_ms=$(( (_lu_c1 - _lu_cd) * 10 ))"
     say "AWDL_LINK_UP iface=$AWDL_IF freq=$freq source=$freq_source ll=${ll:-none}"
 }
 
@@ -5872,8 +5878,8 @@ cmd_wake_iface() {
         say 'WAKE_IFACE_SKIPPED driver not loaded'
         return 1
     fi
-    _wk_u0=$(uptime_cs)
     cs_now _wk_c0
+    _wk_u0=$_wk_c0
     rm -f "$STATE/stack-sleeping"
     FAST_WAKE=1
     LINK_UP_MAX_TRIES=2
@@ -5979,8 +5985,8 @@ cmd_wake() {
         say 'WAKE_ALREADY_UP'
         return 0
     fi
-    _wk_u0=$(uptime_cs)
     cs_now _wk_c0
+    _wk_u0=$_wk_c0
     # If a dormant `awdld` is still alive while waking via fallback `su`, stop it so
     # `start_daemon` launches a fresh active instance attached to the new `wonder0`.
     if [ -e "$STATE/stack-sleeping" ] || [ ! -e "$PCI/$AWDL_IF" ] \

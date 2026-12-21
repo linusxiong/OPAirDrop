@@ -2273,12 +2273,22 @@ public class AwdlStackScriptTest {
         write(new File(dir(base, "state"), "stack-sleeping"), "1\n", false);
         countKernelLogReads();
         String out = sh(env + "cmd_wake wake Air; echo \"rc=$?\"");
+        String stages = " link_ms=(\\d+) phy_ms=(\\d+) add_ms=(\\d+) tap_ms=(\\d+) feed_ms=(\\d+) cache_ms=(\\d+) up_ms=(\\d+)"
+                + " join_ms=(\\d+) addr_ms=(\\d+) tuning_ms=(\\d+)";
         assertTrue(out, out.endsWith("rc=0") && out.matches("(?s).*STACK_AWAKE pid=4242 tun=up sta_links=0 active=- inactive=-"
-                + " ms=\\d+ link_ms=\\d+ feed_ms=\\d+ up_ms=\\d+ join_ms=\\d+ daemon_ms=\\d+ sta_ms=\\d+\n.*"));
+                + " ms=\\d+" + stages + " daemon_ms=\\d+ sta_ms=\\d+\n.*"));
+        // The stages add up to the whole of link_up: nothing in it is unattributed.
+        java.util.regex.Matcher st = java.util.regex.Pattern.compile(stages).matcher(out);
+        assertTrue(out, st.find());
+        long sum = 0;
+        for (int g = 2; g <= 10; g++) {
+            sum += Long.parseLong(st.group(g));
+        }
+        assertEquals(out, Long.parseLong(st.group(1)), sum);
         new File(fake, "net").delete();
         write(new File(dir(base, "state"), "stack-sleeping"), "1\n", false);
         out = sh(env + "cmd_wake_iface; echo \"rc=$?\"");
-        assertTrue(out, out.matches("(?s).*STACK_WAKE_IFACE ok ms=\\d+ link_ms=\\d+ feed_ms=\\d+ up_ms=\\d+ join_ms=\\d+\n.*"));
+        assertTrue(out, out.matches("(?s).*STACK_WAKE_IFACE ok ms=\\d+" + stages + "\n.*"));
         out = sh(env + "tune_tcp() { :; }; boot_receipt() { :; }; listening() { return 1; }; cmd_post_wake; wait");
         assertTrue(out, out.matches("(?s).*STACK_POST_WAKE ok sta_links=0 active=- inactive=- ms=\\d+ route_ms=\\d+ tcp_ms=\\d+"
                 + " sta_ms=\\d+(\n.*|)"));
