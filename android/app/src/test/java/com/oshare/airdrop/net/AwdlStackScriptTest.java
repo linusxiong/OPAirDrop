@@ -1957,8 +1957,8 @@ public class AwdlStackScriptTest {
     /**
      * The driver refusing a wake for the station's links (a Wi-Fi multi-link connection with 5 GHz
      * and 6 GHz both active, until fixes/0012): the wake's reason says so by mode and frequency --
-     * never a MAC -- and is marked coex-refused, so two of them ask for no restart; the slip it
-     * keeps is what the 6 GHz row reads to say it on the page.
+     * never a MAC -- and is marked coex-refused, so two of them ask for no restart; the slip keeps
+     * it for the diagnostics.
      */
     @Test
     public void aWakeRefusedForTheStationsLinksIsSaidAndAsksForNoRestart() throws Exception {
@@ -2015,6 +2015,13 @@ public class AwdlStackScriptTest {
         assertTrue(snap, snap.matches("sta_links=2 active=5180 inactive=6455 \\(\\d\\d:\\d\\d:\\d\\d\\)"));
         assertEquals("none this boot", com.oshare.airdrop.Diagnostics.staLinksLine(file, "boot-9"));
         assertEquals("none this boot", com.oshare.airdrop.Diagnostics.staLinksLine(null, "boot"));
+        // The snapshot's 6 GHz line goes by this wake's read: 6455 is kept disabled by the driver,
+        // whatever the framework's multi-link view says.
+        assertEquals("no (last wake: active=5180; framework now: mlo:5180/active,6455/active)",
+                com.oshare.airdrop.Diagnostics.staSixGhzLine(true, file, "boot", "mlo:5180/active,6455/active"));
+        assertEquals("n/a (AirDrop not awake)", com.oshare.airdrop.Diagnostics.staSixGhzLine(false, file, "boot", "5180"));
+        assertEquals("no (last wake: active=5180; framework now: unreadable)",
+                com.oshare.airdrop.Diagnostics.staSixGhzLine(true, file, "boot", null));
         // awdld's wake: wake-iface reads nothing; post-wake does.
         write(new File(root, "wlan0-link"), "Connected to 02:00:00:00:00:02 (on wlan0)\n\tfreq: 6135.0\n"
                 + "\tsignal: -60 dBm\n\ttx bitrate: 1441.1 MBit/s\n", false);
@@ -2025,6 +2032,15 @@ public class AwdlStackScriptTest {
         assertFalse(netLog(), netLog().contains("iw dev wlan0 link"));
         out = sh(env + "tune_tcp() { :; }; boot_receipt() { :; }; listening() { return 1; }; cmd_post_wake; wait");
         assertTrue(out, out.contains("STACK_POST_WAKE ok sta_links=1 active=6135 inactive=-"));
+        // One link, on 6 GHz, while AirDrop is awake: said, with what was measured next to one.
+        String six = com.oshare.airdrop.Diagnostics.staSixGhzLine(true, read(new File(root, "app/sta-links")), "boot", "6135");
+        assertEquals("yes: the station's active link is on 6 GHz (6135 MHz) while AirDrop is awake (last wake:"
+                + " active=6135; framework now: 6135) -- transfers next to a 6 GHz station were measured very slow"
+                + " (phone to Mac ~0.1 MB/s); under investigation", six);
+        // No wake of this boot read it, but the framework has a single link on 6 GHz now: that counts.
+        six = com.oshare.airdrop.Diagnostics.staSixGhzLine(true, read(new File(root, "app/sta-links")), "boot-9", "6455");
+        assertTrue(six, six.startsWith("yes: the station's active link is on 6 GHz (6455 MHz) while AirDrop is awake"
+                + " (last wake: none this boot; framework now: 6455)"));
         // A failed wake: its own line, and the slip.
         write(new File(root, "wlan0-link"), "Not connected.\n", false);
         out = sh(env + "find_wonder_phy() { echo wonder; }; link_up() { LINK_UP_ERR='RTNETLINK answers: Device or resource busy';"
@@ -2459,6 +2475,41 @@ public class AwdlStackScriptTest {
             n++;
         }
         assertTrue(n >= 5);
+    }
+
+    /**
+     * The 15T on one 6 GHz link (tools/testdata/iw-link/15t-6455.txt), with `iw dev wlan0 info`
+     * printing its channel line or -- the 15T's associated shape -- none: the station pick names
+     * 6455 either way, AirDrop's link stays on 5745 (`sta-on-6455`), the wake's words have it
+     * active, and a refusal of the driver naming only it is said in the plain words, by mode and
+     * frequency, never the MAC.
+     */
+    @Test
+    public void aStationOnOneSixGhzLinkIsReadAsItIs() throws Exception {
+        File testdata = new File(System.getProperty("user.dir"), "../../tools/testdata").getCanonicalFile();
+        java.nio.file.Files.copy(new File(testdata, "iw-link/15t-6455.txt").toPath(), new File(root, "link").toPath());
+        write(new File(new File(root, "bin"), "iw"), "#!/bin/sh\n"
+                + "case \"$*\" in\n"
+                + "  'dev wlan0 link') cat '" + root + "/link' ;;\n"
+                + "  'dev wlan0 info') cat '" + root + "/info' ;;\n"
+                + "esac\nexit 0\n", true);
+        String head = "Interface wlan0\n\tifindex 739\n\twdev 0x1\n\taddr 02:00:5e:10:20:40\n\tssid example-net\n"
+                + "\ttype managed\n\twiphy 0\n";
+        String[] infos = {head + "\tchannel 101 (6455 MHz), width: 80 MHz, center1: 6465 MHz\n\ttxpower 23.00 dBm\n",
+                head + "\ttxpower 23.00 dBm\n"};
+        for (String info : infos) {
+            write(new File(root, "info"), info, false);
+            assertEquals(info, "6455", sh("sta_freq"));
+            assertEquals(info, "5745 sta-on-6455", sh("pick_freq"));
+            assertEquals(info, "sta_links=1 active=6455 inactive=-", sh("sta_link_words"));
+            assertEquals(info, "active", sh("sta_six_ghz_link"));
+        }
+        String refused = "[  200.100000][T5] OPAIRSHARECOEXTOPO: refused freq=5745 reason=channels"
+                + " conns=[ sta:6455:02:5e:10:20:32:aa ] disabled_ml=[ ] dbs=1 sbs=0";
+        String said = sh("coex_refusal_words '" + refused + "'");
+        assertEquals("coex-refused: the Wi-Fi connection's links conflict with AirDrop's channel"
+                + " (reason=channels conns=sta:6455)", said);
+        assertFalse(said, said.contains("20:32"));
     }
 
     /** The station's 6 GHz link from one `iw dev wlan0 link`, into the country status the app reads. */

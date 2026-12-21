@@ -332,6 +332,7 @@ public final class Diagnostics {
         sb.append("Wi-Fi 规格: ").append(describeWifi(app)).append('\n');
         sb.append("Wi-Fi 国家码: ").append(describeCountry(app, forReport)).append('\n');
         sb.append("STA 链路（上次唤醒）: ").append(describeStaLinks(app)).append('\n');
+        sb.append("STA 6 GHz（AirDrop 醒着时）: ").append(describeStaSixGhz(app)).append('\n');
         sb.append("蜂窝/网络: ").append(describeNetwork(app)).append('\n');
         return sb.toString();
     }
@@ -435,6 +436,111 @@ public final class Diagnostics {
             }
         }
         return words;
+    }
+
+    /** 6 GHz as the snapshot counts it: channel 2 (5935 MHz) to channel 233 (7115 MHz). */
+    static boolean sixGhz(int mhz) {
+        return mhz >= 5935 && mhz <= 7115;
+    }
+
+    /**
+     * Whether the station's active link is on 6 GHz while AirDrop is awake: transfers next to a
+     * 6 GHz station were measured very slow (phone to Mac ~0.1 MB/s, 2026-12-20), under
+     * investigation. A diagnostics fact only, no warning on any page.
+     */
+    static String describeStaSixGhz(Context app) {
+        try {
+            boolean awake = !AwdlPower.sleeping() && !AwdlPower.waking() && !AwdlPower.sleepingOut();
+            String links = readSmall(new java.io.File(app.getFilesDir(), "sta-links"));
+            return staSixGhzLine(awake, links, com.oshare.airdrop.StackState.currentBoot(), frameworkStaNow(app));
+        } catch (Throwable t) {
+            return "err(" + t.getClass().getSimpleName() + ")";
+        }
+    }
+
+    /**
+     * The framework's station now: {@code <MHz>} for a single link, {@code mlo:<MHz>/<state>,...}
+     * for Wi-Fi 7 multi-link, {@code none} when not associated; null when unreadable.
+     */
+    private static String frameworkStaNow(Context app) {
+        try {
+            WifiManager wm = app.getSystemService(WifiManager.class);
+            if (wm == null || !wm.isWifiEnabled()) {
+                return "none";
+            }
+            @SuppressWarnings("deprecation")
+            WifiInfo info = wm.getConnectionInfo();
+            if (info == null || info.getFrequency() <= 0) {
+                return "none";
+            }
+            List<android.net.wifi.MloLink> mlo = info.getAssociatedMloLinks();
+            if (mlo == null || mlo.isEmpty()) {
+                return String.valueOf(info.getFrequency());
+            }
+            StringBuilder sb = new StringBuilder("mlo:");
+            for (int i = 0; i < mlo.size(); i++) {
+                android.net.wifi.MloLink l = mlo.get(i);
+                int f = android.net.wifi.ScanResult.convertChannelToFrequencyMhzIfSupported(l.getChannel(), l.getBand());
+                sb.append(i == 0 ? "" : ",").append(f).append('/').append(
+                        l.getState() == android.net.wifi.MloLink.MLO_LINK_STATE_ACTIVE ? "active" : "not-active");
+            }
+            return sb.toString();
+        } catch (Throwable unreadable) {
+            return null;
+        }
+    }
+
+    /**
+     * The snapshot's 6 GHz line. What decides is the driver's view: this boot's last wake's
+     * {@code iw} read ({@code files/sta-links}, {@code active=}) -- the framework can call a
+     * multi-link station's 6 GHz link active while the driver keeps it disabled next to AirDrop
+     * (the 15T's 5180 + 6455). A single-link association on 6 GHz, as the framework has it now,
+     * counts too: one link cannot be disabled while associated. The framework's multi-link view
+     * is shown, never counted. Frequencies only.
+     */
+    public static String staSixGhzLine(boolean awake, String staLinks, String boot, String frameworkNow) {
+        if (!awake) {
+            return "n/a (AirDrop not awake)";
+        }
+        String wake = staLinksLine(staLinks, boot);
+        int hit = 0;
+        String act = wakeWord(wake, "active=");
+        for (String f : act.split(",")) {
+            int mhz = parseMhz(f);
+            if (sixGhz(mhz)) {
+                hit = mhz;
+                break;
+            }
+        }
+        String fw = frameworkNow == null ? "unreadable" : frameworkNow;
+        if (hit == 0 && !fw.startsWith("mlo:") && sixGhz(parseMhz(fw))) {
+            hit = parseMhz(fw);
+        }
+        String seen = " (last wake: " + ("none this boot".equals(wake) ? "none this boot" : "active=" + act)
+                + "; framework now: " + fw + ")";
+        if (hit == 0) {
+            return "no" + seen;
+        }
+        return "yes: the station's active link is on 6 GHz (" + hit + " MHz) while AirDrop is awake" + seen
+                + " -- transfers next to a 6 GHz station were measured very slow (phone to Mac ~0.1 MB/s);"
+                + " under investigation";
+    }
+
+    private static String wakeWord(String line, String key) {
+        int i = line.indexOf(key);
+        if (i < 0) {
+            return "-";
+        }
+        int e = line.indexOf(' ', i);
+        return line.substring(i + key.length(), e < 0 ? line.length() : e);
+    }
+
+    private static int parseMhz(String word) {
+        try {
+            return Integer.parseInt(word.trim());
+        } catch (RuntimeException notANumber) {
+            return 0;
+        }
     }
 
     private static String readSmall(java.io.File f) {

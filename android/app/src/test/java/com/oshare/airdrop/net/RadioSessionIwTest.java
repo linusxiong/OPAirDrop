@@ -189,6 +189,42 @@ public class RadioSessionIwTest {
         assertEquals(0, IwOutput.radioFreqs("Interface wlan0\n\ttype managed\n")[1]);
     }
 
+    /**
+     * The 15T on one 6 GHz link, 6455 (iw-link/15t-6455.txt; `iw dev` with its channel line, or the
+     * 15T's associated shape with none). Nothing time-shares with AWDL: no transfer pause, no idle
+     * hold. For a 2.4 GHz hotspot it is a third channel next to 149 (the hotspot rules); with no
+     * channel line `iw dev` names no station channel and the rules read the framework's frequency
+     * (CoexArbiter.isConfiguredHotspotConflict), which is 6455 for a single link.
+     */
+    @Test
+    public void aStationOnOneSixGhzLinkIsAThirdChannelOnlyNextToAHotspot() throws Exception {
+        java.io.File testdata = new java.io.File(System.getProperty("user.dir"), "../../tools/testdata");
+        String link = new String(java.nio.file.Files.readAllBytes(new java.io.File(testdata, "iw-link/15t-6455.txt").toPath()),
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(6455, IwOutput.linkFreq(link));
+        String head = "Interface wlan0\n\tifindex 739\n\twdev 0x1\n\taddr 02:00:5e:10:20:40\n\tssid example-net\n"
+                + "\ttype managed\n\twiphy 0\n";
+        String info = head + "\tchannel 101 (6455 MHz), width: 80 MHz, center1: 6465 MHz\n\ttxpower 23.00 dBm\n";
+        RadioSession.StaRadio r = RadioSession.parseIwStaRadio(info);
+        assertEquals(6455, r.mhz);
+        assertEquals(80, r.widthMhz);
+        assertFalse(RadioSession.isConflicting5g(r.mhz, r.widthMhz));
+        assertFalse(StaBand.timeShares(6455));
+        assertFalse(StaBand.mayTimeShare(true, true, 6455, false));
+        String ap = "Interface swlan0\n\tifindex 742\n\ttype AP\n\tchannel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz\n";
+        int[] f = IwOutput.radioFreqs(ap + info);
+        assertEquals(2437, f[0]);
+        assertEquals(6455, f[1]);
+        assertTrue(HotspotState.configuredBandConflicts(true, f[1]));
+        assertTrue(HotspotState.configuredBandConflicts(false, f[1]));
+        // The 15T's associated shape: no channel line, not "not associated".
+        String bare = head + "\ttxpower 23.00 dBm\n";
+        assertTrue(IwOutput.associatedWithoutChannel(bare));
+        assertEquals(null, RadioSession.parseIwStaRadio(bare));
+        assertEquals(0, IwOutput.radioFreqs(ap + bare)[1]);
+        assertTrue(HotspotState.configuredBandConflicts(true, 6455));
+    }
+
     @Test
     public void linkFreqZeroWhenNotConnected() {
         assertEquals(0, IwOutput.linkFreq("Not connected.\n"));
