@@ -325,6 +325,45 @@ public class DiagBundleTest {
         assertTrue(entries.get(DiagBundle.CRASH_LOG_ENTRY).contains("Kernel panic peer=**:**:**:**:**:**#"));
     }
 
+    /**
+     * The daemon line's {@code since} is when the process started, not when its {@code /proc} entry
+     * was first looked up (device phase 6: 22:11:23 for a daemon started at 22:08:15): a daemon
+     * whose comm is {@code awdld) (x y} (spaces and parentheses, as a comm may have), looked up four
+     * seconds after it started, is said to have started then.
+     */
+    @Test
+    public void theDaemonsSinceIsWhenItStarted() throws Exception {
+        org.junit.Assume.assumeTrue("needs Linux /proc", new File("/proc/stat").isFile() && new File("/proc/self/stat").isFile());
+        File root = Files.createTempDirectory("opairdrop-since").toFile();
+        try {
+            File kernel = new File(root, "kernel");
+            File bin = new File(root, "bin");
+            assertTrue(kernel.mkdirs() && bin.mkdirs());
+            File running = new File(root, "awdld) (x y");
+            Files.copy(new File("/bin/sh").toPath(), running.toPath());
+            assertTrue(running.setExecutable(true));
+            Files.copy(new File("/bin/sh").toPath(), new File(kernel, "awdld").toPath());
+            write(new File(bin, "pidof"), "#!/bin/sh\ncat '" + root + "/pid'\n");
+            assertTrue(new File(bin, "pidof").setExecutable(true));
+            String script = "T0=$(date +%s); '" + running + "' -c 'while :; do /bin/sleep 1; done' x --ctl >/dev/null 2>&1 &"
+                    + " echo $! > '" + root + "/pid'; /bin/sleep 4; "
+                    + "grep -q ') (x y) ' /proc/$(cat '" + root + "/pid')/stat || echo COMM_NOT_SET; "
+                    + DiagBundle.daemonLineScript(kernel.getPath())
+                    + "for d in -2 -1 0 1 2; do echo \"want=$(date -d \"@$((T0 + d))\" +%Y-%m-%dT%H:%M:%S)\"; done; "
+                    + "kill $(cat '" + root + "/pid')";
+            String out = runWithBin(script, bin);
+            assertFalse(out, out.contains("COMM_NOT_SET"));
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("since=(\\S+)").matcher(out);
+            assertTrue(out, m.find());
+            assertTrue(out, out.contains("want=" + m.group(1) + "\n"));
+            assertTrue(out, out.contains("binary=packaged"));
+        } finally {
+            try (java.util.stream.Stream<java.nio.file.Path> walk = Files.walk(root.toPath())) {
+                walk.sorted(Comparator.reverseOrder()).map(java.nio.file.Path::toFile).forEach(File::delete);
+            }
+        }
+    }
+
     /** The snapshot says whether the running daemon is the packaged binary (device phase 5). */
     @Test
     public void theSnapshotSaysWhichDaemonBuildIsRunning() throws Exception {

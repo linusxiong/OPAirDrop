@@ -502,6 +502,13 @@ public final class DiagBundle {
      * -- and since when. {@code 守护进程: pid=N binary=packaged|previous (running <sha12>, packaged
      * <sha12>) since=<time>}, or {@code 守护进程: none}. An app update leaves the previous build's
      * daemon running until it is replaced (DaemonRefresh).
+     *
+     * <p>{@code since} is when the process started: field 22 of {@code /proc/<pid>/stat} (clock
+     * ticks after boot), read after the last {@code ") "} -- a comm may hold spaces and
+     * parentheses -- over {@code CLK_TCK}, plus {@code btime} of {@code /proc/stat}. Not {@code
+     * stat -c %Y /proc/<pid>}: that is when the {@code /proc} entry was first looked up (it said
+     * 22:11:23 for a daemon started at 22:08:15). The sum is awk's: mksh's arithmetic is 32 bits,
+     * and the ticks pass 2^31 after 248 days up at 100 Hz.
      */
     public static String daemonLineScript(String kernelDir) {
         return "DP=''; for p in $(pidof awdld 2>/dev/null); do "
@@ -511,8 +518,11 @@ public final class DiagBundle {
                 + "if [ -n \"$DP\" ]; then "
                 + "  DR=$(sha256sum /proc/$DP/exe 2>/dev/null | cut -c1-12); DK=$(sha256sum '" + kernelDir + "/awdld' 2>/dev/null | cut -c1-12); "
                 + "  if [ -n \"$DR\" ] && [ \"$DR\" = \"$DK\" ]; then DB=packaged; else DB=\"previous (running ${DR:-?}, packaged ${DK:-?})\"; fi; "
-                + "  DS=$(stat -c %Y /proc/$DP 2>/dev/null); "
-                + "  echo \"守护进程: pid=$DP binary=$DB since=$(date -d \"@${DS:-0}\" +%Y-%m-%dT%H:%M:%S 2>/dev/null || echo \"${DS:-?}\")\"; "
+                + "  DT=$(sed 's/.*) //' /proc/$DP/stat 2>/dev/null | awk '{ print $20 }'); "
+                + "  DHZ=$(getconf CLK_TCK 2>/dev/null); "
+                + "  DS=$(awk -v t=\"$DT\" -v hz=\"${DHZ:-100}\" '/^btime / { if (t ~ /^[0-9]+$/ && hz + 0 > 0) printf \"%d\", $2 + t / hz }' /proc/stat 2>/dev/null); "
+                + "  if [ -n \"$DS\" ]; then DS=$(date -d \"@$DS\" +%Y-%m-%dT%H:%M:%S 2>/dev/null || echo \"$DS\"); else DS='?'; fi; "
+                + "  echo \"守护进程: pid=$DP binary=$DB since=$DS\"; "
                 + "else echo '守护进程: none'; fi; ";
     }
 
