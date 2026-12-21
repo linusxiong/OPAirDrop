@@ -143,7 +143,7 @@ public final class Log {
     /**
      * The logcat half. Off the phone -- the JVM the unit tests run on -- {@code android.util.Log} is
      * a stub whose every method throws; a line that cannot reach logcat is no reason for the code
-     * that wrote it to fail, so a test can drive code that logs (WifiCountry.apply, DriverSetup).
+     * that wrote it to fail, so a test can drive code that logs (WifiCountry.forgetTestBuildChoice, DriverSetup).
      */
     private static int logcat(int priority, String tag, String message) {
         try {

@@ -2774,7 +2774,7 @@ note_tap_country() {
 
 # Before the tap stops: its stop sets the driver to the country it cached at its start, which
 # may no longer be the driver's (a country the framework pushed since -- after a cold start,
-# or a `country set`). `wonder-ven reg` only updates that cache. Every sleep stops the tap, so
+# or a separate module's code). `wonder-ven reg` only updates that cache. Every sleep stops the tap, so
 # the usual case costs one `iw reg get`: the driver's country is still what the tap was fed,
 # and nothing else runs. Its time is part of the stop's pre_ms. Nothing without wonder-ven or
 # wonder0, or when the driver names no country.
@@ -2793,20 +2793,20 @@ tap_country_refresh() {
 }
 
 # ---------------------------------------------------------------------------
-# `country set <CC>` / `country clear` / `country status`: the phone's Wi-Fi country code
+# `country status` / `country clear`: the phone's Wi-Fi country code, read
 #
-# For the app's opt-in setting (WifiCountry.java): a China model has CN, under which no 6 GHz
-# channel exists, and a person abroad may choose another code. Only the framework's own way is
-# used: `cmd wifi force-country-code enabled <CC>` (`disabled` to clear), the same override
-# the framework's shell offers; it lasts until the framework restarts (a reboot), so the app
-# applies it again after each boot. No driver-private command is sent. What happened is read
-# back -- the framework (`cmd wifi get-country-code`), the driver (`iw reg get`), and the
-# 6 GHz channels the driver enables (`iw phy`, 5935-7115 MHz, not disabled) -- and published
-# to the app as `files/country-state`, one line.
+# AirDrop runs on 5745 MHz (channel 149) only, and whether that channel is usable is the
+# country code's: so the code is read, never set here. Setting one (and turning the 6 GHz band
+# on) is configuration -- the framework's `cmd wifi force-country-code`, the Wi-Fi ini -- not
+# driver work, and a separate module does it. `status` reads back the framework (`cmd wifi
+# get-country-code`), the driver (`iw reg get`), the 6 GHz channels the driver enables (`iw
+# phy`, 5935-7115 MHz) and 5745's state, published to the app as `files/country-state`, one
+# line; the app says plainly when 5745 is not usable. The tap follows the driver's code
+# (tap_country), whoever set it.
 #
-# A code under which AirDrop's channel (5745 MHz) is disabled is undone at once and refused
-# (rc 31). The framework refusing is rc 30, with its words. Never while a stack start, stop,
-# sleep or wake runs (the stack lock); the app does not ask during a transfer.
+# `clear` is only the one-time cleanup after a test build of this app that could set a code
+# (`country-forced` is its record): only that build's code of this boot is cleared, under the
+# stack lock, never someone else's. `set` is refused (rc 2): nothing is changed.
 COUNTRY_FILE=country-forced
 COUNTRY_SETTLE_TRIES=${COUNTRY_SETTLE_TRIES:-10}
 
@@ -2817,7 +2817,7 @@ country_valid() {
     esac
 }
 
-# The code this boot's `country set` asked for, from any of our state directories.
+# The code a test build's `country set` asked for in this boot, from any of our state directories.
 our_country() {
     for _ocd in $(stop_marker_dirs); do
         [ -r "$_ocd/$COUNTRY_FILE" ] || continue
@@ -2962,8 +2962,8 @@ country_tap_refresh() {
 cmd_country() {
     [ "$(id -u)" = 0 ] || die 'must run as root'
     # Every answer below is the script's, not root's refusal: the app tells the two apart by
-    # this line (DriverSetup.detectRootFailure), so a busy lock (23), the framework's no (30)
-    # and an undone code (31) reach WifiCountry as what they are.
+    # this line (DriverSetup.detectRootFailure), so a busy lock (23) and the framework's no (30)
+    # reach WifiCountry as what they are.
     say 'STACK_SCRIPT_BEGIN'
     mkdir -p "$STATE"
     case "${2:-status}" in
@@ -2973,57 +2973,17 @@ cmd_country() {
             return 0
             ;;
         set)
-            _cc_want=$(printf '%s' "${3:-}" | tr 'a-z' 'A-Z')
-            if ! country_valid "$_cc_want"; then
-                say "COUNTRY_REFUSED '${3:-}' is not a country code (two letters, A-Z)"
-                return 2
-            fi
-            country_lock || return 23
-            _cc_out=$(cmd wifi force-country-code enabled "$_cc_want" 2>&1)
-            _cc_rc=$?
-            if [ "$_cc_rc" != 0 ] || country_refused "$_cc_out"; then
-                stack_unlock
-                COUNTRY_STEP=framework-refused
-                say "COUNTRY_SET_FAILED step=framework rc=$_cc_rc: $(printf '%s' "${_cc_out:-no output}" | head -n 1 | cut -c1-200)"
-                country_status
-                return 30
-            fi
-            printf '%s %s\n' "$(boot_id)" "$_cc_want" > "$STATE/$COUNTRY_FILE" 2>/dev/null
-            stack_unlock
-            say "COUNTRY_SET step=framework cmd wifi force-country-code enabled $_cc_want: ok"
-            # The wait for the driver, outside the lock.
-            if country_settle "$_cc_want"; then
-                if [ "$(phy_channels | awk '$1 == 5745 { print $2; exit }')" = disabled ]; then
-                    if ! country_lock; then
-                        # Not undone now: the app's next apply finds it again (its status
-                        # does not hold) and undoes it then.
-                        COUNTRY_STEP=undo-pending
-                        country_status
-                        return 23
-                    fi
-                    cmd wifi force-country-code disabled >/dev/null 2>&1
-                    for _ccd in $(stop_marker_dirs); do rm -f "$_ccd/$COUNTRY_FILE"; done
-                    stack_unlock
-                    COUNTRY_STEP=refused-awdl-channel
-                    say "COUNTRY_REFUSED $_cc_want disables 5745 MHz (channel 149), the only channel AirDrop runs on; undone"
-                    country_status
-                    return 31
-                fi
-                COUNTRY_STEP=applied
-            else
-                # The framework took it; the driver follows when Wi-Fi is on (or the
-                # framework is not pushing it at all -- the status line says which).
-                COUNTRY_STEP=framework-only
-                say "COUNTRY_PENDING the framework has $_cc_want; the driver still says $(driver_country || true)"
-            fi
-            country_tap_refresh
-            country_status
-            return 0
+            # Setting a code is configuration, not part of this stack: a separate module does it.
+            say 'COUNTRY_SET_NOT_HERE setting a country code is not part of this stack (a separate module does it); nothing changed'
+            return 2
             ;;
         clear)
-            # Only a code this app set in this boot is cleared: the framework's override may be
-            # someone else's, and after a reboot ours is gone anyway.
+            # Only the one-time cleanup after a test build of this app that could set a code: only a
+            # code this app set in this boot is cleared -- the framework's override may be someone
+            # else's (now: the separate module's), and after a reboot ours is gone anyway. Records
+            # of other boots go too.
             if ! our_country >/dev/null; then
+                for _ccd in $(stop_marker_dirs); do rm -f "$_ccd/$COUNTRY_FILE"; done
                 COUNTRY_STEP=clear-not-ours
                 say 'COUNTRY_CLEAR_SKIPPED no code of ours in this boot; nothing cleared'
                 country_status
@@ -3053,7 +3013,7 @@ cmd_country() {
             return 0
             ;;
         *)
-            say 'usage: awdl-stack.sh country set <CC>|clear|status'
+            say 'usage: awdl-stack.sh country status|clear'
             return 2
             ;;
     esac

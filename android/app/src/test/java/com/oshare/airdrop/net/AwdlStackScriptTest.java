@@ -652,14 +652,14 @@ public class AwdlStackScriptTest {
     }
 
     /**
-     * The reviewer's case: `country set JP` with Wi-Fi off (the framework has JP, the driver still
-     * CN), then the link comes up. The tap is fed the driver's CN at both feeds, never the unchecked JP.
+     * The reviewer's case: a code set with Wi-Fi off -- now by another module -- (the framework
+     * has JP, the driver still CN), then the link comes up. The tap is fed the driver's CN at both
+     * feeds, never the unchecked JP.
      */
     @Test
     public void aCodeTheDriverDoesNotHaveIsNeverFedToTheTap() throws Exception {
         String env = countryPhone(false);
-        assertTrue(sh(env + "cmd_country country set JP; echo \"rc=$?\"").endsWith("rc=0"));
-        assertEquals("JP", read(new File(root, "fw")).trim());
+        write(new File(root, "fw"), "JP\n", false);
         String feeds = linkUpFeeds(env, true);
         assertEquals(feeds, 2, feeds.split("wonder-ven wonder0 feed 5745 ", -1).length - 1);
         for (String line : feeds.split("\n")) {
@@ -672,7 +672,8 @@ public class AwdlStackScriptTest {
         tearDown();
         setUp();
         env = countryPhone(true);
-        sh(env + "cmd_country country set US");
+        write(new File(root, "fw"), "US\n", false);
+        write(new File(root, "drv"), "US\n", false);
         feeds = linkUpFeeds(env, false);
         assertTrue(feeds, feeds.contains("wonder-ven wonder0 feed 5745 ") && feeds.trim().split("\n")[0].endsWith(" US"));
     }
@@ -728,94 +729,69 @@ public class AwdlStackScriptTest {
         return f.isFile() ? read(f).trim() : "";
     }
 
+    /**
+     * Whatever set the code (the system, another module), `country status` reads it back -- the
+     * framework's, the driver's, the 6 GHz channels, 5745's state -- and asks the framework
+     * nothing but its code. `set` is not this stack's: refused, nothing asked, nothing recorded.
+     */
     @Test
-    public void aCountryIsSetThroughTheFrameworkAndReadBack() throws Exception {
+    public void theCountryIsReadBackAndNeverSetHere() throws Exception {
         String env = countryPhone(true);
-        String out = sh(env + "cmd_country country set us; echo \"rc=$?\"");
+        write(new File(root, "fw"), "US\n", false);
+        write(new File(root, "drv"), "US\n", false);
+        String out = sh(env + "cmd_country country status; echo \"rc=$?\"");
         assertTrue(out, out.endsWith("rc=0"));
-        assertTrue(out, out.contains("COUNTRY_SET step=framework cmd wifi force-country-code enabled US: ok"));
         String st = countryState();
-        assertTrue(st, st.startsWith("country effective=US framework=US driver=US source=ours ours=US"
-                + " six_ghz=2 six_ghz_noir=1 six_ghz_listed=3 awdl_5745=ok step=applied boot=boot at="));
-        assertEquals("boot-0 US", read(new File(base, "state/country-forced")).trim());
+        assertTrue(st, st.startsWith("country effective=US framework=US driver=US source=system ours=-"
+                + " six_ghz=2 six_ghz_noir=1 six_ghz_listed=3 awdl_5745=ok step=status boot=boot at="));
+        assertEquals("cmd wifi get-country-code", read(new File(fake, "cmd")).trim());
         // The tap follows the driver alone: a code the driver does not have yet is not pushed by it.
         assertEquals("rc=0 cc=US", sh(env + "tap_country; echo \"rc=$? cc=$TAP_CC\""));
         write(new File(root, "drv"), "CN\n", false);
         assertEquals("rc=0 cc=CN", sh(env + "tap_country; echo \"rc=$? cc=$TAP_CC\""));
-        write(new File(root, "drv"), "US\n", false);
-        // Clear: the framework's own code again, ours gone.
-        out = sh(env + "cmd_country country clear; echo \"rc=$?\"");
-        assertTrue(out, out.endsWith("rc=0") && out.contains("COUNTRY_CLEARED"));
-        assertFalse(new File(base, "state/country-forced").exists());
-        st = countryState();
-        assertTrue(st, st.startsWith("country effective=CN framework=CN driver=CN source=system ours=-"
-                + " six_ghz=0 six_ghz_noir=0 six_ghz_listed=3 awdl_5745=ok step=cleared"));
-        // Status: read only, nothing asked of the framework but its code.
+        // Set: refused before anything is asked of the framework.
         new File(fake, "cmd").delete();
-        sh(env + "cmd_country country status");
-        assertEquals("cmd wifi get-country-code", read(new File(fake, "cmd")).trim());
+        for (String code : new String[] {"DE", "jp", ""}) {
+            out = sh(env + "cmd_country country set '" + code + "'; echo \"rc=$?\"");
+            assertTrue(code + ": " + out, out.endsWith("rc=2") && out.contains("COUNTRY_SET_NOT_HERE"));
+        }
+        assertFalse(new File(fake, "cmd").exists());
+        assertEquals("US", read(new File(root, "fw")).trim());
+        assertFalse(new File(base, "state/country-forced").exists());
     }
 
+    /** What the code leaves AirDrop and 6 GHz is read and said, never undone: the code is not this app's. */
     @Test
-    public void whatTheCountryCannotDoIsSaidNotPretended() throws Exception {
+    public void whatTheCountryLeavesIsSaidNotUndone() throws Exception {
         // The driver exposes no 6 GHz band at all (firmware or board data): said as 0 of 0.
         String env = countryPhone(true);
         write(new File(root, "no-6g"), "", false);
-        assertTrue(sh(env + "cmd_country country set US; echo \"rc=$?\"").endsWith("rc=0"));
-        assertTrue(countryState(), countryState().contains("driver=US source=ours ours=US six_ghz=0 six_ghz_noir=0"
-                + " six_ghz_listed=0 awdl_5745=ok step=applied"));
+        write(new File(root, "drv"), "US\n", false);
+        sh(env + "cmd_country country status");
+        assertTrue(countryState(), countryState().contains("driver=US source=system ours=- six_ghz=0 six_ghz_noir=0"
+                + " six_ghz_listed=0 awdl_5745=ok step=status"));
         tearDown();
         setUp();
-        // Wi-Fi off: the framework has it, the driver does not yet.
+        // Wi-Fi off: the framework has it, the driver does not yet; the tap has the driver's CN.
         env = countryPhone(false);
-        String out = sh(env + "cmd_country country set US; echo \"rc=$?\"");
-        assertTrue(out, out.endsWith("rc=0") && out.contains("COUNTRY_PENDING the framework has US; the driver still says CN"));
-        assertTrue(countryState(), countryState().contains("effective=CN framework=US driver=CN source=ours ours=US"));
-        assertTrue(countryState(), countryState().contains("step=framework-only"));
-        // The tap does not push the unchecked code: it has the driver's CN.
+        write(new File(root, "fw"), "US\n", false);
+        sh(env + "cmd_country country status");
+        assertTrue(countryState(), countryState().startsWith("country effective=CN framework=US driver=CN source=system"));
         assertEquals("rc=0 cc=CN", sh(env + "tap_country; echo \"rc=$? cc=$TAP_CC\""));
         tearDown();
         setUp();
-        // Framework-only at set time, then Wi-Fi comes on and the driver takes a code that
-        // disables 5745: the app's next apply (the same `set`) finds it and undoes it.
-        env = countryPhone(false);
-        out = sh(env + "cmd_country country set JP; echo \"rc=$?\"");
-        assertTrue(out, out.endsWith("rc=0") && out.contains("COUNTRY_PENDING the framework has JP"));
-        write(new File(root, "wifi-on"), "1\n", false);
+        // A code under which AirDrop's channel is disabled: said (the app's line says AirDrop
+        // cannot work), and left as it is -- only `status` ran, nothing asked to change.
+        env = countryPhone(true);
+        write(new File(root, "fw"), "JP\n", false);
         write(new File(root, "drv"), "JP\n", false);
-        out = sh(env + "cmd_country country set JP; echo \"rc=$?\"");
-        assertTrue(out, out.endsWith("rc=31") && out.contains("COUNTRY_REFUSED JP disables 5745 MHz"));
-        assertEquals("CN", read(new File(root, "fw")).trim());
-        assertFalse(new File(base, "state/country-forced").exists());
-        assertTrue(countryState(), countryState().contains("step=refused-awdl-channel"));
-        tearDown();
-        setUp();
-        // The framework refuses: its words, rc 30, nothing recorded as ours.
-        env = countryPhone(true);
-        write(new File(root, "refuse-output"), "Unknown command: force-country-code\n", false);
-        out = sh(env + "cmd_country country set US; echo \"rc=$?\"");
-        assertTrue(out, out.endsWith("rc=30"));
-        assertTrue(out, out.contains("COUNTRY_SET_FAILED step=framework rc=255: Unknown command: force-country-code"));
-        assertFalse(new File(base, "state/country-forced").exists());
-        assertTrue(countryState(), countryState().contains("framework=CN driver=CN source=system")
-                && countryState().contains("step=framework-refused"));
-        tearDown();
-        setUp();
-        // A code without AirDrop's channel: undone and refused.
-        env = countryPhone(true);
-        out = sh(env + "cmd_country country set JP; echo \"rc=$?\"");
-        assertTrue(out, out.endsWith("rc=31"));
-        assertTrue(out, out.contains("COUNTRY_REFUSED JP disables 5745 MHz (channel 149)"));
-        assertEquals("CN", read(new File(root, "fw")).trim());
-        assertFalse(new File(base, "state/country-forced").exists());
-        assertTrue(countryState(), countryState().contains("step=refused-awdl-channel"));
-        // Not a code: refused before anything is asked.
-        new File(fake, "cmd").delete();
-        for (String bad : new String[] {"U1", "USA", "", "00"}) {
-            out = sh(env + "cmd_country country set '" + bad + "'; echo \"rc=$?\"");
-            assertTrue(bad + ": " + out, out.endsWith("rc=2") && out.contains("COUNTRY_REFUSED"));
-        }
-        assertFalse(new File(fake, "cmd").exists());
+        String out = sh(env + "cmd_country country status; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0"));
+        assertTrue(countryState(), countryState().contains("effective=JP") && countryState().contains("awdl_5745=disabled step=status"));
+        assertEquals("cmd wifi get-country-code", read(new File(fake, "cmd")).trim());
+        assertEquals("JP", read(new File(root, "fw")).trim());
+        WifiCountry.Status parsed = WifiCountry.Status.parse(countryState());
+        assertFalse(parsed.airdropChannelUsable());
     }
 
     /**
@@ -835,35 +811,45 @@ public class AwdlStackScriptTest {
                 + " echo unlock >> " + r + "lock-log'; rm -f " + r + "locked'; }; ";
     }
 
-    /** The country changes hold the stack lock only around each change; the driver wait runs without it. */
+    /** A test build's US, set in this boot: its record and the framework's override. */
+    private void testBuildSetUs() throws IOException {
+        write(new File(dir(base, "state"), "country-forced"), "boot-0 US\n", false);
+        write(new File(root, "fw"), "US\n", false);
+        write(new File(root, "drv"), "US\n", false);
+    }
+
+    /**
+     * The cleanup's clear holds the stack lock only around the framework command; the driver wait
+     * runs without it, and the status takes no lock at all.
+     */
     @Test
     public void theCountryHoldsTheStackLockOnlyAroundItsChanges() throws Exception {
         String env = countryPhone(true) + lockLog();
-        String out = sh(env + "cmd_country country set US; echo \"rc=$?\"");
-        assertTrue(out, out.endsWith("rc=0"));
+        testBuildSetUs();
+        String out = sh(env + "cmd_country country clear; echo \"rc=$?\"");
+        assertTrue(out, out.endsWith("rc=0") && out.contains("COUNTRY_CLEARED"));
         String log = read(new File(root, "lock-log"));
         // The change under the lock, the read-back after it.
         assertTrue(log, log.startsWith("lock 3\nunlock\n"));
         assertTrue(log, log.contains("reg get locked=0") && !log.contains("reg get locked=1"));
-        // Busy at the change: refused (rc 23) before anything is asked of the framework.
+        // Status: no lock.
+        write(new File(root, "lock-log"), "", false);
+        sh(env + "cmd_country country status");
+        assertFalse(read(new File(root, "lock-log")), read(new File(root, "lock-log")).contains("lock 3"));
+        // Busy at the change: refused (rc 23) before anything is asked of the framework, the record kept.
+        testBuildSetUs();
         write(new File(root, "busy"), "", false);
         new File(fake, "cmd").delete();
-        out = sh(env + "cmd_country country set DE; echo \"rc=$?\"");
+        out = sh(env + "cmd_country country clear; echo \"rc=$?\"");
         assertTrue(out, out.endsWith("rc=23") && out.contains("STACK_BUSY country refused after 3s"));
-        assertFalse(new File(fake, "cmd").isFile() && read(new File(fake, "cmd")).contains("enabled DE"));
-        new File(root, "busy").delete();
-        tearDown();
-        setUp();
-        // Busy at the undo of a code that disables 5745: left for the app's next apply, said.
-        env = countryPhone(true) + lockLog();
-        write(new File(root, "busy-after"), "", false);
-        out = sh(env + "cmd_country country set JP; echo \"rc=$?\"");
-        assertTrue(out, out.endsWith("rc=23"));
-        assertEquals("JP", read(new File(root, "fw")).trim());
-        assertTrue(countryState(), countryState().contains("step=undo-pending"));
+        assertFalse(new File(fake, "cmd").isFile() && read(new File(fake, "cmd")).contains("force-country-code"));
+        assertEquals("boot-0 US", read(new File(base, "state/country-forced")).trim());
     }
 
-    /** Clear touches the phone only for a code this app set in this boot, and keeps the record if refused. */
+    /**
+     * The one-time cleanup's clear touches the phone only for a code a test build of this app set
+     * in this boot, and keeps the record if refused.
+     */
     @Test
     public void clearOnlyUndoesOurOwnCode() throws Exception {
         String env = countryPhone(true);
@@ -873,11 +859,13 @@ public class AwdlStackScriptTest {
         assertTrue(out, out.endsWith("rc=0") && out.contains("COUNTRY_CLEAR_SKIPPED no code of ours in this boot"));
         assertFalse(read(new File(fake, "cmd")).contains("force-country-code disabled"));
         assertEquals("DE", read(new File(root, "fw")).trim());
-        // Ours from an earlier boot: not ours any more.
+        // Ours from an earlier boot: not ours any more, and the stale record goes.
         write(new File(dir(base, "state"), "country-forced"), "boot-9 US\n", false);
         assertTrue(sh(env + "cmd_country country clear").contains("COUNTRY_CLEAR_SKIPPED"));
+        assertFalse(new File(base, "state/country-forced").exists());
+        assertEquals("DE", read(new File(root, "fw")).trim());
         // Ours, and the framework refuses: rc 30, the record (and so the status) still ours.
-        sh(env + "cmd_country country set US");
+        testBuildSetUs();
         write(new File(root, "refuse-clear"), "", false);
         out = sh(env + "cmd_country country clear; echo \"rc=$?\"");
         assertTrue(out, out.endsWith("rc=30") && out.contains("COUNTRY_CLEAR_FAILED step=framework rc=1: Exception: not now"));

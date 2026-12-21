@@ -358,10 +358,6 @@ public final class DriverSetup {
                 AwdlPower.evaluate(context);
             }
             if (answered) {
-                // A swap, restore or restart may have reset the driver's country.
-                WifiCountry.reapplySoon(context, "driver boot rc=" + result.code(), true);
-            }
-            if (answered) {
                 rememberFit(context, result);
                 RootInfo.probe(context, null);
                 // 装不上（且不是没 root、机型不支持这类环境原因）才上报；判据在 CrashReporter 里。
@@ -418,10 +414,6 @@ public final class DriverSetup {
         String runtimeDir = dir(context).getAbsolutePath();
         String logPrefix = arguments.startsWith("stop") ? "uninstall" : "driver";
         Result result = exec(command(runtimeDir, runtimeDir, arguments), context, logPrefix);
-        if (arguments.startsWith("stop")) {
-            // The factory driver is back: it starts with its own country.
-            WifiCountry.reapplySoon(context, "driver stop rc=" + result.code(), true);
-        }
         return result;
     }
 
@@ -458,8 +450,9 @@ public final class DriverSetup {
     }
 
     /**
-     * {@code awdl-stack.sh country <arguments>} as root: {@code set <CC>}, {@code clear} or
-     * {@code status} (see {@link WifiCountry}). The script publishes {@code files/country-state}.
+     * {@code awdl-stack.sh country <arguments>} as root: {@code status}, or {@code clear} -- only the
+     * one-time cleanup of a code a test build set (see {@link WifiCountry}). The script publishes
+     * {@code files/country-state}.
      */
     public static Result country(Context context, String arguments) {
         return runRuntime("country " + arguments, context, "country");
@@ -488,11 +481,6 @@ public final class DriverSetup {
         }
         // cmd_wake 可能转进整套 cmd_boot（换驱动、开关 Wi-Fi），这一段必须在日志里看得见。
         Result r = runRuntime("wake", context, "wake-su");
-        if (wakeRebound(r.lines())) {
-            // The wake became the stack's restart (wake_rebind): the swap may have reset the
-            // driver's country, as after any boot, restore or restart.
-            WifiCountry.reapplySoon(context, "wake rebind rc=" + r.code(), true);
-        }
         return r;
     }
 

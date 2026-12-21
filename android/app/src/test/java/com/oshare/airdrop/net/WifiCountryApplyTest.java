@@ -24,21 +24,18 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * {@link WifiCountry#choose}, driven end to end: the page's call, {@link DriverSetup#country},
- * {@code su} (a fake that runs the command), and the real {@code tools/awdl-stack.sh} entered as
- * the app enters it ({@code country set <CC>}, not sourced), on a fake phone whose {@code cmd
- * wifi} and {@code iw} behave like the framework and the driver. What comes back goes through
- * DriverSetup's root and busy checks into the stored choice -- the path that read every non-zero
- * answer of {@code country} as "root denied".
+ * The country code, read only, driven end to end: {@link WifiCountry}'s calls, {@link
+ * DriverSetup#country}, {@code su} (a fake that runs the command), and the real {@code
+ * tools/awdl-stack.sh} entered as the app enters it ({@code country status|clear}, not sourced),
+ * on a fake phone whose {@code cmd wifi} and {@code iw} behave like the framework and the driver.
+ * Setting a code is not this app's (a separate module does it): what is left is the status the
+ * page shows, and the one-time cleanup after a test build that could set one.
  */
 public class WifiCountryApplyTest {
 
     private File root;
     private File files;
-    private File lock;
     private TestContext ctx;
-    private Process holder;
-    private long unitBefore;
 
     @Before
     public void setUp() throws Exception {
@@ -51,7 +48,6 @@ public class WifiCountryApplyTest {
         File script = new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh").getCanonicalFile();
         assertTrue(script.getPath(), script.isFile());
         Files.copy(script.toPath(), new File(kernel, "awdl-stack.sh").toPath());
-        lock = new File(kernel, "state/stack.lock");
         File bin = dir(root, "bin");
         String r = root.getPath();
         String shell = BootModuleManagerTest.shell();
@@ -73,15 +69,10 @@ public class WifiCountryApplyTest {
                 + "  *) exit 0 ;;\n"
                 + "esac\n"
                 + "cp '" + r + "/fw' '" + r + "/drv'\nexit 0\n");
-        // The driver: 149 disabled under JP, 6 GHz enabled under US. With take-lock present, the
-        // first `iw reg get` (the wait for the driver, outside the script's lock) hands the stack
-        // lock to the holder process: another stack operation began meanwhile.
+        // The driver: 149 disabled under JP, 6 GHz enabled under US.
         write(new File(bin, "iw"), "#!/bin/sh\ncase \"$*\" in\n"
                 + "  'dev wlan0 info') printf 'Interface wlan0\\n\\ttype managed\\n\\twiphy 0\\n' ;;\n"
-                + "  'reg get')\n"
-                + "    if [ -f '" + r + "/take-lock' ]; then rm -f '" + r + "/take-lock'\n"
-                + "      mkdir '" + lock + "' && echo \"$(cat '" + r + "/holder') wake\" > '" + lock + "/pid'; fi\n"
-                + "    c=$(cat '" + r + "/drv'); printf 'global\\ncountry %s: DFS-FCC\\n\\nphy#0 (self-managed)\\ncountry %s: DFS-FCC\\n' $c $c ;;\n"
+                + "  'reg get') c=$(cat '" + r + "/drv'); printf 'global\\ncountry %s: DFS-FCC\\n\\nphy#0 (self-managed)\\ncountry %s: DFS-FCC\\n' $c $c ;;\n"
                 + "  'phy#0 info') c=$(cat '" + r + "/drv')\n"
                 + "    printf '\\t\\t\\t* 5180.0 MHz [36] (24.0 dBm)\\n'\n"
                 + "    if [ \"$c\" = JP ]; then printf '\\t\\t\\t* 5745.0 MHz [149] (disabled)\\n'; else printf '\\t\\t\\t* 5745.0 MHz [149] (30.0 dBm)\\n'; fi\n"
@@ -96,8 +87,6 @@ public class WifiCountryApplyTest {
         java.lang.reflect.Field cached = Su.class.getDeclaredField("cachedSuBin");
         cached.setAccessible(true);
         cached.set(null, su.getPath());
-        unitBefore = WifiCountry.busyRetryUnitMs;
-        WifiCountry.busyRetryUnitMs = 100L;
         ctx = new TestContext(files);
     }
 
@@ -106,8 +95,6 @@ public class WifiCountryApplyTest {
         if (root == null) {
             return;
         }
-        releaseLock();
-        WifiCountry.busyRetryUnitMs = unitBefore;
         Su.resetSuCache();
         L10n.clearOverride();
         try (java.util.stream.Stream<java.nio.file.Path> walk = Files.walk(root.toPath())) {
@@ -115,125 +102,95 @@ public class WifiCountryApplyTest {
         }
     }
 
-    /** rc 31: the script undid the code; the choice goes back to the system's, and no re-apply sets it again. */
-    @Test
-    public void aCodeThatDisablesAirDropsChannelIsUndoneAndForgotten() throws Exception {
-        WifiCountry.Outcome o = WifiCountry.choose(ctx, "jp");
-        assertEquals(cmdLog(), WifiCountry.REFUSED_AWDL_CHANNEL_RC, o.code);
-        assertEquals("", o.refused);
-        assertEquals("refused-awdl-channel", o.status.step);
-        assertTrue(o.status.sentence("JP"), o.status.sentence("JP").startsWith("AirDrop's channel 149"));
-        assertEquals("", WifiCountry.chosen(ctx));
-        assertFalse(ctx.prefs.getBoolean(WifiCountry.KEY_CLEAR_OWED, true));
-        assertEquals("", WifiCountry.lastProblem(ctx));
-        assertEquals("CN", read(new File(root, "fw")));
-        String log = cmdLog();
-        assertTrue(log, log.indexOf("force-country-code enabled JP") < log.indexOf("force-country-code disabled"));
-        // An app start, a driver boot or stop: nothing sets it again.
-        WifiCountry.reapplySoon(ctx, "app start");
-        WifiCountry.reapplySoon(ctx, "driver boot rc=0", true);
-        assertEquals(log, cmdLog());
-    }
-
-    /** rc 30: the framework said no; nothing changed, the choice stays, and it is not called a root problem. */
-    @Test
-    public void aFrameworkThatRefusesIsTheScriptsAnswer() throws Exception {
-        write(new File(root, "refuse-output"), "Unknown command: force-country-code\n");
-        WifiCountry.Outcome o = WifiCountry.choose(ctx, "US");
-        assertEquals(cmdLog(), 30, o.code);
-        assertEquals("", o.refused);
-        assertEquals("framework-refused", o.status.step);
-        assertTrue(o.status.sentence("US"), o.status.sentence("US").startsWith("The system refused"));
-        assertEquals("US", WifiCountry.chosen(ctx));
-        assertEquals("", WifiCountry.lastProblem(ctx));
-        assertEquals("CN", read(new File(root, "fw")));
-    }
-
-    /** rc 23 at the change: nothing asked of the framework, said as busy, and the same apply runs again. */
-    @Test
-    public void aBusyStackIsAnsweredAndTheChoiceAppliedOnceItIsFree() throws Exception {
-        holdLock();
-        WifiCountry.Outcome o = WifiCountry.choose(ctx, "US");
-        assertEquals(DriverSetup.STACK_BUSY_RC, o.code);
-        assertTrue(o.refused, o.refused.contains("driver is being installed"));
-        assertEquals("", WifiCountry.lastProblem(ctx));
-        assertEquals("US", WifiCountry.chosen(ctx));
-        assertFalse(cmdLog(), cmdLog().contains("force-country-code"));
-        releaseLock();
-        assertTrue("the retry set US: " + cmdLog(), waitFor(() -> "US".equals(read(new File(root, "drv")))));
-        assertTrue(cmdLog(), cmdLog().contains("cmd wifi force-country-code enabled US"));
-        assertEquals("US", WifiCountry.chosen(ctx));
+    /** The record a test build kept when it set {@code cc} in this boot (the script's country-forced). */
+    private void testBuildSet(String cc) throws Exception {
+        String boot = new String(Files.readAllBytes(new File("/proc/sys/kernel/random/boot_id").toPath()),
+                StandardCharsets.UTF_8).trim();
+        write(new File(dir(files, "kernel/state"), "country-forced"), boot + " " + cc + "\n");
+        write(new File(root, "fw"), cc + "\n");
+        write(new File(root, "drv"), cc + "\n");
     }
 
     /**
-     * rc 23 at `undo-pending`: the code was set, it disables 5745, and the lock was taken before it
-     * could be undone. The retry undoes it (31) and the choice follows the system again.
+     * A test build set US in this boot and stored the choice: the first start of this build
+     * clears it once -- the framework's override goes, the record goes -- and forgets the choice;
+     * a second start runs nothing.
      */
     @Test
-    public void anUndoTheLockPostponedIsMadeByTheRetry() throws Exception {
-        holder = new ProcessBuilder("/bin/sh", "-c", "/bin/sleep 60; :", "awdl-stack.sh").start();
-        write(new File(root, "holder"), holder.pid() + "\n");
-        write(new File(root, "take-lock"), "");
-        WifiCountry.Outcome o = WifiCountry.choose(ctx, "JP");
-        assertEquals(cmdLog(), DriverSetup.STACK_BUSY_RC, o.code);
-        assertEquals("undo-pending", o.status.step);
-        assertEquals("disabled", o.status.awdl5745);
-        assertEquals("JP", read(new File(root, "fw")));
-        assertEquals("", WifiCountry.lastProblem(ctx));
-        releaseLock();
-        assertTrue("the retry undid JP: " + cmdLog(), waitFor(() -> WifiCountry.chosen(ctx).isEmpty()));
-        assertEquals("CN", read(new File(root, "fw")));
+    public void aTestBuildsCodeIsClearedOnceAndTheChoiceForgotten() throws Exception {
+        testBuildSet("US");
+        ctx.prefs.edit().putString("wifi.country", "US").putBoolean("wifi.country.confirmed", true).apply();
+        assertTrue(WifiCountry.forgetTestBuildChoice(ctx));
         assertTrue(cmdLog(), cmdLog().contains("cmd wifi force-country-code disabled"));
+        assertEquals("CN", read(new File(root, "fw")));
+        assertFalse(new File(files, "kernel/state/country-forced").exists());
+        for (String key : WifiCountry.TEST_BUILD_KEYS) {
+            assertFalse(key, ctx.prefs.contains(key));
+        }
+        assertEquals("cleared", WifiCountry.readCurrent(ctx).step);
+        String before = cmdLog();
+        assertFalse(WifiCountry.forgetTestBuildChoice(ctx));
+        assertEquals(before, cmdLog());
     }
 
-    /** A root manager that says no is still that: the script never ran, and the page says why. */
+    /**
+     * A choice stored, but the code on the phone is not one this app set (another module's, or
+     * ours from an earlier boot): nothing is cleared, and the choice is forgotten all the same.
+     */
     @Test
-    public void rootDeniedIsStillRootDenied() throws Exception {
+    public void aCodeThisAppDidNotSetIsNeverCleared() throws Exception {
+        write(new File(root, "fw"), "US\n");
+        write(new File(root, "drv"), "US\n");
+        ctx.prefs.edit().putString("wifi.country", "US").apply();
+        assertTrue(WifiCountry.forgetTestBuildChoice(ctx));
+        assertFalse(cmdLog(), cmdLog().contains("force-country-code disabled"));
+        assertEquals("US", read(new File(root, "fw")));
+        assertEquals("clear-not-ours", WifiCountry.readCurrent(ctx).step);
+        assertFalse(ctx.prefs.contains("wifi.country"));
+        // No choice stored at all: not even su.
+        File log = new File(root, "cmd.log");
+        assertTrue(log.delete());
+        assertFalse(WifiCountry.forgetTestBuildChoice(ctx));
+        assertFalse(log.exists());
+    }
+
+    /** Root denied at that one start: the choice is forgotten anyway (a reboot clears the framework's override). */
+    @Test
+    public void rootDeniedStillForgetsTheChoice() throws Exception {
+        testBuildSet("US");
+        ctx.prefs.edit().putBoolean("wifi.country.clear_owed", true).apply();
         write(new File(root, "deny"), "");
-        WifiCountry.Outcome o = WifiCountry.choose(ctx, "US");
-        assertTrue(o.refused, o.refused.startsWith("Root permission denied or expired"));
-        assertEquals(o.refused, WifiCountry.lastProblem(ctx));
-        assertEquals("US", WifiCountry.chosen(ctx));
-        assertFalse(new File(root, "cmd.log").exists());
+        assertTrue(WifiCountry.forgetTestBuildChoice(ctx));
+        assertFalse(ctx.prefs.contains("wifi.country.clear_owed"));
+        assertEquals("US", read(new File(root, "fw")));
     }
 
+    /**
+     * The page's status, read when it is shown: whatever set the code (the system, another
+     * module), the line says whether AirDrop's channel 149 is usable -- plainly when it is not.
+     * Read again only once it is a minute old.
+     */
     @Test
-    public void busyRetriesBackOffAndStop() {
-        assertEquals(3_000L, WifiCountry.busyRetryDelayMs(1, 3_000L));
-        assertEquals(24_000L, WifiCountry.busyRetryDelayMs(4, 3_000L));
-        assertEquals(30_000L, WifiCountry.busyRetryDelayMs(WifiCountry.BUSY_TRIES_MAX, 3_000L));
-    }
-
-    // ------------------------------------------------------------------ fixtures
-
-    /** Another stack operation holds the lock: a live process whose command line names the script. */
-    private void holdLock() throws IOException {
-        holder = new ProcessBuilder("/bin/sh", "-c", "/bin/sleep 60; :", "awdl-stack.sh").start();
-        assertTrue(lock.mkdirs());
-        write(new File(lock, "pid"), holder.pid() + " wake\n");
-    }
-
-    /** The holder is gone; the script takes its lock over as a stale one. */
-    private void releaseLock() throws InterruptedException {
-        if (holder != null) {
-            holder.destroy();
-            holder.waitFor();
-            holder = null;
-        }
-    }
-
-    private interface Check {
-        boolean ok() throws Exception;
-    }
-
-    private static boolean waitFor(Check check) throws Exception {
-        for (int i = 0; i < 300; i++) {
-            if (check.ok()) {
-                return true;
-            }
-            Thread.sleep(50L);
-        }
-        return check.ok();
+    public void thePageReadsTheStatusAndSaysWhenAirDropsChannelIsNotUsable() throws Exception {
+        write(new File(root, "fw"), "JP\n");
+        write(new File(root, "drv"), "JP\n");
+        java.util.concurrent.CountDownLatch read = new java.util.concurrent.CountDownLatch(1);
+        WifiCountry.refreshIfStale(ctx, read::countDown);
+        assertTrue(read.await(20, java.util.concurrent.TimeUnit.SECONDS));
+        WifiCountry.Status st = WifiCountry.readCurrent(ctx);
+        assertEquals("JP", st.effective);
+        assertFalse(st.airdropChannelUsable());
+        assertEquals("Country JP: AirDrop's channel 149 (5745 MHz) is disabled under this code, so AirDrop cannot work",
+                st.sentence());
+        // Fresh: not read again.
+        java.util.concurrent.CountDownLatch again = new java.util.concurrent.CountDownLatch(1);
+        WifiCountry.refreshIfStale(ctx, again::countDown);
+        assertFalse(again.await(1, java.util.concurrent.TimeUnit.SECONDS));
+        // `country set` is not this stack's any more: refused, nothing changed.
+        DriverSetup.Result r = DriverSetup.country(ctx, "set US");
+        assertEquals(2, r.code());
+        assertTrue(String.join("\n", r.lines()), String.join("\n", r.lines()).contains("COUNTRY_SET_NOT_HERE"));
+        assertEquals("JP", read(new File(root, "fw")));
     }
 
     private String cmdLog() throws IOException {

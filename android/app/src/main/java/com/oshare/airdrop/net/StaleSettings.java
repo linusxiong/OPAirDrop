@@ -6,10 +6,12 @@ import android.content.SharedPreferences;
 import java.io.File;
 
 /**
- * What a test build of this app left behind for a setting this app no longer has: enabling the
- * 6 GHz band is configuration (the Wi-Fi ini), not driver work, and lives in a separate module.
- * Its choice and its files are removed once, at the app's start; the script removes the copies
- * only root can (its state, the boot module's payload).
+ * What a test build of this app left behind for settings this app no longer has: enabling the
+ * 6 GHz band and setting a country code are configuration (the Wi-Fi ini, a framework command),
+ * not driver work, and live in a separate module. Removed once, at the app's start: the 6 GHz
+ * choice and its files (the script removes the copies only root can: its state, the boot module's
+ * payload), and a stored country choice, after clearing a code that build set in this boot
+ * (WifiCountry.forgetTestBuildChoice).
  */
 public final class StaleSettings {
 
@@ -38,5 +40,6 @@ public final class StaleSettings {
             //noinspection ResultOfMethodCallIgnored
             new File(app.getFilesDir(), name).delete();
         }
+        WifiCountry.forgetTestBuildChoice(app);
     }
 }

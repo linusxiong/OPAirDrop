@@ -391,13 +391,12 @@ public final class Diagnostics {
     }
 
     /**
-     * The country-code setting (net.WifiCountry): what the person chose, and the last status
-     * the script read back (effective code, its source, 6 GHz channels the driver enables).
+     * The country code, read only (net.WifiCountry): the last status of this boot the script read
+     * back -- the code in effect and its source, 6 GHz channels, whether AirDrop's 5745 is usable.
      */
     private static String describeCountry(Context app, boolean forReport) {
         try {
             return com.oshare.airdrop.net.WifiCountry.diagnosticsLine(
-                    com.oshare.airdrop.net.WifiCountry.chosen(app),
                     com.oshare.airdrop.net.WifiCountry.readCurrent(app), forReport);
         } catch (Throwable t) {
             return "err(" + t.getClass().getSimpleName() + ")";

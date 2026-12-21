@@ -56,11 +56,8 @@ public final class App extends Application {
         HotspotState.install(this);
         // 安装屏幕亮灭与按需休眠状态机，保证息屏无传输时释放内核唤醒锁。
         AwdlPower.install(this);
-        // The Wi-Fi country code the person chose (WifiCountry): the framework forgets it at a
-        // reboot, so the first start after one puts it back. Nothing when it follows the system.
-        com.oshare.airdrop.net.WifiCountry.reapplySoon(this, "app start");
-        // The file the script reads for the 6 GHz band, in step with the setting.
-        // A test build had a 6 GHz setting (now a separate module): its files and choice do not linger.
+        // A test build had a 6 GHz setting and a country setter (now a separate module): what they
+        // stored does not linger, and a code it set in this boot is cleared once (StaleSettings).
         com.oshare.airdrop.AppExecutors.io().execute(() -> com.oshare.airdrop.net.StaleSettings.forget(this));
         // After an update: this build's script and daemon on disk, and the running daemon's
         // replacement due if it is the previous build's (DaemonRefresh).
@@ -69,7 +66,6 @@ public final class App extends Application {
             new android.os.Handler(android.os.Looper.getMainLooper())
                     .post(() -> com.oshare.airdrop.net.AwdlPower.evaluate(this));
         });
-        com.oshare.airdrop.net.WifiCountry.install(this);
         // 不传页面：这里没有页面，也不该碰任何一个页面正在用的观察者。
         ReceiveService.follow(this);
         // 连 LSPosed 框架的服务（异步绑定）：首页环境板块的「LSPosed 框架」行读它的
