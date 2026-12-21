@@ -2292,6 +2292,13 @@ public class AwdlStackScriptTest {
         out = sh(env + "tune_tcp() { :; }; boot_receipt() { :; }; listening() { return 1; }; cmd_post_wake; wait");
         assertTrue(out, out.matches("(?s).*STACK_POST_WAKE ok sta_links=0 active=- inactive=- ms=\\d+ route_ms=\\d+ tcp_ms=\\d+"
                 + " sta_ms=\\d+(\n.*|)"));
+        // The link set did not change: the file is not written again (its time is the first wake's).
+        File links = new File(root, "app/sta-links");
+        String first = read(links);
+        assertTrue(links.setLastModified(1_000_000L));
+        sh(env + "tune_tcp() { :; }; boot_receipt() { :; }; listening() { return 1; }; cmd_post_wake; wait");
+        assertEquals(first, read(links));
+        assertEquals(1_000_000L, links.lastModified());
         assertEquals(0, kernelLogReads());
         // The clock itself: hundredths of a second since boot, as uptime_cs reads them.
         String[] t = sh("cs_now a; b=$(uptime_cs); echo \"$a $b\"").trim().split(" ");
@@ -2349,6 +2356,87 @@ public class AwdlStackScriptTest {
         // The app reaches it as an entry under the stack lock.
         String script = read(new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh"));
         assertTrue(script.contains("    daemon-refresh) locked 3 cmd_daemon_refresh ;;"));
+    }
+
+    /**
+     * awdld's own entries (wake-iface, post-wake, sleep-iface) run without the pack match -- three
+     * getprop, a uname and a subshell or more per pack description on every run, some 55 forks and
+     * 40 execs on the phone, twice per wake -- and every other entry still selects it. Through
+     * the real entries, with a getprop that counts its calls.
+     */
+    @Test
+    public void awdldsOwnEntriesSkipThePackMatch() throws Exception {
+        File bin = new File(root, "bin");
+        File calls = new File(fake, "getprop");
+        // Counts only where GP_LOG is set: the entry run below, not the harness's own sourcing.
+        write(new File(bin, "getprop"), "#!/bin/sh\n[ -n \"$GP_LOG\" ] && echo \"$1\" >> \"$GP_LOG\"\nexit 0\n", true);
+        File script = new File(System.getProperty("user.dir"), "../../tools/awdl-stack.sh").getCanonicalFile();
+        // Never the host's sysctls: post-wake's tune_tcp is pointed at paths that do not exist.
+        // As an entry, not the library the harness sources (AWDL_STACK_LIB cleared).
+        String run = "AWDL_STACK_LIB= GP_LOG='" + calls + "' TCP_SYSCTL='" + root + "/no-sysctl' TCP_CUBIC_PARAMS='" + root
+                + "/no-cubic' \"$0\" '" + script + "' ";
+        String out = sh(run + "sleep-iface; echo \"rc=$?\"");
+        assertTrue(out, out.contains("STACK_SLEEPING_IFACE") && out.endsWith("rc=0"));
+        assertFalse(calls.isFile() ? read(calls) : "", calls.isFile());
+        sh(run + "post-wake >/dev/null 2>&1; true");
+        assertFalse(calls.isFile());
+        sh(run + "no-such-entry >/dev/null 2>&1; true");
+        assertEquals("ro.board.platform\nro.soc.model\nro.product.model\n", read(calls));
+        // Selected once, where a fault slip needs the pack's name.
+        calls.delete();
+        sh("export GP_LOG='" + calls + "'; PACK_SELECTED=; pack_select; pack_select; note_busy >/dev/null 2>&1; true");
+        assertEquals(3, read(calls).split("\n").length);
+    }
+
+    /**
+     * tune_tcp, which post-wake runs before awdld answers the wake: the sysctls read and written
+     * with the shell's own read and printf, one `tc` to read the qdisc and none after a replace
+     * that worked, the queue length only when it is not set, and the daemon's affinity once (post-
+     * wake names its caller). Against files of the test's own, never the host's.
+     */
+    @Test
+    public void tuneTcpForksOnlyForWhatItMustChange() throws Exception {
+        File sys = dir(root, "tcp");
+        File ipv4 = dir(sys, "ipv4");
+        File core = dir(sys, "core");
+        File cubic = dir(root, "cubic");
+        write(new File(ipv4, "tcp_congestion_control"), "reno\n", false);
+        write(new File(ipv4, "tcp_available_congestion_control"), "reno cubic\n", false);
+        write(new File(ipv4, "tcp_wmem"), "4096 16384 4194304\n", false);
+        write(new File(core, "wmem_max"), "212992\n", false);
+        write(new File(cubic, "beta"), "717\n", false);
+        File bin = new File(root, "bin");
+        String log = "'" + fake + "/tune'";
+        write(new File(bin, "tc"), "#!/bin/sh\necho \"tc $*\" >> " + log + "\n"
+                + "[ \"$2\" = show ] && echo 'qdisc noqueue 0: root refcnt 2'\nexit 0\n", true);
+        for (String t : new String[] {"ip", "taskset"}) {
+            write(new File(bin, t), "#!/bin/sh\necho \"" + t + " $*\" >> " + log + "\nexit 0\n", true);
+        }
+        write(new File(bin, "pidof"), "#!/bin/sh\necho \"pidof $*\" >> " + log + "\necho 4242\n", true);
+        String env = "TCP_SYSCTL='" + sys + "'; TCP_CUBIC_PARAMS='" + cubic + "'; tun_dev() { echo awdltun0; }; ";
+        String out = sh(env + "tune_tcp");
+        assertTrue(out, out.contains("TCP_TUNING cc=cubic qdisc=fq dev=awdltun0 rps=fe"));
+        assertEquals("tc qdisc show dev awdltun0\ntc qdisc replace dev awdltun0 root fq flow_limit 4000\n"
+                + "ip link set dev awdltun0 txqueuelen 2500\npidof awdld\ntaskset -p fe 4242\n", read(new File(fake, "tune")));
+        assertEquals("cubic", read(new File(ipv4, "tcp_congestion_control")).trim());
+        assertEquals("870", read(new File(cubic, "beta")).trim());
+        assertEquals("16777216", read(new File(core, "wmem_max")).trim());
+        assertEquals("reno", read(new File(base, "state/cc-before")).trim());
+        // post-wake's call: the same daemon keeps its affinity, nothing asks for it again.
+        new File(fake, "tune").delete();
+        out = sh(env + "TUNE_DAEMON_PID=4242 tune_tcp");
+        assertTrue(out, out.contains("TCP_TUNING cc=cubic qdisc=fq"));
+        assertEquals("tc qdisc show dev awdltun0\ntc qdisc replace dev awdltun0 root fq flow_limit 4000\n"
+                + "ip link set dev awdltun0 txqueuelen 2500\n", read(new File(fake, "tune")));
+        // A new daemon (another pid) gets it.
+        new File(fake, "tune").delete();
+        sh(env + "TUNE_DAEMON_PID=5555 tune_tcp");
+        assertTrue(read(new File(fake, "tune")).endsWith("pidof awdld\ntaskset -p fe 4242\n"));
+        // And stop gives the sysctls back, on the same files.
+        sh(env + "restore_cc");
+        assertEquals("reno", read(new File(ipv4, "tcp_congestion_control")).trim());
+        assertEquals("717", read(new File(cubic, "beta")).trim());
+        assertEquals("212992", read(new File(core, "wmem_max")).trim());
     }
 
     /** The station's 6 GHz link from one `iw dev wlan0 link`, into the country status the app reads. */

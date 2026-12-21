@@ -421,10 +421,16 @@ pack_driver_version_is() {
         [ "$(printf '%s' "$PACK_DRIVER_VERSION" | tr 'a-z' 'A-Z')" = "$(printf '%s' "$2" | tr 'a-z' 'A-Z')" ]
     )
 }
-PACK_HOST_BOARD=$(getprop ro.board.platform 2>/dev/null || true)
-PACK_HOST_SOC=$(getprop ro.soc.model 2>/dev/null || true)
-PACK_HOST_MODEL=$(getprop ro.product.model 2>/dev/null || true)
-PACK_HOST_KERNEL=$(uname -r 2>/dev/null || true)
+# The phone and its pack: the host's board, SoC, model and kernel (getprop, uname), then every
+# pack description matched against them (pack_select below). On the phone that is three getprop, a
+# uname and a subshell or two per pack description -- some 55 forks and 40 execs -- on every run of
+# this file, twice per wake through awdld.
+pack_host() {
+    PACK_HOST_BOARD=$(getprop ro.board.platform 2>/dev/null || true)
+    PACK_HOST_SOC=$(getprop ro.soc.model 2>/dev/null || true)
+    PACK_HOST_MODEL=$(getprop ro.product.model 2>/dev/null || true)
+    PACK_HOST_KERNEL=$(uname -r 2>/dev/null || true)
+}
 # The factory qcacld version, once preflight has read it (`factory_driver_version`).
 # Empty means unknown, and then each tier keeps id order.
 FACTORY_DRV_VER=${FACTORY_DRV_VER:-}
@@ -462,34 +468,48 @@ use_pack() {
     KO_MAC=$PACK_KO_MAC
 }
 PACK_ID=
-_pack_first=$(matching_packs | head -n 1)
-[ -n "$_pack_first" ] && use_pack "$_pack_first"
-# The pack preflight chose this boot (see `select_pack_by_abi`), so that `stop`,
-# `status` and the guard name the same one.
-if [ -n "$PACK_ID" ] && [ -r "$STATE/pack-chosen" ]; then
-    read -r _chosen_boot _chosen_id < "$STATE/pack-chosen" || true
-    _cur_boot=$(cut -d- -f1 "$BOOT_ID_FILE" 2>/dev/null)
-    if [ -n "$_chosen_id" ] && [ "$_chosen_boot" = "$_cur_boot" ] && [ "$_chosen_id" != "$PACK_ID" ] \
-        && [ -f "$BASE/pack-$_chosen_id.env" ] && pack_matches "$BASE/pack-$_chosen_id.env"; then
-        use_pack "$BASE/pack-$_chosen_id.env"
+PACK_SELECTED=
+pack_select() {
+    [ -z "$PACK_SELECTED" ] || return 0
+    PACK_SELECTED=1
+    pack_host
+    _pack_first=$(matching_packs | head -n 1)
+    [ -n "$_pack_first" ] && use_pack "$_pack_first"
+    # The pack preflight chose this boot (see `select_pack_by_abi`), so that `stop`,
+    # `status` and the guard name the same one.
+    if [ -n "$PACK_ID" ] && [ -r "$STATE/pack-chosen" ]; then
+        read -r _chosen_boot _chosen_id < "$STATE/pack-chosen" || true
+        _cur_boot=$(cut -d- -f1 "$BOOT_ID_FILE" 2>/dev/null)
+        if [ -n "$_chosen_id" ] && [ "$_chosen_boot" = "$_cur_boot" ] && [ "$_chosen_id" != "$PACK_ID" ] \
+            && [ -f "$BASE/pack-$_chosen_id.env" ] && pack_matches "$BASE/pack-$_chosen_id.env"; then
+            use_pack "$BASE/pack-$_chosen_id.env"
+        fi
     fi
-fi
-if [ -n "$PACK_ID" ]; then
-    :
-elif ls "$BASE"/pack-*.env >/dev/null 2>&1; then
-    # Packs are present but none is for this phone: preflight says so by name.
-    KO_QCA= KO_WONDER= KO_PROVIDER= KO_MAC=
-    PACK_FACTORY_WONDER=none
-else
-    PACK_ID=legacy
-    PACK_FACTORY_WONDER=none
-    PACK_QCA_PARAMS=
-    KO_QCA=qca_cld3_peach_v2.ko
-    KO_WONDER=wonder.ko
-    KO_PROVIDER=opairshare_wonder_provider.ko
-    KO_MAC=mac80211.ko
-fi
-PACK_QCA_PARAMS=${PACK_QCA_PARAMS:-}
+    if [ -n "$PACK_ID" ]; then
+        :
+    elif ls "$BASE"/pack-*.env >/dev/null 2>&1; then
+        # Packs are present but none is for this phone: preflight says so by name.
+        KO_QCA= KO_WONDER= KO_PROVIDER= KO_MAC=
+        PACK_FACTORY_WONDER=none
+    else
+        PACK_ID=legacy
+        PACK_FACTORY_WONDER=none
+        PACK_QCA_PARAMS=
+        KO_QCA=qca_cld3_peach_v2.ko
+        KO_WONDER=wonder.ko
+        KO_PROVIDER=opairshare_wonder_provider.ko
+        KO_MAC=mac80211.ko
+    fi
+    PACK_QCA_PARAMS=${PACK_QCA_PARAMS:-}
+}
+# Every entry selects the pack first -- except awdld's own wake and sleep (wake-iface, post-wake,
+# sleep-iface), which build and take down the link of the drivers already loaded and use no pack
+# word but PACK_ID in two fault slips (note_busy, mark_stop_failed select it themselves). The
+# library mode (tests) selects as every entry did.
+case "${1:-}" in
+    wake-iface|post-wake|sleep-iface) ;;
+    *) pack_select ;;
+esac
 # `auto`: the 15/15T packs. Builds from 16.0.7.x on ship Google's Wonder (replace it);
 # earlier ones have none, and the pack's provider stands in for cnss2's hook instead.
 replaces_factory_wonder() {
@@ -532,7 +552,12 @@ boot_id() { cat "$BOOT_ID_FILE"; }
 # the app can tell "the stack is up" from "the stack was up last time the phone
 # was on": `files/stack-state` survives a reboot, so without a boot name a cold
 # phone shows the previous run's `daemon=` and calls itself ready.
-boot_short() { boot_id 2>/dev/null | cut -d- -f1 | grep . || echo unknown; }
+boot_short() {
+    _bs=
+    read -r _bs < "$BOOT_ID_FILE" 2>/dev/null
+    _bs=${_bs%%-*}
+    echo "${_bs:-unknown}"
+}
 loaded() { grep -q "^$1 " "$PROC_MODULES"; }
 # Ours vs the factory one: both are called `wonder`, only ours has `virtual_name`.
 # On sun there is no factory wonder, so this is the same as `loaded wonder`.
@@ -1823,6 +1848,7 @@ uptime_cs() {
 # seconds is something a driver developer wants to see, once per boot. The record goes when
 # a stop gets through (wonder_down_checked).
 note_busy() {
+    pack_select
     _nb_now=$(date +%s)
     _nb_boot= _nb_first= _nb_firstp= _nb_minp= _nb_n= _nb_rep=
     read -r _nb_boot _nb_first _nb_firstp _nb_minp _nb_n _nb_rep < "$STATE/driver-busy" 2>/dev/null
@@ -1896,6 +1922,7 @@ stop_failure_why() {
 # Records the failure once: the marker, the reason, a log line, and a slip for the crash
 # reporter with the few kernel lines (or the bridge's counters) and nothing else.
 mark_stop_failed() {
+    pack_select
     for _sm in $(stop_marker_dirs); do
         mkdir -p "$_sm" 2>/dev/null
         boot_id > "$_sm/driver-stop-failed" 2>/dev/null
@@ -2847,7 +2874,15 @@ sta_link_words() {
 # Read once the link is up (or the wake has failed): never before the hot part of a wake. $1 = the
 # words (sta_link_words).
 note_sta_links() {
-    publish_app_file sta-links "$1 at=$(date +%s) boot=$(boot_short)"
+    # Unchanged since the last wake of this boot: the file says it already (and its time is the
+    # first wake that saw it). Five forks fewer on most wakes.
+    _nsl=
+    read -r _nsl < "$(app_dir)/sta-links" 2>/dev/null
+    _nsl_b=$(boot_short)
+    case "$_nsl" in
+        "$1 at="*" boot=$_nsl_b") return 0 ;;
+    esac
+    publish_app_file sta-links "$1 at=$(date +%s) boot=$_nsl_b"
 }
 
 # The station's 6 GHz link, from one `iw dev wlan0 link`: `active`; `inactive` -- associated, but
@@ -3317,6 +3352,9 @@ apply_tuning() {
 # opens cwnd to 350-430+ segments and sustains 7.1-8.45 MB/s TX (50+ MB/s RX).
 TUNE_CC=cubic
 TUNE_QDISC=fq
+# Where tune_tcp and restore_cc write: the phone's own; a test points them at files of its own.
+TCP_SYSCTL=${TCP_SYSCTL:-/proc/sys/net}
+TCP_CUBIC_PARAMS=${TCP_CUBIC_PARAMS:-/sys/module/tcp_cubic/parameters}
 
 # The tunnel belongs to `awdld`, so its name is not ours to assume. `awdltun0` is
 # what this build creates; the glob covers a daemon that was handed another index
@@ -3337,8 +3375,11 @@ tune_tcp() {
     # The sysctl first and unconditionally: `boot` can be asked for the stack
     # while the daemon is still coming up, and the congestion control is worth
     # setting whether or not there is a tunnel to put it on yet.
-    cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)
-    avail=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null)
+    # Read with the shell's own `read`, written with its own printf: post-wake runs this before
+    # awdld answers the app's wake, and every fork there is part of the wake.
+    cc= avail=
+    read -r cc < "$TCP_SYSCTL/ipv4/tcp_congestion_control" 2>/dev/null
+    read -r avail < "$TCP_SYSCTL/ipv4/tcp_available_congestion_control" 2>/dev/null
     case " $avail " in
         *" $TUNE_CC "*)
             if [ "$cc" != "$TUNE_CC" ]; then
@@ -3346,25 +3387,25 @@ tune_tcp() {
                 # overwritten on a second `boot`: that would record `cubic` and
                 # leave `stop` restoring what it just set.
                 [ -e "$STATE/cc-before" ] || printf '%s\n' "$cc" > "$STATE/cc-before"
-                printf '%s' "$TUNE_CC" > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null
-                cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)
+                printf '%s' "$TUNE_CC" > "$TCP_SYSCTL/ipv4/tcp_congestion_control" 2>/dev/null
+                read -r cc < "$TCP_SYSCTL/ipv4/tcp_congestion_control" 2>/dev/null
             fi
             if [ "$cc" = cubic ]; then
-                printf '0' > /sys/module/tcp_cubic/parameters/hystart 2>/dev/null || true
-                [ -e "$STATE/cubic-beta-before" ] || cat /sys/module/tcp_cubic/parameters/beta > "$STATE/cubic-beta-before" 2>/dev/null || true
+                printf '0' > "$TCP_CUBIC_PARAMS/hystart" 2>/dev/null || true
+                [ -e "$STATE/cubic-beta-before" ] || cat "$TCP_CUBIC_PARAMS/beta" > "$STATE/cubic-beta-before" 2>/dev/null || true
                 # Soften multiplicative decrease from 0.70 (717) -> 0.85 (870) so an isolated
                 # AWDL slot-boundary RF drop doesn't slash HE80 cwnd by 30%.
-                printf '870' > /sys/module/tcp_cubic/parameters/beta 2>/dev/null || true
-                printf '0' > /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null || true
-                printf '1' > /proc/sys/net/ipv4/tcp_no_metrics_save 2>/dev/null || true
+                printf '870' > "$TCP_CUBIC_PARAMS/beta" 2>/dev/null || true
+                printf '0' > "$TCP_SYSCTL/ipv4/tcp_slow_start_after_idle" 2>/dev/null || true
+                printf '1' > "$TCP_SYSCTL/ipv4/tcp_no_metrics_save" 2>/dev/null || true
                 # AWDL is a 1-hop link-local tunnel (fixed MTU 1458). ColorOS 17 defaults
                 # tcp_mtu_probing=1 + tcp_min_snd_mss=48, which mistakes brief RF/slot-8
                 # RTOs for an ICMP blackhole and collapses MSS 1386 -> 689 -> 170 -> 48 B!
-                printf '0' > /proc/sys/net/ipv4/tcp_mtu_probing 2>/dev/null || true
-                [ -e "$STATE/wmem-before" ] || cat /proc/sys/net/core/wmem_max > "$STATE/wmem-before" 2>/dev/null || true
-                [ -e "$STATE/tcp-wmem-before" ] || cat /proc/sys/net/ipv4/tcp_wmem > "$STATE/tcp-wmem-before" 2>/dev/null || true
-                printf '16777216' > /proc/sys/net/core/wmem_max 2>/dev/null || true
-                printf '524288 2097152 16777216' > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
+                printf '0' > "$TCP_SYSCTL/ipv4/tcp_mtu_probing" 2>/dev/null || true
+                [ -e "$STATE/wmem-before" ] || cat "$TCP_SYSCTL/core/wmem_max" > "$STATE/wmem-before" 2>/dev/null || true
+                [ -e "$STATE/tcp-wmem-before" ] || cat "$TCP_SYSCTL/ipv4/tcp_wmem" > "$STATE/tcp-wmem-before" 2>/dev/null || true
+                printf '16777216' > "$TCP_SYSCTL/core/wmem_max" 2>/dev/null || true
+                printf '524288 2097152 16777216' > "$TCP_SYSCTL/ipv4/tcp_wmem" 2>/dev/null || true
             fi
             ;;
         *)
@@ -3374,7 +3415,9 @@ tune_tcp() {
 
     command -v tc >/dev/null 2>&1 || { say "TCP_TUNING cc=$cc qdisc=no-tc"; return 0; }
     dev=$(tun_dev) || { say "TCP_TUNING cc=$cc qdisc=no-tun"; return 0; }
-    have=$(tc qdisc show dev "$dev" 2>/dev/null | head -n 1)
+    have=$(tc qdisc show dev "$dev" 2>/dev/null)
+    have=${have%%
+*}
     case "$have" in
         "qdisc $TUNE_QDISC "*) ;;
         *)
@@ -3382,23 +3425,36 @@ tune_tcp() {
             # tunnel that never went away already has a root qdisc. Both are the
             # same command. Raise fq flow_limit from 100p -> 1000p so cubic's
             # 350-430+ segment cwnd is never dropped inside the TUN qdisc.
-            tc qdisc replace dev "$dev" root "$TUNE_QDISC" flow_limit 4000 2>/dev/null \
-                || tc qdisc replace dev "$dev" root "$TUNE_QDISC" 2>/dev/null
-            have=$(tc qdisc show dev "$dev" 2>/dev/null | head -n 1)
+            # What it is after a replace that worked is known; no second `tc` to read it.
+            if tc qdisc replace dev "$dev" root "$TUNE_QDISC" flow_limit 4000 2>/dev/null \
+                || tc qdisc replace dev "$dev" root "$TUNE_QDISC" 2>/dev/null; then
+                have="qdisc $TUNE_QDISC replaced"
+            fi
             ;;
     esac
-    ip link set dev "$dev" txqueuelen 2500 2>/dev/null || true
+    _tq_len=
+    read -r _tq_len < "/sys/class/net/$dev/tx_queue_len" 2>/dev/null
+    [ "$_tq_len" = 2500 ] || ip link set dev "$dev" txqueuelen 2500 2>/dev/null || true
     # Offload softirq / TCP stack processing off CPU 0 (100% WLAN DP IRQ) onto CPUs 1-7 (including Prime cores 6-7).
     for rps_if in wondertap0 "$dev"; do
         for rps_f in /sys/class/net/"$rps_if"/queues/rx-*/rps_cpus; do
             [ -w "$rps_f" ] && printf 'fe' > "$rps_f" 2>/dev/null || true
         done
     done
-    # Keep awdld off CPU 0 so it does not compete with WLAN DP IRQ / softirq.
-    for dpid in $(pidof awdld 2>/dev/null); do
-        taskset -p fe "$dpid" >/dev/null 2>&1 || true
-    done
-    say "TCP_TUNING cc=$cc qdisc=$(printf '%s' "$have" | cut -d' ' -f2) dev=$dev rps=fe"
+    # Keep awdld off CPU 0 so it does not compete with WLAN DP IRQ / softirq. A daemon keeps its
+    # affinity: post-wake names its caller (TUNE_DAEMON_PID, awdld itself) and the one already set
+    # is not set again; anywhere else every awdld is.
+    _ta=
+    read -r _ta < "$STATE/affinity-pid" 2>/dev/null
+    if [ -z "${TUNE_DAEMON_PID:-}" ] || [ "$_ta" != "$TUNE_DAEMON_PID" ]; then
+        _ta=
+        for dpid in $(pidof awdld 2>/dev/null); do
+            taskset -p fe "$dpid" >/dev/null 2>&1 && _ta="${_ta:+$_ta }$dpid"
+        done
+        printf '%s\n' "$_ta" > "$STATE/affinity-pid" 2>/dev/null
+    fi
+    _tq=${have#qdisc }
+    say "TCP_TUNING cc=$cc qdisc=${_tq%% *} dev=$dev rps=fe"
 }
 
 # Hand the congestion control back.
@@ -3411,25 +3467,25 @@ tune_tcp() {
 restore_cc() {
     if [ -e "$STATE/cubic-beta-before" ]; then
         beta_was=$(cat "$STATE/cubic-beta-before" 2>/dev/null)
-        [ -n "$beta_was" ] && printf '%s' "$beta_was" > /sys/module/tcp_cubic/parameters/beta 2>/dev/null || true
+        [ -n "$beta_was" ] && printf '%s' "$beta_was" > "$TCP_CUBIC_PARAMS/beta" 2>/dev/null || true
         rm -f "$STATE/cubic-beta-before"
     fi
     if [ -e "$STATE/wmem-before" ]; then
         wmem_was=$(cat "$STATE/wmem-before" 2>/dev/null)
-        [ -n "$wmem_was" ] && printf '%s' "$wmem_was" > /proc/sys/net/core/wmem_max 2>/dev/null || true
+        [ -n "$wmem_was" ] && printf '%s' "$wmem_was" > "$TCP_SYSCTL/core/wmem_max" 2>/dev/null || true
         rm -f "$STATE/wmem-before"
     fi
     if [ -e "$STATE/tcp-wmem-before" ]; then
         twmem_was=$(cat "$STATE/tcp-wmem-before" 2>/dev/null)
-        [ -n "$twmem_was" ] && printf '%s' "$twmem_was" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
+        [ -n "$twmem_was" ] && printf '%s' "$twmem_was" > "$TCP_SYSCTL/ipv4/tcp_wmem" 2>/dev/null || true
         rm -f "$STATE/tcp-wmem-before"
     fi
     was=$(cat "$STATE/cc-before" 2>/dev/null)
     [ -n "$was" ] || return 0
-    cur=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)
+    cur=$(cat "$TCP_SYSCTL/ipv4/tcp_congestion_control" 2>/dev/null)
     if [ "$cur" != "$was" ]; then
-        printf '%s' "$was" > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null
-        cur=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)
+        printf '%s' "$was" > "$TCP_SYSCTL/ipv4/tcp_congestion_control" 2>/dev/null
+        cur=$(cat "$TCP_SYSCTL/ipv4/tcp_congestion_control" 2>/dev/null)
     fi
     say "TCP_RESTORED cc=$cur"
     rm -f "$STATE/cc-before"
@@ -5922,7 +5978,8 @@ cmd_post_wake() {
     cs_now _pw_c0
     ensure_tun_route
     cs_now _pw_c1
-    tune_tcp
+    # awdld runs this: its pid is our parent's, and its affinity was set when it started.
+    TUNE_DAEMON_PID=$PPID tune_tcp
     cs_now _pw_c2
     # Here, not in wake-iface: awdld waits for that one's answer before it reopens its socket.
     _pw_sta=$(sta_link_words)
