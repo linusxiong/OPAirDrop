@@ -660,6 +660,30 @@ pub struct Election {
     pub height: u8,
 }
 
+impl Election {
+    /// Whether the cluster this announcement belongs to -- its master -- ranks above
+    /// `other`'s, in AWDL-9's order as [`NodeInfo::outranks`] applies it: the master's metric
+    /// first, the higher one wins; a tie falls to the shorter path to it, then to the higher
+    /// master address. Never for the same master: two members of one cluster keep one clock,
+    /// and moving between them would only cost the slot map this link has learnt.
+    ///
+    /// The order a Mac shows in its own log (2026-12-20): it went from a master announcing
+    /// metric 511 to one announcing 518 with an election counter 39 000 lower, and back once
+    /// the first announced 528 -- the metric decides, not the counter.
+    pub fn ranks_above(&self, other: &Election) -> bool {
+        if self.master == other.master {
+            return false;
+        }
+        if self.master_metric != other.master_metric {
+            return self.master_metric > other.master_metric;
+        }
+        if self.height != other.height {
+            return self.height < other.height;
+        }
+        self.master > other.master
+    }
+}
+
 /// The election a presence frame announces, ready for [`NodeInfo::outranks`].
 ///
 /// A peer's frame is the only evidence this link has about who should lead, and the

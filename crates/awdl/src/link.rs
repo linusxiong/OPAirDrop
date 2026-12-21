@@ -157,7 +157,9 @@ pub struct Stats {
     pub mif: u64,
     /// Presence frames from the peer that the clock was adopted from.
     pub anchored: u64,
-    /// Anchors abandoned because the device they named went silent.
+    /// Anchors abandoned: the device they named went silent, or the node this link exchanges
+    /// data with, or a node of a better cluster, took the anchor (the last also counted in
+    /// the STAT line's `moved=`, [`Link::anchor_moves`]).
     ///
     /// The counter that would have made this defect visible at 03:40 rather than at 09:00.
     /// A run whose `anchored` has stopped climbing while `rx_other` keeps rising is hearing
@@ -406,6 +408,17 @@ const ANCHOR_JITTER_LIMIT: u8 = 3;
 /// two slots of sixteen that the departed peer's map left open, at whatever phase drift
 /// has put there by now.
 const PEER_SILENCE_US: u64 = 2_000_000;
+
+/// How many nodes heard with a clock [`Link`] keeps track of at once; the oldest goes first.
+const HEARD_CAP: usize = 16;
+
+/// A node heard with a clock: when, and what it said about the election.
+#[derive(Debug, Clone, Copy)]
+struct Heard {
+    addr: Mac,
+    last_us: u64,
+    election: Option<action::Election>,
+}
 
 /// How long a peer heard on the channel stays eligible for Layer-2 Directed Multicast
 /// Service (IEEE 802.11v DMS: wrapping IPv6 `ff02::` multicast inside unicast 802.11 QoS
@@ -840,6 +853,16 @@ pub struct Link<R: Radio, T: Tunnel> {
     ///
     /// Zero until one is chosen. Only meaningful while `peer` is `Some`.
     last_anchor_us: u64,
+    /// What the anchor last announced about the election -- its master, that master's metric
+    /// and counter, its height: the rank a node of another cluster is held against
+    /// ([`Self::listen`]). `None` until the anchor has sent one, and again once it is released.
+    anchor_election: Option<action::Election>,
+    /// The nodes heard with a clock in the last [`PEER_SILENCE_US`], at most [`HEARD_CAP`]:
+    /// whom the STAT line counts as considered, and how long ago the master itself was heard.
+    /// A node silent for longer is gone from here, as it is from the anchor.
+    heard: Vec<Heard>,
+    /// Anchors handed to a node of a better cluster ([`Self::listen`]).
+    anchor_moves: u64,
     /// When a data frame from a station was last read off the radio, whether or not the
     /// tunnel wanted it, in microseconds on the schedule's clock. Zero until one arrives.
     ///
@@ -995,6 +1018,9 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
             peer: None,
             peer_tlvs: None,
             last_anchor_us: 0,
+            anchor_election: None,
+            heard: Vec::new(),
+            anchor_moves: 0,
             last_data_us: 0,
             live_override: true,
             phase_err_tu: 0,
@@ -1992,11 +2018,7 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
             // Release a departed anchor even if no new action frames are arriving to trigger
             // `listen()`. Otherwise a dead neighbour's 2/16-slot ch-44 map stays latched
             // forever whenever monitor action RX pauses, throttling transfers on ch 149.
-            self.peer = None;
-            self.schedule.forget_peer();
-            self.node.reset_master();
-            self.anchor_rejects = 0;
-            self.stats.anchor_released += 1;
+            self.release_anchor();
         }
         self.maybe_end_idle_tx_ba(now_us);
         self.service_reopen(now_us);
@@ -2653,6 +2675,8 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
             return;
         };
         self.note_dms_peer(src, now_us);
+        let theirs = action::election_of(frame);
+        self.note_heard(src, theirs, now_us);
         // Before the identity test, because the whole point is that the identity may be
         // stale: a device that has been silent for [`PEER_SILENCE_US`] has left, and the
         // frame in hand is evidence of who is actually there. Released and re-locked in
@@ -2662,14 +2686,38 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
             && self.peer != Some(src)
             && self.data_peer == Some(src)
             && now_us.saturating_sub(self.data_peer_us) <= PEER_SILENCE_US;
+        // The election, which this test used to come after and so never reached for anyone
+        // but the anchor: the anchor was whoever was heard first, and kept as long as it was
+        // heard once in two seconds, whatever it ranked. In a room of Apple devices that is a
+        // stranger as often as not -- device phase 6 (2026-12-20): every slow or failed first
+        // discovery followed a node that was not the Mac, one of them the same address 43
+        // minutes apart, while the Mac followed the master its own election chose. AWDL keeps
+        // one cluster on one clock by having every node follow the best master it hears
+        // (Stute et al.; OWL's election, the Mac's log); so does this, now: a node whose
+        // master ranks above the anchor's takes the anchor at once, with its clock. Not a
+        // node of the same cluster -- one master, one clock, and moving only costs the map
+        // learnt -- nor one that names us as its master, nor while the anchor is the node this
+        // link is exchanging data with (`prefer_data_peer`'s own condition, so the two never
+        // undo each other).
+        let in_session = self.data_peer.is_some()
+            && self.data_peer == self.peer
+            && now_us.saturating_sub(self.data_peer_us) <= PEER_SILENCE_US;
+        let better_cluster = !prefer_data_peer
+            && !in_session
+            && self.peer.is_some()
+            && self.peer != Some(src)
+            && matches!(
+                (theirs, self.anchor_election),
+                (Some(t), Some(cur)) if t.master != self.node.addr && t.ranks_above(&cur)
+            );
         if prefer_data_peer
+            || better_cluster
             || (self.peer.is_some() && now_us.saturating_sub(self.last_anchor_us) > PEER_SILENCE_US)
         {
-            self.peer = None;
-            self.schedule.forget_peer();
-            self.node.reset_master();
-            self.anchor_rejects = 0;
-            self.stats.anchor_released += 1;
+            self.release_anchor();
+            if better_cluster {
+                self.anchor_moves += 1;
+            }
         }
         let adopted = self.peer.is_none();
         if adopted {
@@ -2686,6 +2734,9 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
         // rather than after: a frame from this node that this crate cannot read a clock
         // out of is still a reason not to hand the anchor to somebody else.
         self.last_anchor_us = now_us;
+        if theirs.is_some() {
+            self.anchor_election = theirs;
+        }
         self.note_heard_for_park(src, now_us, true);
 
         // 刚认下的对端：把 MIF 拉到 20 ms 内。它此刻正在扫，而我们的名字只在 MIF 里，
@@ -2698,7 +2749,7 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
             });
         }
 
-        if let Some(theirs) = action::election_of(frame) {
+        if let Some(theirs) = theirs {
             if !self.node.outranks(&theirs) {
                 self.node.follow(
                     theirs.master,
@@ -2753,6 +2804,91 @@ impl<R: Radio, T: Tunnel> Link<R, T> {
         self.anchor_rejects = 0;
         self.schedule.follow(now_us, next_tu, aw_counter);
         self.stats.anchored += 1;
+    }
+
+    /// Let the anchor go: its clock, its map, the election learnt from it.
+    fn release_anchor(&mut self) {
+        self.peer = None;
+        self.anchor_election = None;
+        self.schedule.forget_peer();
+        self.node.reset_master();
+        self.anchor_rejects = 0;
+        self.stats.anchor_released += 1;
+    }
+
+    /// Note a node heard with a clock, and forget the ones not heard for [`PEER_SILENCE_US`].
+    fn note_heard(&mut self, src: Mac, election: Option<action::Election>, now_us: u64) {
+        self.heard
+            .retain(|h| now_us.saturating_sub(h.last_us) <= PEER_SILENCE_US);
+        if let Some(h) = self.heard.iter_mut().find(|h| h.addr == src) {
+            h.last_us = now_us;
+            if election.is_some() {
+                h.election = election;
+            }
+            return;
+        }
+        if self.heard.len() >= HEARD_CAP {
+            if let Some(oldest) = (0..self.heard.len()).min_by_key(|&i| self.heard[i].last_us) {
+                self.heard.swap_remove(oldest);
+            }
+        }
+        self.heard.push(Heard {
+            addr: src,
+            last_us: now_us,
+            election,
+        });
+    }
+
+    /// How many nodes were heard with a clock in the last [`PEER_SILENCE_US`].
+    pub fn heard_count(&self, now_us: u64) -> usize {
+        self.heard
+            .iter()
+            .filter(|h| now_us.saturating_sub(h.last_us) <= PEER_SILENCE_US)
+            .count()
+    }
+
+    /// How many times the anchor went to a node of a better cluster.
+    pub fn anchor_moves(&self) -> u64 {
+        self.anchor_moves
+    }
+
+    /// How long since the master this node follows was itself heard, in milliseconds:
+    /// `None` when it was not heard directly in the last [`PEER_SILENCE_US`] (it is further
+    /// away, and its clock reaches us through the anchor) or when this node is its own master.
+    pub fn master_age_ms(&self, now_us: u64) -> Option<u64> {
+        if self.node.height == 0 {
+            return None;
+        }
+        self.heard
+            .iter()
+            .find(|h| {
+                h.addr == self.node.master && now_us.saturating_sub(h.last_us) <= PEER_SILENCE_US
+            })
+            .map(|h| now_us.saturating_sub(h.last_us) / 1_000)
+    }
+
+    /// The election for the STAT line: the master followed, the metric and counter it
+    /// announced, our distance from it, how long ago it was itself heard, how many nodes were
+    /// heard with a clock in the last two seconds, how many times the anchor moved to a
+    /// better cluster. `master=self` when this node follows nobody.
+    pub fn election_words(&self, now_us: u64) -> String {
+        let master = if self.node.height == 0 {
+            "self".to_string()
+        } else {
+            self.node.master.to_string()
+        };
+        format!(
+            "master={} met={} ctr={} hops={} master_age={} heard={} moved={}",
+            master,
+            self.node.master_metric,
+            self.node.master_counter,
+            self.node.height,
+            self.master_age_ms(now_us)
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            self.heard_count(now_us),
+            self.anchor_moves
+        )
     }
 
     /// The node whose clock this link keeps, once one has been heard.
@@ -4509,6 +4645,234 @@ mod tests {
             None,
             "the departed peer's slot map is not obeyed through the change"
         );
+    }
+
+    /// A presence frame from `src`, a node of the cluster whose master is `master` (metric
+    /// `metric`), `height` hops from it, its clock anchored at `anchored_us`.
+    fn cluster_frame(
+        src: Mac,
+        master: Mac,
+        metric: u32,
+        height: u8,
+        anchored_us: u64,
+        at_us: u64,
+    ) -> (Vec<u8>, u8) {
+        let mut n = NodeInfo::master_of(src, "node", 149);
+        n.master = master;
+        n.sync_source = master;
+        n.height = height;
+        n.master_metric = metric;
+        n.self_metric = if height == 0 { metric } else { 500 };
+        n.master_counter = 4242;
+        let schedule = Schedule::anchored(anchored_us, 149);
+        let frame = action::presence(&n, &schedule, at_us, 1, false, 36);
+        let next_tu = action::clock_of(&frame).expect("a clock").0;
+        (frame, next_tu)
+    }
+
+    fn mac(s: &str) -> Mac {
+        Mac::parse(s).expect("valid")
+    }
+
+    /// Device phase 6 (2026-12-20): the first node heard was a stranger of another cluster,
+    /// heard often enough never to be released, while the Mac followed the master its own
+    /// election chose. A node of a cluster whose master ranks above the anchor's takes the
+    /// anchor at once, with its clock and its master -- as AWDL's election has every node do.
+    #[test]
+    fn a_node_of_a_better_cluster_takes_the_anchor_with_its_clock() {
+        let at = 3_000_000u64;
+        let stranger = mac("02:00:00:00:00:51");
+        let root = mac("02:00:00:00:00:52");
+        let near = mac("02:00:00:00:00:53");
+        let mut l = Link::new(Mock::new(), Mock::new(), node(), at, 36);
+        let mut buf = [0u8; 2048];
+        let (first, _) = cluster_frame(stranger, stranger, 511, 0, at - 20 * TU_US, at);
+        l.radio.inbound.push(first);
+        l.down(&mut buf, at).expect("down");
+        assert_eq!(
+            l.peer(),
+            Some(stranger),
+            "the first node heard is the anchor to begin with"
+        );
+        assert_eq!(l.node().master_metric, 511);
+
+        let later = at + 100_000;
+        let (better, next_tu) = cluster_frame(near, root, 528, 1, at - 30 * TU_US, later);
+        l.radio.inbound.push(better);
+        l.down(&mut buf, later).expect("down");
+        assert_eq!(
+            l.peer(),
+            Some(near),
+            "the node of the better cluster is the anchor now"
+        );
+        assert_eq!(l.node().master, root);
+        assert_eq!(l.node().sync_source, near);
+        assert_eq!(
+            l.node().height,
+            2,
+            "one hop further from the root than the node followed"
+        );
+        assert_eq!(l.node().master_metric, 528);
+        assert_eq!(l.anchor_moves(), 1);
+        assert_eq!(
+            l.schedule().next_slot_tu(later),
+            next_tu,
+            "and its clock is the one kept"
+        );
+        assert_eq!(l.schedule().peer_map(), None, "not the stranger's slot map");
+
+        // The stranger again: its cluster ranks below, so it is one more node heard, no more.
+        let again = later + 100_000;
+        let (back, _) = cluster_frame(stranger, stranger, 511, 0, at - 20 * TU_US, again);
+        l.radio.inbound.push(back);
+        l.down(&mut buf, again).expect("down");
+        assert_eq!(l.peer(), Some(near));
+        assert_eq!(l.anchor_moves(), 1);
+        assert_eq!(l.heard_count(again), 2);
+        let words = l.election_words(again);
+        assert_eq!(
+            words,
+            "master=02:00:00:00:00:52 met=528 ctr=4242 hops=2 master_age=none heard=2 moved=1"
+        );
+    }
+
+    /// The election moves the anchor only between clusters: not to another node of the same
+    /// cluster (one master, one clock), not to a weaker cluster, never to a node that names
+    /// this one as its master, and the order is metric, then path, then address.
+    #[test]
+    fn the_anchor_moves_only_to_a_cluster_that_ranks_above() {
+        let at = 3_000_000u64;
+        let root = mac("02:00:00:00:00:52");
+        let anchor = mac("02:00:00:00:00:53");
+        let mut l = Link::new(Mock::new(), Mock::new(), node(), at, 36);
+        let mut buf = [0u8; 2048];
+        let (first, _) = cluster_frame(anchor, root, 528, 1, at - 20 * TU_US, at);
+        l.radio.inbound.push(first);
+        l.down(&mut buf, at).expect("down");
+        let mut t = at;
+        let cases = [
+            // the same master, closer to it: the same cluster
+            (mac("02:00:00:00:00:54"), root, 528, 0),
+            // a weaker master
+            (mac("02:00:00:00:00:55"), mac("02:00:00:00:00:56"), 511, 0),
+            // an equal metric further from its master
+            (mac("02:00:00:00:00:57"), mac("02:00:00:00:00:58"), 528, 2),
+            // an equal metric, equal path, a lower master address
+            (mac("02:00:00:00:00:59"), mac("02:00:00:00:00:01"), 528, 1),
+            // a node that names this one as its master, however high
+            (mac("02:00:00:00:00:5a"), node().addr, 9_999, 1),
+        ];
+        for (src, master, metric, height) in cases {
+            t += 50_000;
+            let (frame, _) = cluster_frame(src, master, metric, height, at - 20 * TU_US, t);
+            l.radio.inbound.push(frame);
+            l.down(&mut buf, t).expect("down");
+            assert_eq!(
+                l.peer(),
+                Some(anchor),
+                "{src} ({master} metric {metric} height {height})"
+            );
+        }
+        assert_eq!(l.anchor_moves(), 0);
+        assert_eq!(l.heard_count(t), 6);
+        // An equal metric and path with a higher master address does rank above.
+        t += 50_000;
+        let higher = mac("02:00:00:00:00:5b");
+        let (frame, _) =
+            cluster_frame(higher, mac("02:00:00:00:00:fe"), 528, 1, at - 20 * TU_US, t);
+        l.radio.inbound.push(frame);
+        l.down(&mut buf, t).expect("down");
+        assert_eq!(l.peer(), Some(higher));
+        assert_eq!(l.anchor_moves(), 1);
+    }
+
+    /// While the anchor is the node this link exchanges data with, a better cluster waits:
+    /// a transfer is not cut for an election. Once its data has been quiet for
+    /// [`PEER_SILENCE_US`] -- the node still heard -- the next frame of the better cluster
+    /// takes the anchor.
+    #[test]
+    fn a_session_keeps_its_anchor_until_its_data_stops() {
+        let t0 = 3_000_000u64;
+        let mut l = Link::new(Mock::new(), Mock::new(), node(), t0, 36);
+        let mut buf = [0u8; 2048];
+        let (first, _) = peer_frame(peer(), t0 - 20 * TU_US, t0);
+        l.radio.inbound.push(first);
+        l.down(&mut buf, t0).expect("down");
+        let payload = ipv6_to(&node().addr.link_local(), 600);
+        l.radio
+            .inbound
+            .push(frame::data_frame(peer(), node().addr, 9, 9, &payload, 36));
+        l.down(&mut buf, t0 + 10_000).expect("down");
+
+        let better = mac("02:00:00:00:00:53");
+        let root = mac("02:00:00:00:00:52");
+        let t1 = t0 + 500_000;
+        let (frame, _) = cluster_frame(better, root, 528, 1, t0 - 20 * TU_US, t1);
+        l.radio.inbound.push(frame);
+        l.down(&mut buf, t1).expect("down");
+        assert_eq!(l.peer(), Some(peer()), "the transfer keeps its anchor");
+        assert_eq!(l.anchor_moves(), 0);
+
+        // The anchor still heard (its presence frames), its data quiet for over two seconds.
+        let t2 = t0 + 10_000 + PEER_SILENCE_US + 1;
+        let (still, _) = peer_frame(peer(), t0 - 20 * TU_US, t2 - 1_000);
+        l.radio.inbound.push(still);
+        l.down(&mut buf, t2 - 1_000).expect("down");
+        assert_eq!(l.peer(), Some(peer()));
+        let (frame, _) = cluster_frame(better, root, 528, 1, t0 - 20 * TU_US, t2);
+        l.radio.inbound.push(frame);
+        l.down(&mut buf, t2).expect("down");
+        assert_eq!(l.peer(), Some(better));
+        assert_eq!(l.anchor_moves(), 1);
+    }
+
+    /// A node silent for [`PEER_SILENCE_US`] takes no part: the anchor it was goes to the
+    /// node still there, whatever the silent one ranked, and the count of nodes heard drops
+    /// it. The master's own age is said when the master itself is heard.
+    #[test]
+    fn a_node_not_heard_for_two_seconds_takes_no_part() {
+        let at = 3_000_000u64;
+        let root = mac("02:00:00:00:00:52");
+        let weaker = mac("02:00:00:00:00:55");
+        let mut l = Link::new(Mock::new(), Mock::new(), node(), at, 36);
+        let mut buf = [0u8; 2048];
+        let (first, _) = cluster_frame(root, root, 900, 0, at - 20 * TU_US, at);
+        l.radio.inbound.push(first);
+        l.down(&mut buf, at).expect("down");
+        let (frame, _) = cluster_frame(weaker, weaker, 511, 0, at - 20 * TU_US, at + 300_000);
+        l.radio.inbound.push(frame);
+        l.down(&mut buf, at + 300_000).expect("down");
+        assert_eq!(l.peer(), Some(root));
+        assert_eq!(l.heard_count(at + 300_000), 2);
+        assert_eq!(
+            l.master_age_ms(at + 300_000),
+            Some(300),
+            "the master is heard itself"
+        );
+
+        // The master silent for just over two seconds, the weaker node heard 1.7 s ago.
+        let gone = at + PEER_SILENCE_US + 1;
+        assert_eq!(
+            l.heard_count(gone),
+            1,
+            "only the node heard in the last two seconds"
+        );
+        assert_eq!(
+            l.master_age_ms(gone),
+            None,
+            "the master is not heard any more"
+        );
+        let (frame, _) = cluster_frame(weaker, weaker, 511, 0, at - 20 * TU_US, gone);
+        l.radio.inbound.push(frame);
+        l.down(&mut buf, gone).expect("down");
+        assert_eq!(
+            l.peer(),
+            Some(weaker),
+            "the silent master is not kept for its rank"
+        );
+        assert_eq!(l.node().master, weaker);
+        assert_eq!(l.anchor_moves(), 0, "a release, not an election");
+        assert_eq!(l.heard_count(gone), 1);
     }
 
     #[test]

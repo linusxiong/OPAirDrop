@@ -1611,7 +1611,7 @@ mod device {
                         None => "off".to_string(),
                     };
                     println!(
-                        "STAT {} phy={} peer={} peer_age={} err={}tu elect={} slot={} next_tu={} aw={} own={} radio={} peer_map={} sock={}/{}",
+                        "STAT {} phy={} peer={} peer_age={} err={}tu elect={} {} slot={} next_tu={} aw={} own={} radio={} peer_map={} sock={}/{}",
                         stats,
                         match (active_link.phy_channel(), active_link.phy_mhz()) {
                             (Some(ch), Some(mhz)) if active_link.off_channel() =>
@@ -1627,6 +1627,7 @@ mod device {
                             .unwrap_or_else(|| "none".to_string()),
                         active_link.phase_err_tu(),
                         if active_link.node().height == 0 { "self" } else { "follow" },
+                        active_link.election_words(now),
                         active_link.schedule().slot_index(now),
                         active_link.schedule().next_slot_tu(now),
                         active_link.schedule().aw_counter(now),
