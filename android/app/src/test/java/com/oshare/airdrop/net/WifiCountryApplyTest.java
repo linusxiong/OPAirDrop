@@ -96,6 +96,7 @@ public class WifiCountryApplyTest {
             return;
         }
         Su.resetSuCache();
+        rootKnown(false, false);
         L10n.clearOverride();
         try (java.util.stream.Stream<java.nio.file.Path> walk = Files.walk(root.toPath())) {
             walk.sorted(Comparator.reverseOrder()).map(java.nio.file.Path::toFile).forEach(File::delete);
@@ -181,8 +182,41 @@ public class WifiCountryApplyTest {
      * module), the line says whether AirDrop's channel 149 is usable -- plainly when it is not.
      * Read again only once it is a minute old.
      */
+    /** What RootInfo's probe found, as the home page leaves it. */
+    private static void rootKnown(boolean checked, boolean granted) throws Exception {
+        java.lang.reflect.Field cached = RootInfo.class.getDeclaredField("cached");
+        cached.setAccessible(true);
+        cached.set(null, new RootInfo.Snapshot(checked, granted, "", ""));
+    }
+
+    /**
+     * Opening the page reads through su only once root is known to be granted: not before the
+     * probe has answered, not when it said no -- the root manager's prompt is not raised for a
+     * page. A read that gives no status says so instead of "Reading…".
+     */
+    @Test
+    public void thePageReadsThroughSuOnlyWithRootGranted() throws Exception {
+        java.util.concurrent.CountDownLatch read = new java.util.concurrent.CountDownLatch(1);
+        rootKnown(false, false);
+        WifiCountry.refreshIfStale(ctx, read::countDown);
+        rootKnown(true, false);
+        WifiCountry.refreshIfStale(ctx, read::countDown);
+        assertFalse(read.await(1, java.util.concurrent.TimeUnit.SECONDS));
+        assertFalse(new File(root, "cmd.log").exists());
+        assertTrue(WifiCountry.pageLine(null, true, false, "").contains("Without root access"));
+        // Granted, but su refuses this time: said, not "Reading…".
+        rootKnown(true, true);
+        write(new File(root, "deny"), "");
+        WifiCountry.refreshIfStale(ctx, read::countDown);
+        assertTrue(read.await(20, java.util.concurrent.TimeUnit.SECONDS));
+        assertFalse(WifiCountry.unreadable().isEmpty());
+        String line = WifiCountry.pageLine(WifiCountry.readCurrent(ctx), true, true, WifiCountry.unreadable());
+        assertTrue(line, line.startsWith("Could not read the country code: "));
+    }
+
     @Test
     public void thePageReadsTheStatusAndSaysWhenAirDropsChannelIsNotUsable() throws Exception {
+        rootKnown(true, true);
         write(new File(root, "fw"), "JP\n");
         write(new File(root, "drv"), "JP\n");
         java.util.concurrent.CountDownLatch read = new java.util.concurrent.CountDownLatch(1);

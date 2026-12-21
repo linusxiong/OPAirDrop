@@ -119,6 +119,20 @@ public class WifiCountryTest {
         assertFalse(report, report.contains("JP"));
     }
 
+    /** The page's line when there is no status of this boot: why, never "Reading…" for good. */
+    @Test
+    public void withoutAStatusThePageSaysWhy() {
+        assertFalse(WifiCountry.mayReadThroughSu(false, false));
+        assertFalse(WifiCountry.mayReadThroughSu(true, false));
+        assertTrue(WifiCountry.mayReadThroughSu(true, true));
+        assertEquals("The country code is read once root access is known", WifiCountry.pageLine(null, false, false, ""));
+        assertEquals("Without root access the country code cannot be read", WifiCountry.pageLine(null, true, false, ""));
+        assertEquals("Could not read the country code: no answer", WifiCountry.pageLine(null, true, true, "no answer"));
+        assertEquals("Reading…", WifiCountry.pageLine(null, true, true, ""));
+        WifiCountry.Status us = st("effective=US awdl_5745=ok step=status");
+        assertEquals(us.sentence(), WifiCountry.pageLine(us, false, false, "no answer"));
+    }
+
     @Test
     public void everyLanguageHasTheWords() {
         WifiCountry.Status jp = st("effective=JP awdl_5745=disabled step=status");

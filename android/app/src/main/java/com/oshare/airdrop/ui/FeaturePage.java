@@ -1394,13 +1394,14 @@ public final class FeaturePage {
 
     // ------------------------------------------------------------------ Wi-Fi 国家码（只读）
 
-    /** 那一行的副标题：本次开机读回的国家码，和隔空投送的 149 信道在它下面能不能用。 */
+    /**
+     * 那一行的副标题：本次开机读回的国家码，和隔空投送的 149 信道在它下面能不能用；读不到时说为什么
+     * （没有 root 授权、或读失败），不一直停在「正在读取」。
+     */
     private String countryLine() {
-        WifiCountry.Status st = WifiCountry.readCurrent(host);
-        if (st != null) {
-            return st.sentence();
-        }
-        return L10n.tr("正在读取…", "正在讀取…", "Reading…", "読み取り中…", "읽는 중…");
+        com.oshare.airdrop.net.RootInfo.Snapshot root = com.oshare.airdrop.net.RootInfo.get();
+        return WifiCountry.pageLine(WifiCountry.readCurrent(host), root.checked, root.granted,
+                WifiCountry.unreadable());
     }
 
     private void refreshCountryRow() {

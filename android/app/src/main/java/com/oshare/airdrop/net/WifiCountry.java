@@ -38,6 +38,8 @@ public final class WifiCountry {
     static final long STATUS_MAX_AGE_S = 60;
 
     private static final AtomicBoolean REFRESHING = new AtomicBoolean(false);
+    /** Why the last read through su gave no status (root refused, no answer), or empty. */
+    private static volatile String unreadable = "";
 
     private WifiCountry() {}
 
@@ -263,24 +265,85 @@ public final class WifiCountry {
     }
 
     /**
+     * Whether the page may read the status through su now: only once the app knows root is
+     * granted (RootInfo's probe, which the home page runs once and caches). Opening the page
+     * must not raise the root manager's prompt on a phone where root was never granted.
+     */
+    static boolean mayReadThroughSu(boolean rootChecked, boolean rootGranted) {
+        return rootChecked && rootGranted;
+    }
+
+    /**
+     * The page's line: the status of this boot when there is one; else why there is none -- root
+     * not granted (or not known yet), or the read gave nothing -- and only while a read may still
+     * come, "Reading…".
+     */
+    public static String pageLine(Status st, boolean rootChecked, boolean rootGranted, String unreadable) {
+        if (st != null) {
+            return st.sentence();
+        }
+        if (!rootChecked) {
+            return L10n.tr("等 root 授权状态读到后再读国家码", "等 root 授權狀態讀到後再讀國家碼",
+                    "The country code is read once root access is known", "root 権限の状態がわかってから国コードを読み取ります",
+                    "root 권한 상태를 확인한 뒤 국가 코드를 읽습니다");
+        }
+        if (!rootGranted) {
+            return L10n.tr("没有 root 授权，读不到国家码", "沒有 root 授權，讀不到國家碼",
+                    "Without root access the country code cannot be read", "root 権限がないため国コードを読み取れません",
+                    "root 권한이 없어 국가 코드를 읽을 수 없습니다");
+        }
+        if (unreadable != null && !unreadable.isEmpty()) {
+            return L10n.fmt("读不到国家码：%s", "讀不到國家碼：%s", "Could not read the country code: %s",
+                    "国コードを読み取れません：%s", "국가 코드를 읽을 수 없습니다: %s", unreadable);
+        }
+        return L10n.tr("正在读取…", "正在讀取…", "Reading…", "読み取り中…", "읽는 중…");
+    }
+
+    /** Why the last read gave no status, or empty: for the page's "could not read" line. */
+    public static String unreadable() {
+        return unreadable;
+    }
+
+    /** Why a run of {@code country status} gave no status line, or empty when it gave one. */
+    static String whyUnread(DriverSetup.Result r) {
+        if (r != null && Status.parse(statusLine(r.lines())) != null) {
+            return "";
+        }
+        if (r == null) {
+            return "no answer";
+        }
+        return r.problem().isEmpty() ? "no answer from the script (rc " + r.code() + ")" : r.problem();
+    }
+
+    /**
      * Reads the status again ({@code country status}, su) when this boot's is missing or older
-     * than a minute, in the background, one at a time; {@code done} runs after a read (on that
-     * thread). For the page: the code is the phone's Wi-Fi configuration's, set
-     * without this app, so the page asks when it is shown.
+     * than a minute, in the background, one at a time, and only when root is known to be granted
+     * ({@link #mayReadThroughSu}); {@code done} runs after a read (on that thread). A read that
+     * gives no status is said ({@link #unreadable}), so the page does not stay at "Reading…".
      */
     public static void refreshIfStale(Context context, Runnable done) {
         Context app = context.getApplicationContext();
+        RootInfo.Snapshot root = RootInfo.get();
+        if (!mayReadThroughSu(root.checked, root.granted)) {
+            return;
+        }
         if (!stale(readCurrent(app), System.currentTimeMillis() / 1000L) || !REFRESHING.compareAndSet(false, true)) {
             return;
         }
         com.oshare.airdrop.AppExecutors.io().execute(() -> {
             try {
-                keep(app, DriverSetup.country(app, "status"));
+                DriverSetup.Result r = DriverSetup.country(app, "status");
+                keep(app, r);
+                unreadable = whyUnread(r);
                 if (done != null) {
                     done.run();
                 }
             } catch (Throwable failed) {
+                unreadable = String.valueOf(failed);
                 Log.w(TAG, "country| status not read: " + failed);
+                if (done != null) {
+                    done.run();
+                }
             } finally {
                 REFRESHING.set(false);
             }
