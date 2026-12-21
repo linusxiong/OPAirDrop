@@ -164,8 +164,10 @@ public class BootModuleManagerTest {
         }
         Files.write(new File(src, "state/manual-install").toPath(), "pack=x9u-kmi6a17 kernel=k build=b\n"
                 .getBytes(StandardCharsets.UTF_8));
-        // The 6 GHz choice, where SixGhz writes it: the app's files, one level above the payload's source.
-        Files.write(new File(root, SixGhz.CHOICE_FILE).toPath(), "on\n".getBytes(StandardCharsets.UTF_8));
+        // A test build's 6 GHz choice in the payload (that setting is a separate module now).
+        File staleBand = new File(pay, "state/wifi-band-6ghz");
+        assertTrue(staleBand.getParentFile().isDirectory() || staleBand.getParentFile().mkdirs());
+        Files.write(staleBand.toPath(), "on\n".getBytes(StandardCharsets.UTF_8));
         try {
             String script = BootModuleManager.moduleSyncScript(mod.getPath(), pay.getPath(), src.getPath(),
                     "id=test", "#!/system/bin/sh", java.util.Arrays.asList(
@@ -176,19 +178,15 @@ public class BootModuleManagerTest {
                     new java.util.TreeSet<>(java.util.Arrays.asList(pay.list())).toString());
             assertEquals("new wonder.x9u-kmi6a17.ko", read(new File(pay, "wonder.x9u-kmi6a17.ko")));
             assertEquals("pack=x9u-kmi6a17 kernel=k build=b", read(new File(pay, "state/manual-install")).trim());
-            // The boot autoload reads the 6 GHz choice from here, before the first unlock.
-            assertEquals("on", read(new File(pay, "state/" + SixGhz.CHOICE_FILE)).trim());
+            assertFalse(staleBand.exists());
             assertTrue(new File(mod, "service.sh").isFile());
-            // Same manifest, nothing loadable any more: the modules go, the rest stays. No choice
-            // file (the setting never touched, or a build before it): off, and the copy goes.
-            assertTrue(new File(root, SixGhz.CHOICE_FILE).delete());
+            // Same manifest, nothing loadable any more: the modules go, the rest stays.
             assertEquals("MODULE_OK", sh(BootModuleManager.moduleSyncScript(mod.getPath(), pay.getPath(),
                     src.getPath(), "id=test", "#!/system/bin/sh", java.util.Collections.<String>emptyList())));
             for (String f : pay.list()) {
                 assertFalse(f, f.endsWith(".ko"));
             }
             assertTrue(new File(pay, "awdl-stack.sh").isFile() && new File(pay, "pack-x9u-kmi6a17.env").isFile());
-            assertFalse(new File(pay, "state/" + SixGhz.CHOICE_FILE).exists());
         } finally {
             try (java.util.stream.Stream<java.nio.file.Path> walk = Files.walk(root.toPath())) {
                 walk.sorted(java.util.Comparator.reverseOrder()).map(java.nio.file.Path::toFile).forEach(File::delete);

@@ -60,7 +60,8 @@ public final class App extends Application {
         // reboot, so the first start after one puts it back. Nothing when it follows the system.
         com.oshare.airdrop.net.WifiCountry.reapplySoon(this, "app start");
         // The file the script reads for the 6 GHz band, in step with the setting.
-        com.oshare.airdrop.AppExecutors.io().execute(() -> com.oshare.airdrop.net.SixGhz.publish(this));
+        // A test build had a 6 GHz setting (now a separate module): its files and choice do not linger.
+        com.oshare.airdrop.AppExecutors.io().execute(() -> com.oshare.airdrop.net.StaleSettings.forget(this));
         // After an update: this build's script and daemon on disk, and the running daemon's
         // replacement due if it is the previous build's (DaemonRefresh).
         com.oshare.airdrop.AppExecutors.io().execute(() -> {

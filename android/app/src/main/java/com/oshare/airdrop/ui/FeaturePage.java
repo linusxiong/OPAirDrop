@@ -11,7 +11,6 @@ import com.oshare.airdrop.net.BootDriver;
 import com.oshare.airdrop.net.BootModuleManager;
 import com.oshare.airdrop.net.DriverSetup;
 import com.oshare.airdrop.net.RadioSession;
-import com.oshare.airdrop.net.SixGhz;
 import com.oshare.airdrop.net.WifiCountry;
 import com.oshare.airdrop.receive.Listener;
 import com.oshare.airdrop.receive.LiveCard;
@@ -116,9 +115,6 @@ public final class FeaturePage {
     private TextView countryValue;
     private TextView countrySub;
     private boolean countryBusy;
-    private TextView bandValue;
-    private TextView bandSub;
-    private boolean bandBusy;
 
     /** 卸载在跑。和安装互斥：两个都动内核模块，一起来只会把回执写乱。 */
     private boolean uninstallBusy;
@@ -747,13 +743,6 @@ public final class FeaturePage {
         chrome.setRowAction(ccRow, true, null, () -> askCountry(ccRow));
 
         card.addView(chrome.divider(), chrome.insetDivider());
-
-        // 3c. 6 GHz 频段：默认关（由系统的 Wi-Fi 配置决定）；开了要重新装驱动才生效（SixGhz）。只在装着的
-        // 驱动包的 qca 有这个选项时出现（SixGhz.offered）：没有的就不提供，而不是提供了再说「没有这个选项」。
-        if (SixGhz.offered(host)) {
-            addBandRow(card);
-            card.addView(chrome.divider(), chrome.insetDivider());
-        }
 
         // 4. 保存位置
         TextView[] dirSub = new TextView[1];
@@ -1601,211 +1590,6 @@ public final class FeaturePage {
                 } else if (o.status != null) {
                     chrome.say(o.status.sentence(code));
                 }
-            });
-        });
-    }
-
-    // ------------------------------------------------------------------ 6 GHz 频段
-
-    /** 那一行的副标题：现在的样子（SixGhz.sentence），建立在国家码的状态上。 */
-    private String bandLine() {
-        return SixGhz.sentence(SixGhz.enabled(host), WifiCountry.readCurrent(host), SixGhz.readLoaded(host),
-                SixGhz.readWakeRefusal(host));
-    }
-
-    /** The 6 GHz row (3c), built as the other rows; see where it is added. */
-    private void addBandRow(LinearLayout card) {
-        LinearLayout bandTrailing = chrome.row();
-        bandTrailing.setGravity(Gravity.CENTER_VERTICAL);
-        bandValue = chrome.text(onOff(SixGhz.enabled(host)), 14, false, S.textDim);
-        bandTrailing.addView(bandValue);
-        LinearLayout.LayoutParams bandLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        bandLp.leftMargin = chrome.dp(4);
-        bandLp.gravity = Gravity.CENTER_VERTICAL;
-        bandTrailing.addView(chrome.doubleChevron(), bandLp);
-        TextView[] bandSubRef = new TextView[1];
-        LinearLayout bandRow = chrome.featureRow(
-                IconView.NO_ICON,
-                L10n.tr("6 GHz 频段", "6 GHz 頻段", "6 GHz band", "6 GHz 帯", "6GHz 대역"),
-                bandLine(),
-                bandTrailing, bandSubRef);
-        bandSub = bandSubRef[0];
-        chrome.addRow(card, bandRow, chrome.rowHeight());
-        chrome.setRowAction(bandRow, true, null, () -> {
-            if (bandBusy) {
-                return;
-            }
-            showToggleOptionDropdown(
-                    bandRow, bandRow, null,
-                    SixGhz.enabled(host),
-                    L10n.tr("不改动，由系统的 Wi-Fi 配置决定（默认）", "不改動，由系統的 Wi-Fi 設定決定（預設）",
-                            "Leave it to the system's Wi-Fi configuration (default)",
-                            "変更せず、システムの Wi-Fi 設定に従います（既定）",
-                            "변경하지 않고 시스템 Wi-Fi 구성을 따릅니다(기본값)"),
-                    L10n.tr("装驱动时打开 6 GHz 频段；改动要重新装一次驱动才生效。隔空投送醒着时，Wi-Fi 可能退回一条链路、不用 6 GHz",
-                            "安裝驅動時開啟 6 GHz 頻段；變更需重新安裝一次驅動才生效。AirDrop 醒著時，Wi-Fi 可能退回一條鏈路、不用 6 GHz",
-                            "Turn the 6 GHz band on when the driver loads; a change needs the driver reloaded. While AirDrop is active, Wi-Fi may fall back to one link and leave 6 GHz unused",
-                            "ドライバの読み込み時に 6 GHz 帯をオンにします。変更にはドライバの再読み込みが必要です。AirDrop の動作中は Wi-Fi が 1 本のリンクに戻り、6 GHz を使わないことがあります",
-                            "드라이버를 로드할 때 6GHz 대역을 켭니다. 변경하려면 드라이버를 다시 로드해야 합니다. AirDrop이 활성인 동안에는 Wi-Fi가 한 링크로 돌아가 6GHz를 쓰지 않을 수 있습니다"),
-                    this::onBandChoice);
-        });
-
-    }
-
-    private void refreshBandRow() {
-        if (bandValue != null) {
-            bandValue.setText(onOff(SixGhz.enabled(host)));
-        }
-        if (bandSub != null) {
-            bandSub.setText(bandLine());
-        }
-    }
-
-    /** Whether a driver of ours is loaded this boot, so that a change needs it reloaded. */
-    private boolean driverLoadedNow() {
-        StackState.State st = StackState.read(filesDir());
-        return !uninstalled() && st.present() && !st.stale()
-                && (st.up() || st.standing() == StackState.Standing.PARTIAL || st.driverStopFailed());
-    }
-
-    private void onBandChoice(boolean on) {
-        if (bandBusy || on == SixGhz.enabled(host)) {
-            return;
-        }
-        if (on && !SixGhz.confirmed(host)) {
-            confirmBand();
-            return;
-        }
-        if (!driverLoadedNow()) {
-            storeBand(on);
-            return;
-        }
-        askBandReload(on);
-    }
-
-    /** No driver of ours is loaded: the choice is stored and applies at the next install. */
-    private void storeBand(boolean on) {
-        SixGhz.setEnabled(host, on);
-        refreshBandRow();
-        chrome.say(L10n.tr("已保存，下次装驱动时生效", "已儲存，下次安裝驅動時生效",
-                "Saved; applies the next time the driver is installed",
-                "保存しました。次にドライバをインストールしたときに有効になります",
-                "저장했습니다. 다음 드라이버 설치 때 적용됩니다"));
-    }
-
-    private static String reloadNotice() {
-        return L10n.tr(
-                "改动要把驱动卸下再装上，约 15 秒，期间 Wi-Fi 会短暂断开。",
-                "變更需要把驅動卸下再裝上，約 15 秒，期間 Wi-Fi 會短暫斷開。",
-                "The change needs the driver unloaded and loaded again: about 15 s, during which Wi-Fi drops briefly.",
-                "変更にはドライバの取り外しと再読み込みが必要です。約 15 秒かかり、その間 Wi-Fi が一時的に切断されます。",
-                "변경하려면 드라이버를 내렸다가 다시 올려야 합니다. 약 15초 걸리며 그동안 Wi-Fi가 잠시 끊어집니다.");
-    }
-
-    /** The one question before a reload: say what it costs, ask once. */
-    private void askBandReload(boolean on) {
-        bandDialog(on
-                        ? L10n.tr("打开 6 GHz 频段并重新装驱动？", "開啟 6 GHz 頻段並重新安裝驅動？",
-                                "Turn the 6 GHz band on and reload the driver?", "6 GHz 帯をオンにしてドライバを再読み込みしますか？",
-                                "6GHz 대역을 켜고 드라이버를 다시 로드할까요?")
-                        : L10n.tr("关闭 6 GHz 频段并重新装驱动？", "關閉 6 GHz 頻段並重新安裝驅動？",
-                                "Turn the 6 GHz band off and reload the driver?", "6 GHz 帯をオフにしてドライバを再読み込みしますか？",
-                                "6GHz 대역을 끄고 드라이버를 다시 로드할까요?"),
-                reloadNotice(),
-                L10n.tr("重新装驱动", "重新安裝驅動", "Reload the driver", "ドライバを再読み込み", "드라이버 다시 로드"),
-                () -> applyBand(on));
-    }
-
-    /** First time on: what it does, where it applies, and whose rules -- then, if the driver is loaded, the reload. */
-    private void confirmBand() {
-        boolean reload = driverLoadedNow();
-        String body = L10n.tr(
-                "只有 Wi-Fi 国家码允许的地方才能用 6 GHz。打开后手机的 Wi-Fi 可能会连到 6 GHz，或用多链路同时连 5 GHz 和 6 GHz；隔空投送醒着时，Wi-Fi 可能退回一条链路，6 GHz 就用不上。只在装着 OPAirDrop 驱动时有效，卸载驱动后恢复系统原样。是否符合所在地的无线电规定，由你自己负责。",
-                "只有 Wi-Fi 國家碼允許的地方才能用 6 GHz。開啟後手機的 Wi-Fi 可能會連到 6 GHz，或用多鏈路同時連 5 GHz 和 6 GHz；AirDrop 醒著時，Wi-Fi 可能退回一條鏈路，6 GHz 就用不上。只在裝著 OPAirDrop 驅動時有效，卸載驅動後恢復系統原樣。是否符合所在地的無線電規定，由你自行負責。",
-                "6 GHz is only usable where the Wi-Fi country code allows it. The phone's Wi-Fi may then connect on 6 GHz, or as a multi-link connection on 5 GHz and 6 GHz at once; while AirDrop is active, Wi-Fi may fall back to one link and leave 6 GHz unused. It applies only while the OPAirDrop driver is loaded; uninstalling the driver restores the system's own setting. You are responsible for following your local radio rules.",
-                "6 GHz は Wi-Fi 国コードが許可する場所でのみ使えます。オンにすると、端末の Wi-Fi が 6 GHz に、または 5 GHz と 6 GHz のマルチリンクで接続することがあります。AirDrop の動作中は Wi-Fi が 1 本のリンクに戻り、6 GHz が使われないことがあります。OPAirDrop のドライバを読み込んでいる間だけ有効で、ドライバをアンインストールするとシステムの設定に戻ります。現地の電波法規に従う責任はご自身にあります。",
-                "6GHz는 Wi-Fi 국가 코드가 허용하는 곳에서만 쓸 수 있습니다. 켜면 휴대폰 Wi-Fi가 6GHz로, 또는 5GHz와 6GHz 멀티링크로 연결될 수 있으며, AirDrop이 활성인 동안에는 Wi-Fi가 한 링크로 돌아가 6GHz를 쓰지 않을 수 있습니다. OPAirDrop 드라이버가 로드되어 있을 때만 적용되며, 드라이버를 제거하면 시스템 설정으로 돌아갑니다. 현지 전파 규정을 지킬 책임은 사용자에게 있습니다.");
-        bandDialog(L10n.tr("打开 6 GHz 频段？", "開啟 6 GHz 頻段？", "Turn the 6 GHz band on?",
-                        "6 GHz 帯をオンにしますか？", "6GHz 대역을 켤까요?"),
-                reload ? body + "\n\n" + reloadNotice() : body,
-                reload
-                        ? L10n.tr("打开并重新装驱动", "開啟並重新安裝驅動", "Turn on and reload", "オンにして再読み込み", "켜고 다시 로드")
-                        : L10n.tr("打开", "開啟", "Turn on", "オンにする", "켜기"),
-                () -> {
-                    SixGhz.setConfirmed(host);
-                    if (reload) {
-                        applyBand(true);
-                    } else {
-                        storeBand(true);
-                    }
-                });
-    }
-
-    private void bandDialog(String title, String body, String go, Runnable onGo) {
-        if (host.isFinishing() || host.isDestroyed()) {
-            return;
-        }
-        LinearLayout content = chrome.column();
-        content.setPadding(chrome.dp(22), chrome.dp(22), chrome.dp(22), chrome.dp(18));
-        content.addView(chrome.text(title, 17.5f, true, GlassDialog.titleColor(S)));
-        TextView text = chrome.text(body, 13.5f, false, GlassDialog.subColor(S));
-        text.setLineSpacing(chrome.dp(3), 1f);
-        content.addView(text, chrome.margins(12, 0));
-        final Dialog[] ref = new Dialog[1];
-        int btnH = chrome.dp(GlassDialog.DIALOG_BUTTON_HEIGHT_DP);
-        LinearLayout actions = chrome.row();
-        TextView cancel = chrome.ghostButton(L10n.tr("取消", "取消", "Cancel", "キャンセル", "취소"), view -> {
-            if (ref[0] != null) {
-                ref[0].dismiss();
-            }
-        });
-        TextView ok = chrome.mainButton(go, view -> {
-            if (ref[0] != null) {
-                ref[0].dismiss();
-            }
-            onGo.run();
-        });
-        GlassDialog.styleDialogSecondary(chrome, S, cancel);
-        GlassDialog.styleDialogPrimary(chrome, S, ok);
-        LinearLayout.LayoutParams cancelLp = chrome.mm(0, btnH, 1f);
-        cancelLp.rightMargin = chrome.dp(GlassDialog.DIALOG_BUTTON_GAP_DP);
-        actions.addView(cancel, cancelLp);
-        actions.addView(ok, chrome.mm(0, btnH, 1f));
-        content.addView(actions, chrome.margins(18, 0));
-        Dialog dialog = GlassDialog.create(host, chrome, content, false, 0.86f, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ref[0] = dialog;
-        chrome.trackDialog(dialog);
-        dialog.show();
-    }
-
-    /** Store the choice, then the person's stop + install (SixGhz.reload), then say what came of it. */
-    private void applyBand(boolean on) {
-        if (bandBusy || driverBusy || uninstallBusy || DriverSetup.running()) {
-            return;
-        }
-        bandBusy = true;
-        SixGhz.setEnabled(host, on);
-        if (bandValue != null) {
-            bandValue.setText(onOff(on));
-        }
-        if (bandSub != null) {
-            bandSub.setText(L10n.tr("正在重新装驱动…", "正在重新安裝驅動…", "Reloading the driver…",
-                    "ドライバを再読み込み中…", "드라이버를 다시 로드하는 중…"));
-        }
-        SettingsScreen.Setting named = screen.setting("device.name");
-        String airdropName = named == null ? "" : named.value().trim();
-        Log.i(TAG, "band| " + (on ? "on" : "off") + ": reloading the driver");
-        com.oshare.airdrop.AppExecutors.io().execute(() -> {
-            SixGhz.Reload r = SixGhz.reload(host, airdropName);
-            host.runOnUiThread(() -> {
-                bandBusy = false;
-                refreshBandRow();
-                // The status after the load (the country status is published by it): said with
-                // the reload's own outcome, and it points at the country setting when that is what
-                // keeps 6 GHz off.
-                chrome.say(r.done ? r.said + " · " + bandLine() : r.said);
-                refreshSelf();
             });
         });
     }

@@ -331,7 +331,6 @@ public final class Diagnostics {
         // Wi-Fi 规格（不输出 SSID / BSSID / MAC / IP）
         sb.append("Wi-Fi 规格: ").append(describeWifi(app)).append('\n');
         sb.append("Wi-Fi 国家码: ").append(describeCountry(app, forReport)).append('\n');
-        sb.append("6 GHz 频段: ").append(describeSixGhz(app, forReport)).append('\n');
         sb.append("STA 链路（上次唤醒）: ").append(describeStaLinks(app)).append('\n');
         sb.append("蜂窝/网络: ").append(describeNetwork(app)).append('\n');
         return sb.toString();
@@ -406,10 +405,6 @@ public final class Diagnostics {
     }
 
     /**
-     * The 6 GHz band setting (net.SixGhz): on/off and the usable 6 GHz channels; the exported
-     * bundle also what the last load passed and why, and the country it is counted under.
-     */
-    /**
      * The station's link set as the script read it at this boot's last wake ({@code files/sta-links}:
      * {@code sta_links=<n> active=<MHz,...> inactive=<MHz,...>}). Frequencies only.
      */
@@ -453,18 +448,6 @@ public final class Diagnostics {
             return n <= 0 ? null : new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8);
         } catch (java.io.IOException unreadable) {
             return null;
-        }
-    }
-
-    private static String describeSixGhz(Context app, boolean forReport) {
-        try {
-            return com.oshare.airdrop.net.SixGhz.diagnosticsLine(
-                    com.oshare.airdrop.net.SixGhz.enabled(app),
-                    com.oshare.airdrop.net.WifiCountry.readCurrent(app),
-                    com.oshare.airdrop.net.SixGhz.readLoaded(app),
-                    com.oshare.airdrop.net.SixGhz.readWakeRefusal(app), forReport);
-        } catch (Throwable t) {
-            return "err(" + t.getClass().getSimpleName() + ")";
         }
     }
 
